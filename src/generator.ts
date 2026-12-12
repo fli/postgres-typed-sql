@@ -282,13 +282,25 @@ export async function findTypedSqlFiles(
         if (entry.isDirectory()) return readdir(path, { withFileTypes: true })
         return { path, canonical: await realpath(path) }
       })
-      // Settle each batch before descending to bound reads and report errors in depth-first order.
+      // Consecutive directories can share a batch, but must finish before the next file or error.
+      const children: Dirent[] = []
       for (const result of await Promise.allSettled(reads)) {
-        if (result.status === 'rejected') throw result.reason
+        if (result.status === 'rejected') {
+          await walk(children)
+          throw result.reason
+        }
         const item = result.value
-        if (Array.isArray(item)) await walk(item)
-        else if (!files.has(item.canonical)) files.set(item.canonical, item.path)
+        if (Array.isArray(item)) {
+          for (const child of item) children.push(child)
+          continue
+        }
+        if (children.length > 0) {
+          await walk(children)
+          children.length = 0
+        }
+        if (!files.has(item.canonical)) files.set(item.canonical, item.path)
       }
+      if (children.length > 0) await walk(children)
     }
   }
 

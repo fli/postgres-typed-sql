@@ -702,15 +702,23 @@ test('public project snapshots expose runtime facts without outputs and reject f
 
 test('generated file discovery visits nested matches before later siblings across suffixes', async () => {
   const { root } = await fixture()
-  const nested = join(root, 'a', 'z.typed.sql.ts')
-  const sibling = join(root, 'a.typed-sql.ts')
+  const nested = join(root, 'a', 'deep', 'z.typed.sql.ts')
+  const adjacent = join(root, 'b', 'a.typed-sql.ts')
+  const sibling = join(root, 'b.typed-sql.ts')
+  const last = join(root, 'c', 'a.typed.sql.ts')
   try {
-    await mkdir(join(root, 'a'))
-    await writeFile(nested, '')
-    await writeFile(sibling, '')
+    await mkdir(join(root, 'a', 'deep'), { recursive: true })
+    await mkdir(join(root, 'b'))
+    await mkdir(join(root, 'c'))
+    for (const path of [last, sibling, adjacent, nested]) await writeFile(path, '')
     await writeFile(join(root, 'a', 'unrelated.ts'), '')
     const config = resolveConfig({ rootDir: root, schema: 'schema.sql' })
-    assert.deepEqual(await findTypedSqlFiles(config, ['.typed-sql.ts', '.typed.sql.ts']), [nested, sibling])
+    assert.deepEqual(await findTypedSqlFiles(config, ['.typed-sql.ts', '.typed.sql.ts']), [
+      nested,
+      adjacent,
+      sibling,
+      last,
+    ])
   } finally {
     await rm(root, { recursive: true, force: true })
   }
