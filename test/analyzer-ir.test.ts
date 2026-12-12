@@ -81,6 +81,45 @@ testWithDatabase('refreshes column nullability as NOT NULL and CHECK constraints
   assert.deepEqual(await nullability(), nullable)
 })
 
+testWithDatabase('refreshes CHECK proofs between cursor fetches after changes and rollback', async (database) => {
+  await database.query(`create function public.checked_value(integer) returns integer
+    language sql immutable strict as $$ select $1 $$`)
+  await database.query(`create table public.check_probe (
+    a integer, b integer, c integer, d integer,
+    constraint a_checked check (public.checked_value(a) is not null),
+    constraint pair_checked check (b is not null and c is not null),
+    constraint untrusted check (d is not null) no inherit
+  )`)
+  await database.query('begin')
+  try {
+    await database.query(`declare proofs cursor for
+      select pg_temp.postgres_typed_sql_column_check_not_null(to_regclass('public.check_probe'), i % 4 + 1) as proven
+      from generate_series(0, 19) as n(i)`)
+    const proofs = async () => {
+      const result = await database.query<{ proven: boolean }>('fetch 4 from proofs')
+      return result.rows.map((row) => row.proven)
+    }
+    assert.deepEqual(await proofs(), [true, true, true, false])
+    await database.query('savepoint original_checks')
+    await database.query('alter function public.checked_value(integer) volatile')
+    await database.query(`alter table public.check_probe drop constraint pair_checked,
+      add constraint pair_checked check (b is not null or c is not null)`)
+    assert.deepEqual(await proofs(), [false, false, false, false])
+    await database.query('rollback to original_checks')
+    assert.deepEqual(await proofs(), [true, true, true, false])
+    await database.query('drop table public.check_probe')
+    await database.query(`create table public.check_probe (
+      a integer, b integer, c integer, d integer, constraint impossible check (false)
+    )`)
+    assert.deepEqual(await proofs(), [true, true, true, true])
+    await database.query(`alter table public.check_probe drop constraint impossible,
+      add check (check_probe.* is not null)`)
+    assert.deepEqual(await proofs(), [false, false, false, false])
+  } finally {
+    await database.query('rollback')
+  }
+})
+
 testWithDatabase('reuses successful catalog reads without skipping statement or index analysis', async (database) => {
   await database.query('create table public.catalog_reuse (name text)')
   await database.query('create unique index on public.catalog_reuse (lower(name)) where name is not null')
