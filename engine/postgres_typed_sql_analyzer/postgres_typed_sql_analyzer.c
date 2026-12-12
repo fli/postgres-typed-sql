@@ -925,10 +925,36 @@ sublink_type_name(SubLinkType sublink_type)
 static void
 append_json_string(StringInfo out, const char *value)
 {
+  const int max_len = 32;
+
   if (value == NULL)
   {
     appendStringInfoString(out, "null");
     return;
+  }
+
+  if (out->maxlen - out->len >= max_len + 3)
+  {
+    for (int len = 0; len <= max_len; len++)
+    {
+      const unsigned char c = (unsigned char) value[len];
+
+      if (c == '\0')
+      {
+        char *quoted = out->data + out->len;
+
+        quoted[0] = '"';
+        memcpy(quoted + 1, value, len);
+        quoted[len + 1] = '"';
+        quoted[len + 2] = '\0';
+        out->len += len + 2;
+        return;
+      }
+      if (c < ' ' || c > '~' || c == '"' || c == '\\')
+      {
+        break;
+      }
+    }
   }
 
   escape_json(out, value);
