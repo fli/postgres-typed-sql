@@ -5,6 +5,7 @@
 #include "access/nbtree.h"
 #include "access/table.h"
 #include "access/transam.h"
+#include "access/xact.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_amop.h"
 #include "catalog/pg_amproc.h"
@@ -29,6 +30,7 @@
 #include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
 #include "parser/parsetree.h"
+#include "storage/sinval.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
 #include "utils/array.h"
@@ -115,6 +117,9 @@ json_text_is_empty_array(const char *value)
 typedef struct VolatileFunctionContext
 {
   const PtsQueryScope *scope;
+  CommandId command_id;
+  uint64 inval_count;
+  Oid nonvolatile_family_operators[16];
 } VolatileFunctionContext;
 
 static const char *
@@ -4100,11 +4105,26 @@ operator_family_support_type_pair_is_relevant(const Form_pg_amop operator_form,
 }
 
 static bool
-operator_family_support_invokes_volatile_function(Oid operator_oid)
+operator_family_support_invokes_volatile_function(
+  Oid operator_oid, VolatileFunctionContext *context)
 {
   CatCList *operator_memberships;
   int operator_index;
   bool invokes_volatile = false;
+  Oid *cached_operator = NULL;
+
+  /* Domain CHECK planning can change the catalog during this walk. */
+  if (context != NULL && OidIsValid(operator_oid) &&
+      context->command_id == GetCurrentCommandId(false) &&
+      context->inval_count == SharedInvalidMessageCounter)
+  {
+    cached_operator = &context->nonvolatile_family_operators[
+      operator_oid % lengthof(context->nonvolatile_family_operators)];
+    if (*cached_operator == operator_oid)
+    {
+      return false;
+    }
+  }
 
   operator_memberships = SearchSysCacheList1(
     AMOPOPID, ObjectIdGetDatum(operator_oid));
@@ -4141,12 +4161,18 @@ operator_family_support_invokes_volatile_function(Oid operator_oid)
     ReleaseSysCacheList(support_functions);
   }
   ReleaseSysCacheList(operator_memberships);
+  if (!invokes_volatile && cached_operator != NULL)
+  {
+    *cached_operator = operator_oid;
+  }
   return invokes_volatile;
 }
 
 static bool
-node_invokes_volatile_function(Node *node, const PtsQueryScope *scope)
+node_invokes_volatile_function(Node *node, VolatileFunctionContext *context)
 {
+  const PtsQueryScope *scope = context == NULL ? NULL : context->scope;
+
   switch (nodeTag(node))
   {
     case T_Aggref:
@@ -4207,7 +4233,8 @@ node_invokes_volatile_function(Node *node, const PtsQueryScope *scope)
                function_oid, expr->args, false,
                expr->opresulttype, exprTypmod(node)) ||
              (inspect_support &&
-              (operator_family_support_invokes_volatile_function(expr->opno) ||
+              (operator_family_support_invokes_volatile_function(
+                 expr->opno, context) ||
                operator_argument_support_invokes_volatile(expr->args)));
     }
     case T_ScalarArrayOpExpr:
@@ -4231,7 +4258,8 @@ node_invokes_volatile_function(Node *node, const PtsQueryScope *scope)
                exprType(node), exprTypmod(node)) ||
              scalar_array_hash_support_invokes_volatile(expr) ||
              (operator_expr_has_execution_relevant_operand(node, scope) &&
-              (operator_family_support_invokes_volatile_function(expr->opno) ||
+              (operator_family_support_invokes_volatile_function(
+                 expr->opno, context) ||
                operator_argument_support_invokes_volatile(expr->args)));
     }
     case T_CoerceViaIO:
@@ -4279,7 +4307,8 @@ node_invokes_volatile_function(Node *node, const PtsQueryScope *scope)
         if (function_is_volatile(function_oid) ||
             container_invokes_volatile ||
             (inspect_support &&
-             operator_family_support_invokes_volatile_function(operator_oid)))
+             operator_family_support_invokes_volatile_function(
+               operator_oid, context)))
         {
           return true;
         }
@@ -4306,9 +4335,6 @@ node_invokes_volatile_function(Node *node, const PtsQueryScope *scope)
 static bool
 volatile_function_walker(Node *node, void *context)
 {
-  VolatileFunctionContext *volatile_context =
-    (VolatileFunctionContext *) context;
-
   if (node == NULL)
   {
     return false;
@@ -4317,8 +4343,7 @@ volatile_function_walker(Node *node, void *context)
   {
     return false;
   }
-  if (node_invokes_volatile_function(
-        node, volatile_context == NULL ? NULL : volatile_context->scope))
+  if (node_invokes_volatile_function(node, context))
   {
     return true;
   }
@@ -4329,7 +4354,12 @@ static bool
 query_contains_volatile_functions_visitor(const PtsQueryScope *scope,
                                           void *context)
 {
-  VolatileFunctionContext volatile_context = {scope};
+  VolatileFunctionContext volatile_context = {
+    scope,
+    GetCurrentCommandId(false),
+    SharedInvalidMessageCounter,
+    {0}
+  };
 
   (void) context;
   return query_sort_group_support_invokes_volatile_function(scope->query) ||

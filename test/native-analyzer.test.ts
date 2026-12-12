@@ -2543,6 +2543,40 @@ testWithDatabase(
   }
 )
 
+testWithDatabase('native analyzer rechecks operator support after ALTER FUNCTION and rollback', async (database) => {
+  const sql = 'select n / 2, n / 3, n = 2, n = any(array[1, 2]) from (values (6)) input(n)'
+  const before = await analyze(database, sql)
+  assert.equal(before.statements[0]?.queries[0]?.hasVolatileFunctions, false)
+
+  await database.query('begin')
+  await database.query('alter function pg_catalog.btint4sortsupport(internal) volatile')
+  const divisions = await analyze(database, 'select n / 2, n / 3 from (values (6)) input(n)')
+  assert.equal(divisions.statements[0]?.queries[0]?.hasVolatileFunctions, false)
+  const changed = await analyze(database, sql)
+  assert.equal(changed.statements[0]?.queries[0]?.hasVolatileFunctions, true)
+  await database.query('rollback')
+
+  const restored = await analyze(database, sql)
+  assert.equal(restored.statements[0]?.queries[0]?.hasVolatileFunctions, false)
+})
+
+testWithDatabase('native analyzer sees operator support changes during domain planning', async (database) => {
+  await database.query(`create function public.change_sort_support() returns boolean language plpgsql volatile as $$
+    begin
+      alter function pg_catalog.btint4sortsupport(internal) volatile;
+      return true;
+    end
+    $$`)
+  await database.query(`create function public.fold_sort_change() returns boolean language sql immutable
+    as $$ select public.change_sort_support() $$`)
+  await database.query('create domain public.sort_probe as integer check (public.fold_sort_change())')
+
+  const before = await analyze(database, 'select n = 1 from (values (1)) input(n)')
+  assert.equal(before.statements[0]?.queries[0]?.hasVolatileFunctions, false)
+  const changed = await analyze(database, 'select n = 1, n::public.sort_probe, n = 2 from (values (1)) input(n)')
+  assert.equal(changed.statements[0]?.queries[0]?.hasVolatileFunctions, true)
+})
+
 testWithDatabase('native analyzer selects only execution-reachable access-method support roles', async (database) => {
   await installSortKeyOperatorClass(database, 'precision_sort_key', {
     volatileComparator: false,
