@@ -37,11 +37,15 @@ native_source_identity() {
   done
 }
 
+pglite_patch="$project_root/patches/pglite-result-decoding.patch"
+pglite_patch_hash=$(hash_file "$pglite_patch")
+
 identity_manifest() {
   cat <<EOF
 cache-format=$cache_format
 pglite-repository=$pglite_repository
 pglite-revision=$pglite_revision
+pglite-result-decoding-patch=$pglite_patch_hash
 postgres-pglite-revision=$postgres_revision
 postgres-pglite-patch=$(hash_file "$project_root/patches/postgres-pglite-analyzer.patch")
 $(native_source_identity)
@@ -92,6 +96,22 @@ copy_if_changed() {
   fi
 }
 
+apply_pglite_patch() (
+  cd "$1" || exit 1
+  if git diff --quiet --ignore-submodules=dirty HEAD; then
+    git apply "$pglite_patch" || exit 1
+    exit 0
+  fi
+
+  # A reverse dry run alone would accept unrelated edits in the cached build.
+  GIT_INDEX_FILE=$(mktemp .git/patch-index.XXXXXX) || exit 1
+  export GIT_INDEX_FILE
+  trap 'rm -f "$GIT_INDEX_FILE"' EXIT
+  git read-tree HEAD &&
+    git apply --cached "$pglite_patch" &&
+    git diff --quiet --ignore-submodules=dirty
+)
+
 prepare_source_tree() {
   tree=$1
   tree_postgres="$tree/postgres-pglite"
@@ -109,6 +129,11 @@ prepare_source_tree() {
   if [ "$actual_postgres_revision" != "$postgres_revision" ]; then
     echo "Expected postgres-pglite revision $postgres_revision, got $actual_postgres_revision" >&2
     return 1
+  fi
+
+  if ! apply_pglite_patch "$tree"; then
+    echo "The PGlite source tree has unexpected modifications." >&2
+    exit 1
   fi
 
   if git -C "$tree_postgres" apply --reverse --check \

@@ -6,6 +6,7 @@ import { resolve } from 'node:path'
 import test from 'node:test'
 
 const projectRoot = resolve(import.meta.dirname, '../..')
+const enginePatches = ['patches/postgres-pglite-analyzer.patch', 'patches/pglite-result-decoding.patch']
 const nativeSourceDirectory = resolve(projectRoot, 'engine/postgres_typed_sql_analyzer')
 
 async function nativeSources(): Promise<string[]> {
@@ -21,10 +22,9 @@ async function copyIdentityFixture(): Promise<string> {
   await mkdir(resolve(root, 'patches'), { recursive: true })
   await mkdir(resolve(root, 'engine/postgres_typed_sql_analyzer'), { recursive: true })
   await cp(resolve(projectRoot, 'scripts/prepare-engine.sh'), resolve(root, 'scripts/prepare-engine.sh'))
-  await cp(
-    resolve(projectRoot, 'patches/postgres-pglite-analyzer.patch'),
-    resolve(root, 'patches/postgres-pglite-analyzer.patch')
-  )
+  for (const patch of enginePatches) {
+    await cp(resolve(projectRoot, patch), resolve(root, patch))
+  }
   await Promise.all(
     sources.map((nativeSource) =>
       cp(
@@ -53,6 +53,7 @@ test('engine cache identity declares every native input', async (context) => {
   assert.match(output, /^cache-format=4$/m)
   assert.match(output, /^pglite-revision=25d0a55e1f1e4c59f26d9e125150dda88a33fd00$/m)
   assert.match(output, /^postgres-pglite-revision=7b4ee5086055dc5e54ae1e13e487888249438e68$/m)
+  assert.match(output, /^pglite-result-decoding-patch=[0-9a-f]+$/m)
   assert.match(output, /^postgres-pglite-patch=[0-9a-f]+$/m)
   assert.deepEqual(
     [...output.matchAll(/^native-source:([^=]+)=/gm)].map((match) => match[1]),
@@ -80,7 +81,7 @@ test('engine cache identity invalidates when each native input or patch changes'
 
   for (const input of [
     ...sources.map((nativeSource) => `engine/postgres_typed_sql_analyzer/${nativeSource}`),
-    'patches/postgres-pglite-analyzer.patch',
+    ...enginePatches,
   ]) {
     const root = await copyIdentityFixture()
     roots.push(root)
@@ -106,6 +107,7 @@ test('staging validation rejects output built for another analyzer identity', as
     try {
       execFileSync('sh', [resolve(root, 'scripts/prepare-engine.sh'), '--verify-built'], {
         cwd: root,
+        env: { ...process.env, PGLITE_SOURCE_DIR: source },
         stdio: 'pipe',
       })
     } catch (error) {

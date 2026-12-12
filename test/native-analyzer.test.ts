@@ -233,6 +233,14 @@ async function installSortKeyOperatorClass(
       function 1 public.${name}_compare(public.${name}, public.${name})`)
 }
 
+testWithDatabase('the analysis database decodes adjacent UTF-8, empty, null and binary fields', async (database) => {
+  const { rows } = await database.query(
+    `select $1::text as "名前", '' as empty, null::text as missing, decode('00ff80', 'hex') as bytes, 42 as n`,
+    ['café 🌏']
+  )
+  assert.deepEqual(rows, [{ 名前: 'café 🌏', empty: '', missing: null, bytes: new Uint8Array([0, 255, 128]), n: 42 }])
+})
+
 testWithDatabase('native analyzer exposes the versioned PostgreSQL query envelope', async (database) => {
   const analysis = await analyze(
     database,
