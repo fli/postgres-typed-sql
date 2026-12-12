@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import test from 'node:test'
 
 import {
   buildTypedSqlPostgresIrFromCompiledConfigs,
@@ -7,6 +8,7 @@ import {
   type TypedSqlPostgresIrColumn,
 } from '../src/analyzer-ir.js'
 import type { PostgresQueryable } from '../src/database.js'
+import { analyzerExprChildren } from '../src/postgres-analyzer-model.js'
 
 import { analysisConfig as config, testWithDatabase } from './analyzer-test-support.js'
 
@@ -60,6 +62,30 @@ function firstEnvelopeQuery(analysis: MutableEnvelopeObject): MutableEnvelopeObj
   const statement = envelopeObject(envelopeArray(analysis.statements)[0])
   return envelopeObject(envelopeArray(statement.queries)[0])
 }
+
+test('visits expression children in order and retains repeated arguments across target wrappers', () => {
+  const param = (paramId: number) => ({ tag: 'Param', paramId })
+  const repeated = param(13)
+  const children = analyzerExprChildren({
+    tag: 'UNRECOGNIZED',
+    aggfilter: param(1),
+    arg: param(2),
+    condition: param(3),
+    defresult: param(4),
+    elementExpr: param(5),
+    expr: param(6),
+    result: param(7),
+    testExpr: param(8),
+    elements: [param(9), param(10)],
+    whenClauses: [param(11), param(12)],
+    args: [repeated, { expr: null }, {}, { expr: param(14) }, { expr: repeated }],
+  })
+  assert.deepEqual(
+    children.map((child) => child.paramId),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 13]
+  )
+  assert.deepEqual(analyzerExprChildren({ tag: 'CaseExpr', arg: null, whenClauses: [] }), [])
+})
 
 testWithDatabase('refreshes column nullability as NOT NULL and CHECK constraints change', async (database) => {
   await database.query('create table public.column_probe (value integer)')

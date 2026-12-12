@@ -313,27 +313,25 @@ export function staticVariadicFunctionArguments(expr: PgAnalyzerExpr): StaticVar
 
 export function analyzerExprChildren(expr: PgAnalyzerExpr): readonly PgAnalyzerExpr[] {
   const children: PgAnalyzerExpr[] = []
-  for (const key of [
-    'aggfilter',
-    'arg',
-    'condition',
-    'defresult',
-    'elementExpr',
-    'expr',
-    'result',
-    'testExpr',
-  ] as const) {
-    const child = expr[key]
-    if (child) {
-      children.push(child)
-    }
-  }
-  children.push(...(expr.elements ?? []))
-  children.push(...(expr.whenClauses ?? []))
-  for (const arg of expr.args ?? []) {
-    const child = targetExprFromAggregateArg(arg)
-    if (child) {
-      children.push(child)
+  const { aggfilter, arg, condition, defresult, elementExpr, expr: nested, result, testExpr } = expr
+  if (aggfilter) children.push(aggfilter)
+  if (arg) children.push(arg)
+  if (condition) children.push(condition)
+  if (defresult) children.push(defresult)
+  if (elementExpr) children.push(elementExpr)
+  if (nested) children.push(nested)
+  if (result) children.push(result)
+  if (testExpr) children.push(testExpr)
+
+  const elements = expr.elements
+  if (elements != null) children.push(...elements)
+  const whenClauses = expr.whenClauses
+  if (whenClauses != null) children.push(...whenClauses)
+  const args = expr.args
+  if (args != null) {
+    for (const rawArg of args) {
+      const child = targetExprFromAggregateArg(rawArg)
+      if (child) children.push(child)
     }
   }
   return children
