@@ -1662,8 +1662,12 @@ export async function analyzeTypedSqlSource(
 ): Promise<QueryAnalysis> {
   const parsed = parseTypedSqlConfig(input)
   const compiled = compileTypedSql(parsed, input.config.naming.parameterProperties)
-  const isProjectionSource = input.projectionContents?.has(input.sourcePath)
-  const sharedProjections = isProjectionSource ? undefined : input.sharedProjections
+  // A projection runs separately from its siblings. Only a full batch can populate the cache.
+  const savedProjection = input.projectionContents?.get(input.sourcePath)
+  const sharedProjections =
+    savedProjection === undefined || (input.sharedProjections?.contracts && savedProjection === input.content)
+      ? input.sharedProjections
+      : undefined
   const projections = sharedProjections?.contracts
     ? []
     : (await readProjectionConfigs(input.config, [parsed], input.projectionContents)).map((config) =>

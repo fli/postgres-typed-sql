@@ -366,6 +366,8 @@ test('project analysis shares contract projections with the same facts as standa
   for (const statement of snapshot.statements) {
     assert.deepEqual(statement, await project.analyze(statement.source, await readFile(statement.source, 'utf8')))
   }
+  assert.match(await project.compile(projection, 'select :id::int4 as draftid'), /draftid/u)
+  assert.deepEqual(await project.analyze(query.source, sql), query)
   await writeFile(external, 'select 1 as available')
   await assert.rejects(project.compile(query.source, sql), /SQL configuration input changed.*external\.typed\.sql/u)
   await writeFile(external, 'select true as available')
@@ -381,8 +383,11 @@ async function openProjectWithSingleUseProjection(t: test.TestContext, config: P
     sql
   )
   t.after(() => rm(root, { recursive: true, force: true }))
-  await writeFile(join(root, 'queries/second.typed.sql'), sql)
-  await writeFile(join(root, 'external.typed.sql'), "select 1 as item_id from unnest('{1}'::probe_value[])")
+  const projection = join(root, 'queries/second.typed.sql')
+  const saved = 'select true as available'
+  const external = join(root, 'external.typed.sql')
+  await writeFile(projection, saved)
+  await writeFile(external, "select 1 as item_id from unnest('{1}'::probe_value[])")
   const configPath = join(root, 'postgres-typed-sql.config.mjs')
   const options = {
     schema: 'schema.sql',
@@ -393,14 +398,16 @@ async function openProjectWithSingleUseProjection(t: test.TestContext, config: P
         schema: 'public',
         name: 'project_item',
         argumentTypes: [],
-        returns: { projection: 'external.typed.sql' },
+        returns: {
+          object: { item: { projection: 'external.typed.sql' }, stock: { projection: 'queries/second.typed.sql' } },
+        },
       },
     ],
   } satisfies PostgresTypedSqlConfig
   await writeFile(configPath, `export default ${JSON.stringify(options)}`)
   const project = await openQueryProject(configPath)
   t.after(() => project.close())
-  return { project, source: join(root, 'queries/query.typed.sql'), sql }
+  return { project, source: join(root, 'queries/query.typed.sql'), sql, projection, saved, external }
 }
 
 test('stable catalog reuse still analyzes each JSONB projection for each statement by default', async (t) => {
@@ -424,6 +431,24 @@ test('opted-in requests share projections until an analysis error resets the dat
     assert.equal(await project.compile(source, sql), text)
     await assert.rejects(project.analyze(source, probe), /query\.typed\.sql:.*nextval: reached maximum value/u)
   }
+})
+
+test('only a saved projection can reuse contracts already resolved by a regular statement', async (t) => {
+  const { project, source, sql, projection, saved, external } = await openProjectWithSingleUseProjection(t, {
+    assumeRepeatableProjectionAnalysis: true,
+  })
+  const exhausted = /external\.typed\.sql:.*nextval: reached maximum value/u
+  // A projection analyzed first resolves its siblings separately and leaves the shared contracts empty.
+  const text = await project.compile(projection, saved)
+  await assert.rejects(project.compile(source, sql), exhausted)
+
+  await project.compile(source, sql)
+  assert.equal((await project.analyze(projection, saved)).moduleText, text)
+  await assert.rejects(project.compile(projection, 'select true as published'), exhausted)
+
+  // Even with cached contracts, PostgreSQL must analyze the requested projection itself.
+  await project.compile(source, sql)
+  await assert.rejects(project.analyze(external, await readFile(external, 'utf8')), exhausted)
 })
 
 test('statement reuse checks projection and schema inputs even when all project files match', async (t) => {
