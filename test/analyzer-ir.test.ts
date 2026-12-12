@@ -2530,6 +2530,45 @@ testWithDatabase('row-bound traversal retains exact CTE and correlated subquery 
   assert.deepEqual((await database.query(statements[2] as string)).rows, [{ value: 2 }])
 })
 
+testWithDatabase('keeps limits local to each reference to a shared CTE', async (database) => {
+  const sql = `with seed(value) as (values (1), (2))
+    (select value from seed limit 1)
+    union all select value from seed`
+  const { queries } = await buildTypedSqlPostgresIrFromCompiledConfigs(database, [config('sharedSeed', sql)])
+  assert.deepEqual(queries[0]?.rowBounds, {
+    max: 3,
+    min: 3,
+    proof: 'union_all(cte_projection:values_2_rows+constant_limit_1,cte_projection:values_2_rows)',
+  })
+})
+
+testWithDatabase('resolves a correlated CTE under the predicate facts of each CASE arm', async (database) => {
+  const sql = `select (
+    with seed as (select 1 as value where src.n is null)
+    select case when src.n is null then (select value from seed) else (select value from seed) end
+  ) as value from (values (null), (1)) src(n)`
+  const { queries } = await buildTypedSqlPostgresIrFromCompiledConfigs(database, [config('correlatedSeed', sql)])
+  assert.deepEqual(queries[0]?.resultColumns[0]?.nullability, {
+    evidence: 'case:scalar_sublink_empty_query',
+    kind: 'nullable',
+  })
+})
+
+testWithDatabase('rejects a CTE cycle when a prior traversal reached the aggregate as a leaf', async (database) => {
+  const sql = `with seed as (select 1), totals as (select sum(1) as total from seed),
+    projected as (select 1 as value from totals)
+    select (select 1 from totals), (select value from projected), (select total from totals)`
+  const corrupted = corruptAnalyzerEnvelope(database, (analysis) => {
+    const ctes = envelopeArray(firstEnvelopeQuery(analysis).cteList)
+    const totals = envelopeObject(envelopeObject(ctes[1]).query)
+    envelopeObject(envelopeArray(totals.rtable)[0]).cteName = 'projected'
+  })
+  await assert.rejects(
+    buildTypedSqlPostgresIrFromCompiledConfigs(corrupted, [config('cyclicTotals', sql)]),
+    /cyclic query row-bound ownership/u
+  )
+})
+
 testWithDatabase('deep expanded views keep set-operation bodies and nullable output evidence', async (database) => {
   await database.query('create view public.depth_leaf as select 1 as value union all select null::integer')
   for (let level = 1; level <= 24; level++) {

@@ -288,10 +288,20 @@ interface PredicateWork {
     PgAnalyzerQuery,
     Record<QueryEvaluationPhase, WeakMap<PgAnalyzerExpr, string | null>>
   >
+  readonly rowBounds: WeakMap<
+    QueryScope,
+    { readonly bounds: TypedSqlPostgresIrRowBounds; readonly queries: ReadonlySet<PgAnalyzerQuery> }
+  >
   readonly queryScopes: WeakMap<
     PgAnalyzerQuery,
     { root: QueryScope | undefined; parents: WeakMap<QueryScope, QueryScope> }
   >
+}
+
+interface RowBoundPath {
+  readonly query: PgAnalyzerQuery
+  readonly parent?: RowBoundPath
+  readonly queries?: Set<PgAnalyzerQuery>
 }
 
 interface QueryScope {
@@ -1029,7 +1039,7 @@ function uniqueIndexRowBounds(catalog: CatalogFacts, scope: QueryScope): TypedSq
 function uniqueJoinRowBounds(
   catalog: CatalogFacts,
   scope: QueryScope,
-  seen: readonly PgAnalyzerQuery[]
+  path: RowBoundPath
 ): TypedSqlPostgresIrRowBounds | null {
   const { query } = scope
   if (
@@ -1057,7 +1067,7 @@ function uniqueJoinRowBounds(
     let bounds: TypedSqlPostgresIrRowBounds = { max: null, min: 0, proof: 'unbounded' }
     const source = rowBoundSource(scope, rte)
     if (source) {
-      bounds = inferRowBounds(catalog, source.scope, seen)
+      bounds = inferRowBounds(catalog, source.scope, path)
     } else if (rte.kind === 'VALUES' && rte.valuesLists) {
       const count = rte.valuesLists.length
       bounds = { max: count, min: count, proof: `values_${count}_rows` }
@@ -1126,7 +1136,7 @@ function finiteQualAlternatives(
 function finiteKeyAlternativeRowBounds(
   catalog: CatalogFacts,
   scope: QueryScope,
-  seen: readonly PgAnalyzerQuery[]
+  path: RowBoundPath
 ): TypedSqlPostgresIrRowBounds | null {
   const { query } = scope
   if (
@@ -1157,7 +1167,7 @@ function finiteKeyAlternativeRowBounds(
     const branch = { ...query, whereQual }
     const bounds =
       uniqueIndexRowBounds(catalog, queryScope(branch, scope.parent, scope.work)) ??
-      uniqueJoinRowBounds(catalog, queryScope(branch, scope.parent, scope.work), seen)
+      uniqueJoinRowBounds(catalog, queryScope(branch, scope.parent, scope.work), path)
     if (bounds?.max === null || bounds?.max === undefined) return null
     max += bounds.max
     if (!Number.isSafeInteger(max)) return null
@@ -1291,7 +1301,7 @@ function rowBoundSource(
 function projectionSourceRowBounds(
   catalog: CatalogFacts,
   scope: QueryScope,
-  seen: readonly PgAnalyzerQuery[]
+  path: RowBoundPath
 ): TypedSqlPostgresIrRowBounds | null {
   const { query } = scope
   if (query.commandType !== 'SELECT' || !hasSimpleProjection(query) || query.hasHavingQual === true) {
@@ -1303,7 +1313,7 @@ function projectionSourceRowBounds(
     return null
   }
 
-  const sourceBounds = inferRowBounds(catalog, source.scope, seen)
+  const sourceBounds = inferRowBounds(catalog, source.scope, path)
   return {
     max: sourceBounds.max,
     min: query.whereQual ? 0 : (query.distinctClauseCount ?? 0) > 0 ? Math.min(sourceBounds.min, 1) : sourceBounds.min,
@@ -1336,7 +1346,7 @@ function exactValuesRowBounds(query: PgAnalyzerQuery): TypedSqlPostgresIrRowBoun
 function groupedSourceRowBounds(
   catalog: CatalogFacts,
   scope: QueryScope,
-  seen: readonly PgAnalyzerQuery[]
+  path: RowBoundPath
 ): TypedSqlPostgresIrRowBounds | null {
   const { query } = scope
   if (
@@ -1361,7 +1371,7 @@ function groupedSourceRowBounds(
     return null
   }
 
-  const sourceBounds = inferRowBounds(catalog, sourceQuery.scope, seen)
+  const sourceBounds = inferRowBounds(catalog, sourceQuery.scope, path)
   return {
     max: sourceBounds.max,
     min: query.whereQual || query.hasHavingQual === true || sourceBounds.min === 0 ? 0 : 1,
@@ -1381,7 +1391,7 @@ function setOperationRowBounds(
   catalog: CatalogFacts,
   scope: QueryScope,
   operation: PgAnalyzerSetOperation,
-  seen: readonly PgAnalyzerQuery[]
+  path: RowBoundPath
 ): TypedSqlPostgresIrRowBounds {
   const { query } = scope
   if (operation.kind === 'leaf') {
@@ -1391,11 +1401,11 @@ function setOperationRowBounds(
         `internal analyzer envelope inconsistency: set-operation leaf RTE ${operation.rtindex} is missing its query`
       )
     }
-    return inferRowBounds(catalog, queryScope(leafQuery, scope), seen)
+    return inferRowBounds(catalog, queryScope(leafQuery, scope), path)
   }
 
-  const left = setOperationRowBounds(catalog, scope, operation.left, seen)
-  const right = setOperationRowBounds(catalog, scope, operation.right, seen)
+  const left = setOperationRowBounds(catalog, scope, operation.left, path)
+  const right = setOperationRowBounds(catalog, scope, operation.right, path)
   switch (operation.operation) {
     case 'UNION':
       return {
@@ -1422,11 +1432,7 @@ function setOperationRowBounds(
   }
 }
 
-function inferBaseRowBounds(
-  catalog: CatalogFacts,
-  scope: QueryScope,
-  seen: readonly PgAnalyzerQuery[]
-): TypedSqlPostgresIrRowBounds {
+function inferBaseRowBounds(catalog: CatalogFacts, scope: QueryScope, path: RowBoundPath): TypedSqlPostgresIrRowBounds {
   const { query } = scope
   if (resultTargets(query).length === 0 && query.commandType !== 'SELECT') {
     return { max: 0, min: 0, proof: 'no_result_columns' }
@@ -1449,7 +1455,7 @@ function inferBaseRowBounds(
     return { max: null, min: 0, proof: 'target_srf' }
   }
   if (query.setOperation) {
-    return setOperationRowBounds(catalog, scope, query.setOperation, seen)
+    return setOperationRowBounds(catalog, scope, query.setOperation, path)
   }
   if (query.hasSetOperations === true) {
     throw new Error('internal analyzer envelope inconsistency: query has set operations without a set-operation tree')
@@ -1464,17 +1470,17 @@ function inferBaseRowBounds(
   if (uniqueBounds) {
     return uniqueBounds
   }
-  const uniqueJoinBounds = uniqueJoinRowBounds(catalog, scope, seen)
+  const uniqueJoinBounds = uniqueJoinRowBounds(catalog, scope, path)
   if (uniqueJoinBounds) {
     return uniqueJoinBounds
   }
-  const finiteKeyBounds = finiteKeyAlternativeRowBounds(catalog, scope, seen)
+  const finiteKeyBounds = finiteKeyAlternativeRowBounds(catalog, scope, path)
   if (finiteKeyBounds) return finiteKeyBounds
-  const projectionBounds = projectionSourceRowBounds(catalog, scope, seen)
+  const projectionBounds = projectionSourceRowBounds(catalog, scope, path)
   if (projectionBounds) {
     return projectionBounds
   }
-  const groupedBounds = groupedSourceRowBounds(catalog, scope, seen)
+  const groupedBounds = groupedSourceRowBounds(catalog, scope, path)
   if (groupedBounds) {
     return groupedBounds
   }
@@ -1500,21 +1506,27 @@ function inferBaseRowBounds(
   return { max: null, min: 0, proof: 'unbounded' }
 }
 
-function inferRowBounds(
-  catalog: CatalogFacts,
-  scope: QueryScope,
-  seen: readonly PgAnalyzerQuery[] = []
-): TypedSqlPostgresIrRowBounds {
-  const { query } = scope
-  if (seen.includes(query)) {
-    throw new Error('internal analyzer envelope inconsistency: cyclic query row-bound ownership')
+function inferRowBounds(catalog: CatalogFacts, scope: QueryScope, parent?: RowBoundPath): TypedSqlPostgresIrRowBounds {
+  const { query, work } = scope
+  let entry = work.rowBounds.get(scope)
+  // A CTE can be reached along different paths. Any query in a reused
+  // subtree can close a cycle with an ancestor of the current path.
+  for (let ancestor = parent; ancestor; ancestor = ancestor.parent) {
+    if (ancestor.query === query || entry?.queries.has(ancestor.query)) {
+      throw new Error('internal analyzer envelope inconsistency: cyclic query row-bound ownership')
+    }
   }
-  const nestedSeen = [...seen, query]
-  return applyLimitBounds(
-    catalog,
-    query,
-    finiteDistinctGroupingBounds(catalog, scope, inferBaseRowBounds(catalog, scope, nestedSeen))
-  )
+  if (!entry) {
+    const queries = new Set([query])
+    const base = inferBaseRowBounds(catalog, scope, { query, parent, queries })
+    const bounds = applyLimitBounds(catalog, query, finiteDistinctGroupingBounds(catalog, scope, base))
+    entry = { bounds, queries }
+    work.rowBounds.set(scope, entry)
+  }
+  if (parent?.queries) {
+    for (const dependency of entry.queries) parent.queries.add(dependency)
+  }
+  return entry.bounds
 }
 
 function isDataModifyingCommand(
@@ -2951,7 +2963,7 @@ function aggregateSourceIsNonempty(catalog: CatalogFacts, scope: QueryScope): bo
   const source = query.rtable?.[(node.rtindex ?? 0) - 1]
   if (source?.kind === 'VALUES') return (source.valuesLists?.length ?? 0) > 0
   const rowSource = rowBoundSource(scope, source)
-  return rowSource !== null && inferRowBounds(catalog, rowSource.scope, [query]).min > 0
+  return rowSource !== null && inferRowBounds(catalog, rowSource.scope, { query }).min > 0
 }
 
 function havingProvesAggregateInput(
@@ -4405,7 +4417,12 @@ function exactJsonbFunctionOid(
 
 function normalizeCompiledIr(catalog: CatalogFacts, analyzed: AnalyzedCompiledConfig): TypedSqlPostgresIr {
   const { analysis, config, primaryQuery: query, rewrittenQueries } = analyzed
-  const rootScope = queryScope(query, null, { catalog, expressionKeys: new WeakMap(), queryScopes: new WeakMap() })
+  const rootScope = queryScope(query, null, {
+    catalog,
+    expressionKeys: new WeakMap(),
+    queryScopes: new WeakMap(),
+    rowBounds: new WeakMap(),
+  })
 
   const resultColumns = resultTargets(query).map((target, outputIndex): TypedSqlPostgresIrColumn => {
     const expr = target.expr
