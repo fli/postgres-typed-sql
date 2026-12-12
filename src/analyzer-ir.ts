@@ -103,13 +103,15 @@ const ANALYZER_SQL_FUNCTION = 'pg_temp.postgres_typed_sql_analyze'
 
 const ANALYSIS_CATALOG_CACHE_LIMIT = 1024
 
+type CatalogRowsByOid<Row> = Map<number, readonly Row[]>
+
 interface AnalysisCatalogCache {
-  readonly checks: Map<string, readonly CheckConstraintLiteralUnionFact[]>
-  readonly columns: Map<string, readonly ColumnCatalogRow[]>
-  readonly equalityOperators: Map<string, readonly UniqueEqualityOperatorCatalogRow[]>
-  readonly indexes: Map<string, readonly UniqueIndexCatalogRow[]>
-  readonly procs: Map<string, readonly ProcCatalogRow[]>
-  readonly types: Map<string, ReadonlyMap<number, PostgresTypeFact>>
+  readonly checks: CatalogRowsByOid<CheckConstraintLiteralUnionFact>
+  readonly columns: CatalogRowsByOid<ColumnCatalogRow>
+  readonly equalityOperators: CatalogRowsByOid<UniqueEqualityOperatorCatalogRow>
+  readonly indexes: CatalogRowsByOid<UniqueIndexCatalogRow>
+  readonly procs: CatalogRowsByOid<ProcCatalogRow>
+  readonly types: CatalogRowsByOid<PostgresTypeFact>
 }
 
 const analysisCatalogCaches = new WeakMap<PostgresQueryable, AnalysisCatalogCache>()
@@ -127,22 +129,37 @@ export function enableAnalysisCatalogReuse(client: PostgresQueryable): void {
   }
 }
 
-async function cachedCatalogValue<T>(
-  cache: Map<string, T> | undefined,
+async function cachedCatalogRows<Row>(
+  cache: CatalogRowsByOid<Row> | undefined,
   oids: readonly number[],
-  load: () => Promise<T>
-): Promise<T> {
-  if (!cache) return load()
-  const key = JSON.stringify(oids)
-  const cached = cache.get(key)
-  if (cached !== undefined) return cached
-  const value = await load()
-  if (cache.size >= ANALYSIS_CATALOG_CACHE_LIMIT) {
-    const oldest = cache.keys().next().value
-    if (oldest !== undefined) cache.delete(oldest)
+  rowOid: (row: Row) => number,
+  load: (oids: readonly number[]) => Promise<readonly Row[]>
+): Promise<readonly Row[]> {
+  if (!cache) return load(oids)
+
+  const missing = new Map<number, Row[]>()
+  const groups = oids.map((oid) => {
+    const cached = cache.get(oid)
+    if (cached) return cached
+    const rows: Row[] = []
+    missing.set(oid, rows)
+    return rows
+  })
+
+  if (missing.size > 0) {
+    // Cache empty groups too, but only after the entire lookup succeeds.
+    for (const row of await load([...missing.keys()])) {
+      missing.get(rowOid(row))?.push(row)
+    }
+    for (const [oid, group] of missing) {
+      cache.set(oid, group)
+      if (cache.size > ANALYSIS_CATALOG_CACHE_LIMIT) {
+        const oldest = cache.keys().next().value
+        if (oldest !== undefined) cache.delete(oldest)
+      }
+    }
   }
-  cache.set(key, value)
-  return value
+  return groups.flat()
 }
 
 function dollarQuotedSqlText(sql: string): string {
@@ -1755,10 +1772,11 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
 
   const procs = new Map<number, ProcCatalogRow>()
   if (procOids.size > 0) {
-    const rows = await cachedCatalogValue(
+    const rows = await cachedCatalogRows(
       cache?.procs,
       [...procOids],
-      async () =>
+      (row) => row.oid,
+      async (oids) =>
         (
           await client.query<ProcCatalogRow>(
             `
@@ -1771,7 +1789,7 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
           on namespace.oid = p.pronamespace
         where p.oid = any($1::oid[])
       `,
-            [[...procOids]]
+            [oids]
           )
         ).rows
     )
@@ -1782,10 +1800,11 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
 
   const columns = new Map<string, ColumnCatalogRow>()
   if (relationRelids.size > 0) {
-    const rows = await cachedCatalogValue(
+    const rows = await cachedCatalogRows(
       cache?.columns,
       [...relationRelids],
-      async () =>
+      (row) => row.relid,
+      async (oids) =>
         (
           await client.query<ColumnCatalogRow>(
             `
@@ -1807,7 +1826,7 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
           and a.attnum > 0
           and not a.attisdropped
       `,
-            [[...relationRelids]]
+            [oids]
           )
         ).rows
     )
@@ -1820,18 +1839,27 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
   // Whole-row JSON conversions need every visible attribute type, even when
   // the parsed expression only mentions the relation's composite type.
   typeOids.add(25)
-  const typeFacts = await cachedCatalogValue(cache?.types, [...typeOids], () =>
-    loadPostgresTypeFacts(client, [...typeOids])
-  )
-  const types = cache ? structuredClone(typeFacts) : typeFacts
+  let types: ReadonlyMap<number, PostgresTypeFact>
+  if (cache) {
+    const facts = await cachedCatalogRows(
+      cache.types,
+      [...typeOids],
+      (fact) => fact.pgTypeOid,
+      async (oids) => [...(await loadPostgresTypeFacts(client, oids)).values()]
+    )
+    types = new Map(structuredClone(facts).map((fact) => [fact.pgTypeOid, fact]))
+  } else {
+    types = await loadPostgresTypeFacts(client, [...typeOids])
+  }
 
   const uniqueIndexesByRelid = new Map<number, UniqueIndexCatalogRow[]>()
   const uniqueEqualityOperators = new Set<string>()
   if (relationRelids.size > 0) {
-    const rows = await cachedCatalogValue(
+    const rows = await cachedCatalogRows(
       cache?.indexes,
       [...relationRelids],
-      async () =>
+      (row) => row.relid,
+      async (oids) =>
         (
           await client.query<UniqueIndexCatalogRow>(
             `
@@ -1888,7 +1916,7 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
           relation_class.relname
         having count(*) = i.indnkeyatts
       `,
-            [[...relationRelids]]
+            [oids]
           )
         ).rows
     )
@@ -1921,10 +1949,11 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
 
     const opfamilyOids = [...new Set(rows.flatMap((row) => row.opfamily_oids))]
     if (opfamilyOids.length > 0) {
-      const equalityRows = await cachedCatalogValue(
+      const equalityRows = await cachedCatalogRows(
         cache?.equalityOperators,
         opfamilyOids,
-        async () =>
+        (row) => row.amopfamily,
+        async (oids) =>
           (
             await client.query<UniqueEqualityOperatorCatalogRow>(
               `
@@ -1944,7 +1973,7 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
             and access_method.amname = 'btree'
             and implementation.proisstrict
         `,
-              [opfamilyOids]
+              [oids]
             )
           ).rows
       )
@@ -1956,8 +1985,11 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
 
   const checkConstraintTypesByColumn = new Map<string, CheckConstraintLiteralUnionFact>()
   if (relationRelids.size > 0) {
-    const checks = await cachedCatalogValue(cache?.checks, [...relationRelids], () =>
-      loadCheckConstraintLiteralUnionFacts(client, { relids: [...relationRelids] })
+    const checks = await cachedCatalogRows(
+      cache?.checks,
+      [...relationRelids],
+      (fact) => fact.relid,
+      (relids) => loadCheckConstraintLiteralUnionFacts(client, { relids })
     )
     for (const fact of cache ? structuredClone(checks) : checks) {
       checkConstraintTypesByColumn.set(checkConstraintLiteralUnionColumnKey(fact), fact)

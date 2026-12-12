@@ -120,6 +120,72 @@ testWithDatabase('reuses successful catalog reads without skipping statement or 
   assert.deepEqual(calls, uncachedOtherCalls)
 })
 
+testWithDatabase('loads only missing catalog OIDs and isolates overlapping results', async (database) => {
+  await database.query('create table public.events (day date primary key)')
+  const account = config('account', 'select role, status from public.accounts where id = $1', ['id'])
+  const event = config('event', 'select day from public.events where day = $1', ['day'])
+  const reads = new Map<string, number[]>()
+  const client: PostgresQueryable = {
+    query<Row>(text: string, params?: readonly unknown[]) {
+      const oids = params?.[0]
+      if (Array.isArray(oids)) reads.set(text, [...(reads.get(text) ?? []), ...oids])
+      return database.query<Row>(text, params)
+    },
+  }
+  const analyzeBoth = () => buildTypedSqlPostgresIrFromCompiledConfigs(client, [account, event])
+  const baseline = await analyzeBoth()
+  const uncachedReads = new Map(reads)
+  assert.ok(uncachedReads.size > 0)
+  reads.clear()
+
+  enableAnalysisCatalogReuse(client)
+  const first = await buildTypedSqlPostgresIrFromCompiledConfigs(client, [account])
+  const [role, status] = first.queries[0]?.resultColumns ?? []
+  assert.ok(role?.checkConstraintType?.kind === 'literalUnion')
+  assert.ok(status?.pgEnumLabels)
+  Object.assign(role.checkConstraintType.labels, { 0: 'mutated' })
+  Object.assign(status.pgEnumLabels, { 0: 'mutated' })
+
+  const missing = new Map<string, number[]>()
+  for (const [sql, oids] of uncachedReads) {
+    const known = reads.get(sql)
+    assert.ok(known?.length)
+    const needed = oids.filter((oid) => !known.includes(oid))
+    if (needed.length > 0) missing.set(sql, needed)
+  }
+  assert.ok(missing.size > 0)
+  reads.clear()
+  assert.deepEqual(await analyzeBoth(), baseline)
+  assert.deepEqual(reads, missing)
+
+  reads.clear()
+  const eventOnly = await buildTypedSqlPostgresIrFromCompiledConfigs(client, [event])
+  assert.deepEqual(eventOnly, await buildTypedSqlPostgresIrFromCompiledConfigs(database, [event]))
+  assert.equal(reads.size, 0)
+})
+
+testWithDatabase('retries a failed catalog read on an overlapping request', async (database) => {
+  const account = config('account', 'select role from public.accounts')
+  const post = config('post', 'select title from public.posts')
+  const failure = new Error('catalog unavailable')
+  let fail = false
+  const client: PostgresQueryable = {
+    async query<Row>(text: string, params?: readonly unknown[]) {
+      if (fail && text.includes('from pg_class c')) throw failure
+      return database.query<Row>(text, params)
+    },
+  }
+  enableAnalysisCatalogReuse(client)
+  await buildTypedSqlPostgresIrFromCompiledConfigs(client, [account])
+  fail = true
+  await assert.rejects(buildTypedSqlPostgresIrFromCompiledConfigs(client, [account, post]), failure)
+  fail = false
+  assert.deepEqual(
+    await buildTypedSqlPostgresIrFromCompiledConfigs(client, [account, post]),
+    await buildTypedSqlPostgresIrFromCompiledConfigs(database, [account, post])
+  )
+})
+
 testWithDatabase('decodes native JSON text to the same values as the legacy jsonb transport', async (database) => {
   await database.query('create table public.transport_probe (id bigint, value text)')
   const statements = [
