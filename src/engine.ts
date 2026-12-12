@@ -12,20 +12,11 @@ import { uuid_ossp } from './vendor/pglite/contrib/uuid_ossp.js'
 
 import { bindTypedSqlPostgresAnalyzer } from './analyzer-ir.js'
 import type { PostgresQueryable } from './database.js'
+import { supportedExtensions } from './supported-extensions.js'
 
 export const postgresVersion = '18.3' as const
 
-export const supportedExtensions = [
-  'btree_gin',
-  'btree_gist',
-  'citext',
-  'hstore',
-  'pg_stat_statements',
-  'pg_trgm',
-  'pgcrypto',
-  'plpgsql',
-  'uuid-ossp',
-] as const
+export { supportedExtensions }
 
 export type SupportedExtension = (typeof supportedExtensions)[number]
 
