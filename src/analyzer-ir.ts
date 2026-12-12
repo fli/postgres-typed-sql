@@ -1515,25 +1515,24 @@ function inferBaseRowBounds(catalog: CatalogFacts, scope: QueryScope, path: RowB
 
 function inferRowBounds(catalog: CatalogFacts, scope: QueryScope, parent?: RowBoundPath): TypedSqlPostgresIrRowBounds {
   const { query, work } = scope
-  let entry = work.rowBounds.get(scope)
-  // A CTE can be reached along different paths. Any query in a reused
-  // subtree can close a cycle with an ancestor of the current path.
+  let cachedSubtree = work.rowBounds.get(scope)
   for (let ancestor = parent; ancestor; ancestor = ancestor.parent) {
-    if (ancestor.query === query || entry?.queries.has(ancestor.query)) {
+    const closesCycle = ancestor.query === query || cachedSubtree?.queries.has(ancestor.query)
+    if (closesCycle) {
       throw new Error('internal analyzer envelope inconsistency: cyclic query row-bound ownership')
     }
   }
-  if (!entry) {
+  if (!cachedSubtree) {
     const queries = new Set([query])
     const base = inferBaseRowBounds(catalog, scope, { query, parent, queries })
     const bounds = applyLimitBounds(catalog, query, finiteDistinctGroupingBounds(catalog, scope, base))
-    entry = { bounds, queries }
-    work.rowBounds.set(scope, entry)
+    cachedSubtree = { bounds, queries }
+    work.rowBounds.set(scope, cachedSubtree)
   }
   if (parent?.queries) {
-    for (const dependency of entry.queries) parent.queries.add(dependency)
+    for (const dependency of cachedSubtree.queries) parent.queries.add(dependency)
   }
-  return entry.bounds
+  return cachedSubtree.bounds
 }
 
 function isDataModifyingCommand(

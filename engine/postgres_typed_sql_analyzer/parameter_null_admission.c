@@ -305,6 +305,7 @@ indirect_parameter_walker(Node *node, void *opaque)
   }
   if (IsA(node, Query))
   {
+    enum { WHOLE_QUERY_ATTNUM = 0 };
     const Query *query = (const Query *) node;
     PtsQueryScope child = {query, context->scope};
     IndirectParameterContext nested = {context->usage, &child,
@@ -314,12 +315,11 @@ indirect_parameter_walker(Node *node, void *opaque)
     ListCell *cell;
     bool found;
 
-    /* Whole-row Vars expand into positive columns, leaving zero for the query. */
     MemSet(&key, 0, sizeof(key));
     key.query = query;
     key.owner = cached_indirect_scope(context->usage, context->scope);
     key.depth = context->depth;
-    key.output_attnum = 0;
+    key.output_attnum = WHOLE_QUERY_ATTNUM;
     entry = hash_search(context->usage->indirect_queries, &key, HASH_ENTER, &found);
     if (found)
       return entry->mentions_parameter;

@@ -272,7 +272,7 @@ export async function findTypedSqlFiles(
   const files = new Map<string, string>()
   // Node 21.0 through 21.3 expose the parent directory as path.
   type DiscoveryEntry = Dirent | (Omit<Dirent, 'parentPath'> & { readonly path: string })
-  async function walk(entries: readonly DiscoveryEntry[]): Promise<void> {
+  async function walkInOrder(entries: readonly DiscoveryEntry[]): Promise<void> {
     const selected = entries.filter((entry) =>
       entry.isDirectory()
         ? !ignoredDiscoveryDirectories.has(entry.name) && !entry.name.startsWith('.')
@@ -284,25 +284,24 @@ export async function findTypedSqlFiles(
         if (entry.isDirectory()) return readdir(path, { withFileTypes: true })
         return { path, canonical: await realpath(path) }
       })
-      // Consecutive directories can share a batch, but must finish before the next file or error.
-      const children: DiscoveryEntry[] = []
+      const pendingChildren: DiscoveryEntry[] = []
       for (const result of await Promise.allSettled(reads)) {
         if (result.status === 'rejected') {
-          await walk(children)
+          await walkInOrder(pendingChildren)
           throw result.reason
         }
         const item = result.value
         if (Array.isArray(item)) {
-          for (const child of item) children.push(child)
+          for (const child of item) pendingChildren.push(child)
           continue
         }
-        if (children.length > 0) {
-          await walk(children)
-          children.length = 0
+        if (pendingChildren.length > 0) {
+          await walkInOrder(pendingChildren)
+          pendingChildren.length = 0
         }
         if (!files.has(item.canonical)) files.set(item.canonical, item.path)
       }
-      if (children.length > 0) await walk(children)
+      if (pendingChildren.length > 0) await walkInOrder(pendingChildren)
     }
   }
 
@@ -314,7 +313,7 @@ export async function findTypedSqlFiles(
     }
   }
   for (const includeRoot of includeRoots.values()) {
-    await walk(await readdir(includeRoot, { withFileTypes: true }))
+    await walkInOrder(await readdir(includeRoot, { withFileTypes: true }))
   }
   return [...files.values()]
 }
@@ -1684,12 +1683,10 @@ export async function analyzeTypedSqlSource(
 ): Promise<QueryAnalysis> {
   const parsed = parseTypedSqlConfig(input)
   const compiled = compileTypedSql(parsed, input.config.naming.parameterProperties)
-  // A projection runs separately from its siblings. Only a full batch can populate the cache.
   const savedProjection = input.projectionContents?.get(input.sourcePath)
-  const sharedProjections =
+  const fullBatchOrReusableContracts =
     savedProjection === undefined || (input.sharedProjections?.contracts && savedProjection === input.content)
-      ? input.sharedProjections
-      : undefined
+  const sharedProjections = fullBatchOrReusableContracts ? input.sharedProjections : undefined
   const projections = sharedProjections?.contracts
     ? []
     : (await readProjectionConfigs(input.config, [parsed], input.projectionContents)).map((config) =>

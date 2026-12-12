@@ -269,15 +269,15 @@ export async function openQueryProject(
             const reply = (await request('project', {
               previousSnapshotId: previous && lastSnapshot?.id,
             })) as WorkerProjectReply
-            // Freeze new statements while references to the verified snapshot are still paths.
             deepFreeze(reply)
             const { snapshotId, statements: payload, ...snapshot } = reply
-            const bySource = previous && new Map(previous.statements.map((statement) => [statement.source, statement]))
-            const statements = payload.map((value) => {
-              if (typeof value !== 'string') return value
-              const statement = bySource?.get(value)
-              if (!statement) throw new Error(`Missing previous SQL statement: ${value}`)
-              return statement
+            const frozenStatementsBySource =
+              previous && new Map(previous.statements.map((statement) => [statement.source, statement]))
+            const statements = payload.map((statementOrSource) => {
+              if (typeof statementOrSource !== 'string') return statementOrSource
+              const restored = frozenStatementsBySource?.get(statementOrSource)
+              if (!restored) throw new Error(`Missing previous SQL statement: ${statementOrSource}`)
+              return restored
             })
             const analysis: ProjectAnalysis = {
               ...snapshot,
@@ -340,11 +340,10 @@ async function matchesVerifiedBytes(path: string, original: Buffer): Promise<boo
       matches = original.equals(await file.readFile())
     } else {
       const block = Buffer.allocUnsafe(Math.min(original.length, 1024 * 1024))
-      // Check EOF even after a mismatch so later read errors still reach the caller.
-      const limit = original.length + 1
+      const readLimitWithEofProbe = original.length + 1
       let offset = 0
-      while (offset < limit) {
-        const { bytesRead } = await file.read(block, 0, Math.min(block.length, limit - offset), null)
+      while (offset < readLimitWithEofProbe) {
+        const { bytesRead } = await file.read(block, 0, Math.min(block.length, readLimitWithEofProbe - offset), null)
         if (bytesRead === 0) break
         const end = offset + bytesRead
         matches &&= end <= original.length && block.compare(original, offset, end, 0, bytesRead) === 0

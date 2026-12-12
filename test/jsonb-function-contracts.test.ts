@@ -438,15 +438,14 @@ test('only a saved projection can reuse contracts already resolved by a regular 
     assumeRepeatableProjectionAnalysis: true,
   })
   const exhausted = /external\.typed\.sql:.*nextval: reached maximum value/u
-  // A projection analyzed first resolves its siblings separately and leaves the shared contracts empty.
-  const text = await project.compile(projection, saved)
+  const initialProjectionText = await project.compile(projection, saved)
   await assert.rejects(project.compile(source, sql), exhausted)
 
   await project.compile(source, sql)
-  assert.equal((await project.analyze(projection, saved)).moduleText, text)
+  const projectionWithCachedContracts = await project.analyze(projection, saved)
+  assert.equal(projectionWithCachedContracts.moduleText, initialProjectionText)
   await assert.rejects(project.compile(projection, 'select true as published'), exhausted)
 
-  // Even with cached contracts, PostgreSQL must analyze the requested projection itself.
   await project.compile(source, sql)
   await assert.rejects(project.analyze(external, await readFile(external, 'utf8')), exhausted)
 })
