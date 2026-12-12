@@ -34,6 +34,15 @@ test('config defaults generated imports and permits independent overrides', () =
   )
 })
 
+test('project statement reuse requires an explicit boolean opt-in', () => {
+  const schema = 'schema.sql'
+  assert.deepEqual(resolveConfig({ schema, assumeRepeatableStatementAnalysis: false }), resolveConfig({ schema }))
+  assert.throws(
+    () => resolveConfig({ schema, assumeRepeatableStatementAnalysis: 'false' as unknown as boolean }),
+    /assumeRepeatableStatementAnalysis must be a boolean/u
+  )
+})
+
 test('removed config options fail with migration guidance even for JavaScript callers', () => {
   for (const [option, value, message] of [
     ['packageImport', '@example/db', /packageImport is no longer supported/u],

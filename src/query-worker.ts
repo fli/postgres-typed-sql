@@ -170,6 +170,7 @@ async function main(): Promise<void> {
                 config,
                 projectionContents,
                 sharedProjections: config.assumeRepeatableProjectionAnalysis ? {} : undefined,
+                previousStatements: config.assumeRepeatableStatementAnalysis ? new Map() : undefined,
               }
               if (config.assumeStableAnalysisCatalog) enableAnalysisCatalogReuse(database)
             }
@@ -185,6 +186,10 @@ async function main(): Promise<void> {
                 const content = await readFile(statement.source)
                 if (createHash('sha256').update(content).digest('hex') !== statement.sourceSha256)
                   throw new Error(`SQL input changed during analysis: ${statement.source}`)
+              }
+              if (session.previousStatements) {
+                session.previousStatements.clear()
+                for (const statement of statements) session.previousStatements.set(statement.source, statement)
               }
               result = {
                 version: projectAnalysisVersion,

@@ -426,6 +426,22 @@ test('opted-in requests share projections until an analysis error resets the dat
   }
 })
 
+test('statement reuse checks projection and schema inputs even when all project files match', async (t) => {
+  const { project } = await openProjectWithSingleUseProjection(t, {
+    assumeRepeatableStatementAnalysis: true,
+    assumeRepeatableProjectionAnalysis: true,
+  })
+  const original = await project.analyzeProject()
+  assert.deepEqual(await project.analyzeProject(), original)
+  const projection = join(project.rootDir, 'external.typed.sql')
+  const saved = await readFile(projection, 'utf8')
+  await writeFile(projection, 'select false as changed')
+  await assert.rejects(project.analyzeProject(), /SQL configuration input changed.*external\.typed\.sql/u)
+  await writeFile(projection, saved)
+  await writeFile(join(project.rootDir, 'schema.sql'), 'create table changed (id int)')
+  await assert.rejects(project.analyzeProject(), /SQL configuration input changed.*schema\.sql/u)
+})
+
 test('contract projections infer nested fields and track external SQL inputs', async (t) => {
   const projectionSchema = `create function public.projection_contract(bad boolean) returns jsonb language sql as $$
     select case when bad then '{"kind":"ready","item":{"kind":"present","value":{"item_id":"wrong"}}}'::jsonb

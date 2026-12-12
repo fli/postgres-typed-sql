@@ -50,8 +50,8 @@ Direct imports and `openQueryProject()` can reuse catalog lookups within one ana
 and its name resolution stable for the session. This includes code reached during PostgreSQL parsing,
 such as type input functions. Catalog contents, search path, and settings that affect catalog output
 must stay stable. The default is `false`. The worker discards its database and catalog results after
-an analysis error or when the project closes. Source text and native statement analysis still run
-for each request.
+an analysis error or when the project closes. By itself, this option still runs native statement
+analysis for each request.
 
 Set `assumeRepeatableProjectionAnalysis: true` to reuse JSONB contract projections across
 `compile()`, `analyze()`, and `analyzeProject()` calls in one analysis database. The worker
@@ -61,6 +61,15 @@ repeated native analysis of each projection produces the same result without obs
 effects. PostgreSQL can run code during parsing, including type input functions and domain checks.
 For example, a domain check that advances a sequence makes a projection unsuitable for reuse.
 This option defaults to `false` and applies independently of catalog query reuse.
+
+Set `assumeRepeatableStatementAnalysis: true` to reuse results for unchanged files across
+`analyzeProject()` calls in one worker database. Enable it only if all statement analysis,
+including projections, is deterministic, independent of other statements, and free of observable
+side effects. The catalog and name resolution must stay stable for the session.
+The worker retains only the most recent project's statements and drops them on analysis error
+or close. Each call still reads every file and verifies paths, source hashes, and configuration inputs.
+`compile()` and `analyze()` still analyze the supplied SQL. This option defaults to `false`
+and works independently of both reuse options above.
 
 ### Declare nullable inputs
 

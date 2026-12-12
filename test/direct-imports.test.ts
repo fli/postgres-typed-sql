@@ -104,6 +104,49 @@ test('catalog reuse preserves project output, first SQL error, and schema refres
   }
 })
 
+test('only statement reuse skips native analysis of unchanged project files in the same database', async (t) => {
+  const { root, config, sourcePath } = await fixture(
+    "create sequence inputs maxvalue 2 start with 2; create domain probe as integer check (nextval('inputs') > 0);"
+  )
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const sql = "select 1 as id from unnest('{1}'::probe[])"
+  const secondPath = join(root, 'second.typed.sql')
+  await writeFile(sourcePath, sql)
+  await writeFile(secondPath, 'select 1 as value')
+  await writeFile(
+    config,
+    "export default {schema:'schema.sql', assumeStableAnalysisCatalog:true, assumeRepeatableProjectionAnalysis:true}"
+  )
+  const baseline = await openQueryProject(config)
+  const sequenceExhausted = /findWidget\.typed\.sql:.*nextval: reached maximum value/u
+  try {
+    await baseline.analyzeProject()
+    await assert.rejects(baseline.analyzeProject(), sequenceExhausted)
+  } finally {
+    await baseline.close()
+  }
+
+  await writeFile(config, "export default {schema:'schema.sql', assumeRepeatableStatementAnalysis:true}")
+  const project = await openQueryProject(config)
+  t.after(() => project.close())
+  const first = await project.analyzeProject()
+  assert.deepEqual(await project.analyzeProject(), first)
+  const edit = 'select 2 as value'
+  await writeFile(secondPath, edit)
+  const changed = await project.analyzeProject()
+  assert.deepEqual(changed.statements, [first.statements[0], await project.analyze(secondPath, edit)])
+  await assert.rejects(project.verify(first), /SQL input changed/u)
+
+  await assert.rejects(project.analyze(sourcePath, sql), sequenceExhausted)
+  assert.deepEqual(await project.analyzeProject(), changed)
+  await assert.rejects(project.compile(sourcePath, sql), sequenceExhausted)
+  await project.analyzeProject()
+  await rm(sourcePath)
+  assert.deepEqual((await project.analyzeProject()).statements, [changed.statements[1]])
+  await writeFile(sourcePath, sql)
+  await assert.rejects(project.analyzeProject(), sequenceExhausted)
+})
+
 test('projects reload imported helpers and schema constraints and reject obsolete work', async () => {
   const { root, config, sourcePath } = await fixture()
   const sql = 'select id, display_name from widget where id = :id'

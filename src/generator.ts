@@ -1632,6 +1632,7 @@ export type QuerySourceAnalyzerContext = {
   readonly projectionContents?: ReadonlyMap<string, string>
   readonly config: ResolvedPostgresTypedSqlConfig
   readonly sharedProjections?: SharedProjectionAnalysis
+  readonly previousStatements?: Map<string, QueryAnalysis>
 }
 
 export async function analyzeTypedSqlSources(
@@ -1639,8 +1640,13 @@ export async function analyzeTypedSqlSources(
 ): Promise<QueryAnalysis[]> {
   const statements: QueryAnalysis[] = []
   for (const sourcePath of input.sourcePaths) {
-    const content = await readFile(sourcePath, 'utf8')
-    statements.push(await analyzeTypedSqlSource({ ...input, sourcePath, content }))
+    const bytes = await readFile(sourcePath)
+    const previous = input.previousStatements?.get(sourcePath)
+    if (previous && previous.sourceSha256 === sha256(bytes)) {
+      statements.push(previous)
+      continue
+    }
+    statements.push(await analyzeTypedSqlSource({ ...input, sourcePath, content: bytes.toString('utf8') }))
   }
   return statements
 }
