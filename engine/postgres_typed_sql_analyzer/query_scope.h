@@ -26,5 +26,9 @@ extern const TargetEntry *pts_target_entry_by_resno(
 extern bool pts_execution_reachable_query_walker(
   const Query *query, PtsExecutionReachableQueryVisitor visitor,
   void *context);
+/* Start with NIL for each query and release saved scopes with list_free_deep. */
+extern bool pts_execution_reachable_query_walker_cached(
+  const Query *query, PtsExecutionReachableQueryVisitor visitor,
+  void *context, List **scopes);
 
 #endif

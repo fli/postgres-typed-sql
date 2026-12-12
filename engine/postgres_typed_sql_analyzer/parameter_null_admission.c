@@ -965,8 +965,11 @@ pts_update_parameter_usage_null_admissions(const Query *query,
                                            PtsNullAdmissionAnalysis *null_admission_analysis)
 {
   PtsParameterNodeAnalysis *node_analysis;
+  List *scopes = NIL;
   int index;
 
+  if (param_count == 0)
+    return;
   node_analysis = pts_create_parameter_node_analysis();
 
   for (index = 0; index < param_count; index++)
@@ -998,12 +1001,14 @@ pts_update_parameter_usage_null_admissions(const Query *query,
                                            &query_ctl,
                                            HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 
-    pts_execution_reachable_query_walker(
-      query, parameter_usage_null_admission_query, &context);
+    pts_execution_reachable_query_walker_cached(
+      query, parameter_usage_null_admission_query, &context,
+      param_count > 1 ? &scopes : NULL);
     merge_parameter_usage_evidence(&evidence[index], &context.evidence);
     hash_destroy(context.indirect_queries);
     hash_destroy(context.indirect_scopes);
   }
 
+  list_free_deep(scopes);
   pts_destroy_parameter_node_analysis(node_analysis);
 }

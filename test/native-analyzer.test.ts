@@ -959,6 +959,31 @@ testWithDatabase('native analyzer follows only execution-reachable SELECT CTEs',
   assert.deepEqual((await database.query(recursiveSql)).rows, [{ value: 1 }, { value: 2 }])
 })
 
+testWithDatabase('nested query diagnostics keep each parameter and call site distinct', async (database) => {
+  await database.query(`create function public.require_value(value integer) returns integer language plpgsql as $$
+    begin if value is null then raise exception 'null input'; end if; return value; end $$`)
+  await database.query('create table public.parameter_log (v integer)')
+  const sql = `with recursive
+    seed(v) as (values ($3::int) union all select 1 from seed where false),
+    input as (select $2::int as v),
+    checked as (select public.require_value(v) as x from input),
+    unused as (select public.require_value($1::int)),
+    logged as (insert into public.parameter_log values (public.require_value($2::int)))
+  select $1::int as plain, v, (select a.x from checked a cross join checked b) as x from seed`
+  const analysis = await analyze(database, sql)
+  assert.deepEqual(analysis.paramUsageNullAdmissions, ['accepts', 'unknown', 'accepts'])
+  assert.deepEqual(
+    analysis.paramUsageNullAdmissionReasons[1]?.map(({ code, compiledByteOffset }) => [code, compiledByteOffset]),
+    [
+      ['unsupported_projection', sql.indexOf('(select a.x')],
+      ['opaque_callable', sql.indexOf('public.require_value($2')],
+      ['opaque_callable', sql.indexOf('public.require_value(v)')],
+    ]
+  )
+  assert.deepEqual((await database.query(sql, [null, 1, null])).rows, [{ plain: null, v: null, x: 1 }])
+  await assert.rejects(database.query(sql, [1, null, 1]), /null input/u)
+})
+
 testWithDatabase('native analyzer detects reachable volatile aggregate support functions', async (database) => {
   await database.query('create table public.aggregate_side_effects (value integer)')
   await database.query(`create function public.volatile_sum_transition(state integer, value integer)
