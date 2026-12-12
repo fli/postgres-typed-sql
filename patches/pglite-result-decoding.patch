@@ -1,7 +1,7 @@
 diff --git a/packages/pg-protocol/src/buffer-reader.ts b/packages/pg-protocol/src/buffer-reader.ts
 --- a/packages/pg-protocol/src/buffer-reader.ts
 +++ b/packages/pg-protocol/src/buffer-reader.ts
-@@ -41,13 +41,11 @@
+@@ -41,13 +41,29 @@
 
    public string(length: number): string {
 -    // const result = this.#bufferView.toString(
@@ -13,6 +13,24 @@ diff --git a/packages/pg-protocol/src/buffer-reader.ts b/packages/pg-protocol/sr
 -
 -    const result = this.#decoder.decode(this.bytes(length))
 -    return result
++    if (
++      length > 0 &&
++      length <= 8 &&
++      this.#offset >= 0 &&
++      this.#offset + length <= this.#bufferView.buffer.byteLength
++    ) {
++      let value = ''
++      for (let i = 0; i < length; i++) {
++        const byte = this.#bufferView.getUint8(this.#offset + i)
++        if (byte >= 128) break
++        value += String.fromCharCode(byte)
++      }
++      if (value.length === length) {
++        this.#offset += length
++        return value
++      }
++    }
++
 +    /*! postgres-typed-sql: decode a view while the reader owns the buffer. */
 +    const bytes = new Uint8Array(this.#bufferView.buffer).subarray(
 +      this.#offset,
