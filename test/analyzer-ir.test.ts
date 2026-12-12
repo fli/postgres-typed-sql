@@ -120,6 +120,35 @@ testWithDatabase('reuses successful catalog reads without skipping statement or 
   assert.deepEqual(calls, uncachedOtherCalls)
 })
 
+testWithDatabase('preserves native index analysis order across catalog reuse', async (database) => {
+  await database.query('create table public.first_table (name text)')
+  await database.query('create table public.second_table (name text)')
+  await database.query('create unique index on public.first_table (lower(name))')
+  await database.query('create unique index on public.second_table (name) where name is not null')
+  await database.query('create unique index on public.first_table (upper(name))')
+  const first = config('first', 'select name from public.first_table')
+  const second = config('second', 'select name from public.second_table')
+  const indexCalls: string[] = []
+  const client: PostgresQueryable = {
+    query<Row>(text: string, params?: readonly unknown[]) {
+      if (text.includes('pg_temp.postgres_typed_sql_analyze(') && text.includes(' from only ')) indexCalls.push(text)
+      return database.query<Row>(text, params)
+    },
+  }
+  const analyzeBoth = () => buildTypedSqlPostgresIrFromCompiledConfigs(client, [second, first])
+  await analyzeBoth()
+  const uncached = indexCalls.splice(0)
+  assert.equal(uncached.length, 3)
+
+  enableAnalysisCatalogReuse(client)
+  await buildTypedSqlPostgresIrFromCompiledConfigs(client, [first])
+  indexCalls.length = 0
+  await analyzeBoth()
+  assert.deepEqual(indexCalls.splice(0), uncached)
+  await analyzeBoth()
+  assert.deepEqual(indexCalls, uncached)
+})
+
 testWithDatabase('loads only missing catalog OIDs and isolates overlapping results', async (database) => {
   await database.query('create table public.events (day date primary key)')
   const account = config('account', 'select role, status from public.accounts where id = $1', ['id'])
