@@ -241,6 +241,39 @@ function parseLiteralUnionConstraintExpression(expression: string, attname: stri
   return parseDirectLiteralUnion(stripped, attname) ?? parseOrLiteralUnion(stripped, attname)
 }
 
+interface ParsedLiteralUnion {
+  readonly attname: string
+  readonly labels: readonly string[] | null
+}
+
+const LITERAL_UNION_CACHE_LIMIT = 512
+const literalUnionCaches = new WeakMap<PostgresQueryable, Map<string, ParsedLiteralUnion>>()
+
+function cachedLiteralUnionLabels(
+  client: PostgresQueryable,
+  { expression, attname }: CheckConstraintCatalogRow
+): readonly string[] | null {
+  if (expression.length > 2048 || attname.length > 256) {
+    return parseLiteralUnionConstraintExpression(expression, attname)
+  }
+
+  let cache = literalUnionCaches.get(client)
+  if (!cache) {
+    cache = new Map()
+    literalUnionCaches.set(client, cache)
+  }
+  const cached = cache.get(expression)
+  if (cached && cached.attname === attname) return cached.labels
+
+  const labels = parseLiteralUnionConstraintExpression(expression, attname)
+  if (!cached && cache.size >= LITERAL_UNION_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.set(expression, { attname, labels })
+  return labels
+}
+
 function intersectLabels(left: readonly string[], right: readonly string[]): readonly string[] {
   const rightLabels = new Set(right)
   return left.filter((label) => rightLabels.has(label))
@@ -333,7 +366,7 @@ export async function loadCheckConstraintLiteralUnionFacts(
     if (!row.collation_is_deterministic || !row.operators_are_builtin) {
       continue
     }
-    const labels = parseLiteralUnionConstraintExpression(row.expression, row.attname)
+    const labels = cachedLiteralUnionLabels(client, row)
     if (!labels || labels.length === 0) {
       continue
     }

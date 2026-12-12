@@ -28,6 +28,59 @@ function catalogClient(rows: readonly TestCatalogRow[]): PostgresQueryable & { r
   }
 }
 
+const stateCheck: TestCatalogRow = {
+  attname: 'state',
+  attnum: 1,
+  collation_is_deterministic: true,
+  constraint_name: 'state_check',
+  expression: "state = 'draft'::text",
+  operators_are_builtin: true,
+  relid: 42,
+  relname: 'orders',
+  schema: 'public',
+}
+
+test('matches the current CHECK expression and exact column name on every catalog read', async () => {
+  const rows = [stateCheck]
+  const client = catalogClient(rows)
+
+  assert.deepEqual((await loadCheckConstraintLiteralUnionFacts(client))[0]?.labels, ['draft'])
+  rows[0] = { ...stateCheck, attname: 'State' }
+  assert.deepEqual(await loadCheckConstraintLiteralUnionFacts(client), [])
+  rows[0] = stateCheck
+  assert.deepEqual((await loadCheckConstraintLiteralUnionFacts(client))[0]?.labels, ['draft'])
+  rows[0] = { ...stateCheck, expression: "state = 'sent'::text" }
+  assert.deepEqual((await loadCheckConstraintLiteralUnionFacts(client))[0]?.labels, ['sent'])
+  assert.equal(client.sql.length, 4)
+})
+
+test('rechecks operators and collation and rebuilds facts for repeated CHECK expressions', async () => {
+  const rows = [stateCheck]
+  const client = catalogClient(rows)
+  const [first] = await loadCheckConstraintLiteralUnionFacts(client)
+  assert.ok(first)
+  Object.assign(first.labels, ['changed'])
+  Object.assign(first.constraintNames, ['changed'])
+
+  rows[0] = { ...stateCheck, operators_are_builtin: false }
+  assert.deepEqual(await loadCheckConstraintLiteralUnionFacts(client), [])
+  rows[0] = { ...stateCheck, collation_is_deterministic: false }
+  assert.deepEqual(await loadCheckConstraintLiteralUnionFacts(client), [])
+  rows[0] = { ...stateCheck, relname: 'archived_orders' }
+  assert.deepEqual(await loadCheckConstraintLiteralUnionFacts(client), [
+    {
+      attname: 'state',
+      attnum: 1,
+      constraintNames: ['state_check'],
+      labels: ['draft'],
+      relid: 42,
+      relname: 'archived_orders',
+      schema: 'public',
+      typeName: 'ArchivedOrders__State',
+    },
+  ])
+})
+
 test('refines collatable CHECK literals only when the effective attribute collation is deterministic', async () => {
   const client = catalogClient([
     {
