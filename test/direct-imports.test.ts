@@ -2,14 +2,15 @@ import assert from 'node:assert/strict'
 import { fork } from 'node:child_process'
 import { once } from 'node:events'
 import { watch } from 'node:fs'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { ModuleKind, transpileModule } from 'typescript'
 
+import { resolveConfig } from '../src/config.js'
+import { findTypedSqlFiles, generateTypedSql } from '../src/generator.js'
 import { openQueryProject, QueryProjectError } from '../src/query-project.js'
-import { generateTypedSql } from '../src/generator.js'
 
 const imports = { runtime: 'postgres-typed-sql/adapters/node-postgres', scalars: 'postgres-typed-sql/scalars' }
 
@@ -656,6 +657,44 @@ test('public project snapshots expose runtime facts without outputs and reject f
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('generated file discovery visits nested matches before later siblings across suffixes', async () => {
+  const { root } = await fixture()
+  const nested = join(root, 'a', 'z.typed.sql.ts')
+  const sibling = join(root, 'a.typed-sql.ts')
+  try {
+    await mkdir(join(root, 'a'))
+    await writeFile(nested, '')
+    await writeFile(sibling, '')
+    await writeFile(join(root, 'a', 'unrelated.ts'), '')
+    const config = resolveConfig({ rootDir: root, schema: 'schema.sql' })
+    assert.deepEqual(await findTypedSqlFiles(config, ['.typed-sql.ts', '.typed.sql.ts']), [nested, sibling])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test(
+  'source inventory reports errors in depth-first order when multiple directories are unreadable',
+  { skip: process.platform === 'win32' || process.getuid?.() === 0 },
+  async () => {
+    const { root } = await fixture()
+    const nested = join(root, 'a', 'locked')
+    const sibling = join(root, 'b')
+    await mkdir(nested, { recursive: true })
+    await mkdir(sibling)
+    try {
+      await chmod(nested, 0)
+      await chmod(sibling, 0)
+      const config = resolveConfig({ rootDir: root, schema: 'schema.sql' })
+      await assert.rejects(findTypedSqlFiles(config, ['.typed.sql']), { code: 'EACCES', path: nested })
+    } finally {
+      await chmod(nested, 0o755)
+      await chmod(sibling, 0o755)
+      await rm(root, { recursive: true, force: true })
+    }
+  }
+)
 
 test('source inventory keeps the first include alias and rescans overlapping roots', async () => {
   const { root, config, sourcePath } = await fixture()
