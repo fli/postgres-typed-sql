@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { fork, type ChildProcess } from 'node:child_process'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
-import type { ProjectAnalysis, ProjectInput, QueryAnalysis } from './project-facts.js'
+import type { ProjectAnalysis, ProjectInput, QueryAnalysis, WorkerProjectReply } from './project-facts.js'
 import { verifyInBatches } from './verify-inputs.js'
 
 export class QueryProjectError extends Error {
@@ -158,14 +158,18 @@ export async function openQueryProject(
             ? message.projectionPaths.filter((path: unknown): path is string => typeof path === 'string')
             : []
         const identity = message.configIdentity
-        const request = async (operation: string, sourcePath?: string, content?: string): Promise<unknown> => {
+        let lastSnapshot: { id: number; analysis: WeakRef<ProjectAnalysis> } | undefined
+        const request = async (
+          operation: string,
+          input?: { sourcePath: string; content: string } | { previousSnapshotId?: number }
+        ): Promise<unknown> => {
           if (closed) throw new Error('SQL analysis project is closed.')
           await verify()
           if (closed) throw new Error('SQL analysis project is closed.')
           const id = nextId++
           const value = await new Promise<unknown>((resolve, reject) => {
             pending.set(id, { resolve, reject })
-            child.send({ id, operation, sourcePath, content }, (error) => {
+            child.send({ id, operation, ...input }, (error) => {
               if (error) {
                 pending.delete(id)
                 reject(error)
@@ -229,11 +233,11 @@ export async function openQueryProject(
           include,
           async compile(sourcePath, content) {
             if (!isAbsolute(sourcePath)) throw new Error('SQL source path must be absolute.')
-            return (await request('compile', sourcePath, content)) as string
+            return (await request('compile', { sourcePath, content })) as string
           },
           async analyze(sourcePath, content) {
             if (!isAbsolute(sourcePath)) throw new Error('SQL source path must be absolute.')
-            return (await request('analyze', sourcePath, content)) as QueryAnalysis
+            return (await request('analyze', { sourcePath, content })) as QueryAnalysis
           },
           async sources() {
             return (await request('inventory')) as string[]
@@ -242,13 +246,28 @@ export async function openQueryProject(
             return (await request('catalog')) as string
           },
           async analyzeProject() {
-            const snapshot = (await request('project')) as Omit<ProjectAnalysis, 'configIdentity' | 'inputs'>
+            const previous = lastSnapshot?.analysis.deref()
+            const {
+              snapshotId,
+              statements: payload,
+              ...snapshot
+            } = (await request('project', {
+              previousSnapshotId: previous && lastSnapshot?.id,
+            })) as WorkerProjectReply
+            const bySource = previous && new Map(previous.statements.map((statement) => [statement.source, statement]))
+            const statements = payload.map((value) => {
+              if (typeof value !== 'string') return value
+              const statement = bySource?.get(value)
+              if (!statement) throw new Error(`Missing previous SQL statement: ${value}`)
+              return statement
+            })
             const analysis: ProjectAnalysis = {
               ...snapshot,
+              statements,
               configIdentity: identity,
               inputs: [
                 ...sourceInputs,
-                ...snapshot.statements.map((statement) => ({
+                ...statements.map((statement) => ({
                   path: statement.source,
                   sha256: statement.sourceSha256,
                   role: 'sql' as const,
@@ -258,6 +277,8 @@ export async function openQueryProject(
             freezeSnapshot(analysis)
             snapshots.add(analysis)
             await verifySnapshot(analysis)
+            if (snapshotId !== undefined && (!lastSnapshot || snapshotId > lastSnapshot.id))
+              lastSnapshot = { id: snapshotId, analysis: new WeakRef(analysis) }
             return analysis
           },
           verify: verifySnapshot,

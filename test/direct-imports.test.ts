@@ -147,6 +147,52 @@ test('only statement reuse skips native analysis of unchanged project files in t
   await assert.rejects(project.analyzeProject(), sequenceExhausted)
 })
 
+test('overlapping project scans reuse only matching frozen statements after edits', async (t) => {
+  const { root, config, sourcePath } = await fixture()
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const added = join(root, 'alpha.typed.sql')
+  const edited = join(root, 'second.typed.sql')
+  await writeFile(config, "export default {schema:'schema.sql', assumeRepeatableStatementAnalysis:true}")
+  await writeFile(sourcePath, 'select id from widget where id = :id')
+  await writeFile(edited, 'select 1 as value')
+  const project = await openQueryProject(config)
+  t.after(() => project.close())
+  const first = await project.analyzeProject()
+  const repeated = await project.analyzeProject()
+  assert.equal(repeated.statements[0], first.statements[0])
+  await writeFile(edited, 'select 2 as value')
+  await writeFile(added, 'select 3 as value')
+
+  const [left, right] = await Promise.all([project.analyzeProject(), project.analyzeProject()])
+  assert.deepEqual(
+    left.statements.map((statement) => statement.source),
+    [added, sourcePath, edited]
+  )
+  assert.equal(left.statements[1], repeated.statements[0])
+  assert.match(left.statements[2]?.moduleText ?? '', /select 2 as value/u)
+  assert.deepEqual(right, left)
+  for (const snapshot of [left, right]) {
+    for (const statement of snapshot.statements) {
+      const column = statement.descriptor.columns[0]
+      assert.ok(column && Object.isFrozen(column))
+    }
+    await project.verify(snapshot)
+    await assert.rejects(project.verify(structuredClone(snapshot)), /unchanged snapshot/u)
+  }
+  await assert.rejects(project.verify(repeated), /inventory changed/u)
+  await rm(added)
+  const reduced = await project.analyzeProject()
+  assert.deepEqual(reduced.statements, right.statements.slice(1))
+  assert.equal(reduced.statements[0], right.statements[1])
+
+  await assert.rejects(project.analyze(sourcePath, 'invalid SQL'), /syntax error/u)
+  const restarted = await project.analyzeProject()
+  assert.deepEqual(restarted, reduced)
+  assert.notEqual(restarted.statements[0], reduced.statements[0])
+  await writeFile(config, "export default {schema:'schema.sql'}")
+  await assert.rejects(project.analyzeProject(), /configuration input changed/u)
+})
+
 test('projects reload imported helpers and schema constraints and reject obsolete work', async () => {
   const { root, config, sourcePath } = await fixture()
   const sql = 'select id, display_name from widget where id = :id'

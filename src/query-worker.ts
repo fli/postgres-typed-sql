@@ -16,13 +16,13 @@ import {
 } from './generator.js'
 import { buildCatalogTypes } from './catalog-generator.js'
 import { enableAnalysisCatalogReuse } from './analyzer-ir.js'
-import { projectAnalysisVersion } from './project-facts.js'
+import { projectAnalysisVersion, type WorkerProjectReply } from './project-facts.js'
 import { verifyInBatches } from './verify-inputs.js'
 
 const watched = new Set<string>()
 let dependencyPort: MessagePort | undefined
 let syncHooks: ReturnType<typeof trackConfigImports>
-let session: QuerySourceAnalyzerContext | undefined
+let session: (QuerySourceAnalyzerContext & { previousSnapshotId?: number }) | undefined
 let queue = Promise.resolve()
 
 process.on('disconnect', () => {
@@ -142,6 +142,7 @@ async function main(): Promise<void> {
     'message',
     (message: {
       id: number
+      previousSnapshotId?: number
       operation: 'compile' | 'analyze' | 'project' | 'inventory' | 'catalog'
       sourcePath: string
       content: string
@@ -188,9 +189,19 @@ async function main(): Promise<void> {
                 if (createHash('sha256').update(content).digest('hex') !== statement.sourceSha256)
                   throw new Error(`SQL input changed during analysis: ${statement.source}`)
               })
-              if (session.previousStatements) {
-                session.previousStatements.clear()
-                for (const statement of statements) session.previousStatements.set(statement.source, statement)
+              const previous = session.previousStatements
+              const payload =
+                previous &&
+                message.previousSnapshotId !== undefined &&
+                message.previousSnapshotId === session.previousSnapshotId
+                  ? statements.map((statement) =>
+                      previous.get(statement.source) === statement ? statement.source : statement
+                    )
+                  : statements
+              if (previous) {
+                previous.clear()
+                for (const statement of statements) previous.set(statement.source, statement)
+                session.previousSnapshotId = message.id
               }
               result = {
                 version: projectAnalysisVersion,
@@ -199,8 +210,9 @@ async function main(): Promise<void> {
                 rootDir: config.rootDir,
                 include: config.include,
                 extensions: config.extensions,
-                statements,
-              }
+                statements: payload,
+                snapshotId: session.previousSnapshotId,
+              } satisfies WorkerProjectReply
             } else {
               result = await analyzeTypedSqlSource({ ...message, ...session })
             }
