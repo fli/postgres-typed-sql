@@ -1150,6 +1150,18 @@ testWithDatabase('throws on malformed scalar EXPR subquery ownership', async (da
       error: /EXPR SubLink query has 0 result outputs; expected exactly 1/u,
       name: 'missingScalarOutput',
     },
+    {
+      corrupt(analysis) {
+        const query = firstEnvelopeQuery(analysis)
+        query.hasSubLinks = false
+        const target = envelopeObject(envelopeArray(query.targetList)[0])
+        const subquery = envelopeObject(envelopeObject(target.expr).subquery)
+        delete subquery.dmlDirectAssignments
+        query.whereQual = { args: 1 }
+      },
+      error: /analyzer returned a query without required DML direct-assignment facts/u,
+      name: 'malformedSubqueryBeforeInvalidWhere',
+    },
   ]
 
   for (const fixture of cases) {
@@ -1162,10 +1174,10 @@ testWithDatabase('throws on malformed scalar EXPR subquery ownership', async (da
   }
 })
 
-testWithDatabase('rejects cyclic scalar EXPR subquery ownership', async (database) => {
+testWithDatabase('rejects cyclic scalar EXPR subquery ownership on revalidation', async (database) => {
   const originalParse = JSON.parse
   const sentinel = 'cyclic analyzer envelope'
-  let cyclicAnalysis: unknown
+  let analysis: MutableEnvelopeObject | undefined
   const client: PostgresQueryable = {
     async query<Row>(text: string, params?: readonly unknown[]) {
       const result = await database.query<Row>(text, params)
@@ -1173,21 +1185,27 @@ testWithDatabase('rejects cyclic scalar EXPR subquery ownership', async (databas
       const rows = structuredClone(result.rows) as unknown[]
       const firstRow = envelopeObject(rows[0])
       assert.ok(typeof firstRow.analysis === 'string')
-      const analysis = envelopeObject(originalParse(firstRow.analysis))
-      const query = firstEnvelopeQuery(analysis)
-      const target = envelopeObject(envelopeArray(query.targetList)[0])
-      envelopeObject(target.expr).subquery = query
-      cyclicAnalysis = analysis
+      analysis ??= envelopeObject(originalParse(firstRow.analysis))
       firstRow.analysis = sentinel
       return { rows: rows as Row[] }
     },
   }
-  JSON.parse = (text, reviver) => (text === sentinel ? cyclicAnalysis : originalParse(text, reviver))
+  const analyze = () =>
+    buildTypedSqlPostgresIrFromCompiledConfigs(client, [config('cyclicScalarQuery', 'select (select 1) as value')])
+  JSON.parse = (text, reviver) => (text === sentinel ? analysis : originalParse(text, reviver))
   try {
-    await assert.rejects(
-      buildTypedSqlPostgresIrFromCompiledConfigs(client, [config('cyclicScalarQuery', 'select (select 1) as value')]),
-      /cyclic nested-query ownership/u
-    )
+    await analyze()
+    assert.ok(analysis)
+    const query = firstEnvelopeQuery(analysis)
+    const target = envelopeObject(envelopeArray(query.targetList)[0])
+    const expr = envelopeObject(target.expr)
+    const child = envelopeObject(expr.subquery)
+    delete query.hasSubLinks
+    expr.subquery = query
+    await assert.rejects(analyze(), /cyclic nested-query ownership/u)
+    expr.subquery = child
+    child.whereQual = { tag: 'SubLink', subquery: query }
+    await assert.rejects(analyze(), /cyclic nested-query ownership/u)
   } finally {
     JSON.parse = originalParse
   }

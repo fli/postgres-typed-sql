@@ -1580,9 +1580,12 @@ function walkDirectQueryExpressions(query: PgAnalyzerQuery, visitExpr: (expr: Pg
   walkExpr(query.limitOffset, visitExpr)
 }
 
+const expressionSubqueries = new WeakMap<PgAnalyzerQuery, readonly PgAnalyzerQuery[]>()
+
 function walkQueryTree(
   query: PgAnalyzerQuery,
   visitQuery: (query: PgAnalyzerQuery) => void,
+  mode: 'validate' | 'collect' = 'collect',
   owners: readonly PgAnalyzerQuery[] = []
 ): void {
   if (owners.includes(query)) {
@@ -1592,19 +1595,29 @@ function walkQueryTree(
   visitQuery(query)
   for (const rte of query.rtable ?? []) {
     if (rte.subquery) {
-      walkQueryTree(rte.subquery, visitQuery, nestedOwners)
+      walkQueryTree(rte.subquery, visitQuery, mode, nestedOwners)
     }
   }
   for (const cte of query.cteList ?? []) {
     if (cte.query) {
-      walkQueryTree(cte.query, visitQuery, nestedOwners)
+      walkQueryTree(cte.query, visitQuery, mode, nestedOwners)
     }
   }
-  walkDirectQueryExpressions(query, (expr) => {
-    if (expr.subquery) {
-      walkQueryTree(expr.subquery, visitQuery, nestedOwners)
+  const cached = mode === 'collect' && expressionSubqueries.get(query)
+  if (cached) {
+    for (const subquery of cached) {
+      walkQueryTree(subquery, visitQuery, mode, nestedOwners)
+    }
+    return
+  }
+  const subqueries: PgAnalyzerQuery[] = []
+  walkDirectQueryExpressions(query, ({ subquery }) => {
+    if (subquery) {
+      walkQueryTree(subquery, visitQuery, mode, nestedOwners)
+      subqueries.push(subquery)
     }
   })
+  expressionSubqueries.set(query, subqueries)
 }
 
 function accessEvidence(queries: readonly PgAnalyzerQuery[]): TypedSqlPostgresIrAccessEvidence {
@@ -4545,7 +4558,7 @@ function validNullAdmissionEvidence(admission: unknown, reasons: unknown): boole
 }
 
 function validateDmlQueryEnvelope(query: PgAnalyzerQuery, parameterCount: number): void {
-  walkQueryTree(query, (nested) => {
+  const validate = (nested: PgAnalyzerQuery): void => {
     if (!Array.isArray(nested.dmlDirectAssignments)) {
       throw new Error('analyzer returned a query without required DML direct-assignment facts.')
     }
@@ -4588,7 +4601,8 @@ function validateDmlQueryEnvelope(query: PgAnalyzerQuery, parameterCount: number
         throw new Error('analyzer returned an inconsistent DML parameter NULL-admission fact.')
       }
     }
-  })
+  }
+  walkQueryTree(query, validate, 'validate')
 }
 
 type AnalyzedCompiledConfigAttempt =
