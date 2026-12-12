@@ -200,9 +200,9 @@ export async function openQueryProject(
             role: 'engine' as const,
           })),
         ]
-        const snapshots = new WeakMap<ProjectAnalysis, string>()
+        const snapshots = new WeakSet<ProjectAnalysis>()
         const verifySnapshot = async (analysis: ProjectAnalysis): Promise<void> => {
-          if (snapshots.get(analysis) !== JSON.stringify(analysis))
+          if (!snapshots.has(analysis))
             throw new Error('SQL project analysis is not an unchanged snapshot from this session.')
           if (analysis.configIdentity !== identity) throw new Error('SQL project identity changed.')
           const paths = (await request('inventory')) as string[]
@@ -220,8 +220,6 @@ export async function openQueryProject(
           if (JSON.stringify(paths) !== JSON.stringify(finalPaths))
             throw new Error('SQL inventory changed. Refresh the project analysis.')
           await verify()
-          if (snapshots.get(analysis) !== JSON.stringify(analysis))
-            throw new Error('SQL project analysis is not an unchanged snapshot from this session.')
         }
         ready = true
         accept({
@@ -258,7 +256,7 @@ export async function openQueryProject(
               ],
             }
             freezeSnapshot(analysis)
-            snapshots.set(analysis, JSON.stringify(analysis))
+            snapshots.add(analysis)
             await verifySnapshot(analysis)
             return analysis
           },
@@ -309,7 +307,7 @@ function closeWorker(child: ChildProcess, markClosed: () => void): Promise<void>
 }
 
 function freezeSnapshot(value: unknown): void {
-  if (!value || typeof value !== 'object' || Object.isFrozen(value)) return
+  if (!value || typeof value !== 'object') return
   for (const child of Object.values(value)) freezeSnapshot(child)
   Object.freeze(value)
 }

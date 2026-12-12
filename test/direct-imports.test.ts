@@ -491,8 +491,29 @@ test('public project snapshots expose runtime facts without outputs and reject f
     assert.deepEqual(await readdir(root), before)
     await project.verify(snapshot)
     await assert.rejects(project.verify(structuredClone(snapshot)), /unchanged snapshot/u)
+    let serialized = false
+    const forged = {
+      ...snapshot,
+      statements: [],
+      toJSON() {
+        serialized = true
+      },
+    }
+    await assert.rejects(project.verify(forged), /unchanged snapshot/u)
+    assert.equal(serialized, false)
+    const other = await openQueryProject(config)
+    try {
+      assert.equal(other.configIdentity, snapshot.configIdentity)
+      await assert.rejects(other.verify(snapshot), /unchanged snapshot/u)
+    } finally {
+      await other.close()
+    }
     const pendingVerification = project.verify(snapshot)
     assert.throws(() => Object.assign(statement.descriptor, { resultKind: 'many' }), TypeError)
+    assert.throws(() => Object.assign(statement.descriptor.columns, { 0: {} }), TypeError)
+    const sqlInput = snapshot.inputs.find((input) => input.role === 'sql')
+    assert.ok(sqlInput)
+    assert.throws(() => Object.assign(sqlInput, { sha256: 'forged' }), TypeError)
     await pendingVerification
     await writeFile(sourcePath, 'select 2')
     await assert.rejects(project.verify(snapshot), /SQL input changed/u)
@@ -502,6 +523,8 @@ test('public project snapshots expose runtime facts without outputs and reject f
     await rm(join(root, 'another.typed.sql'))
     await writeFile(join(root, 'helper.mjs'), "export default {resultColumns: 'preserve'}")
     await assert.rejects(project.verify(snapshot), /input changed/u)
+    await project.close()
+    await assert.rejects(project.verify(snapshot), /closed/u)
   } finally {
     await project.close()
     await assert.rejects(project.catalog(), /closed/u)
