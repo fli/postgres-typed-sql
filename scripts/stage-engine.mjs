@@ -56,18 +56,20 @@ process.env.TZ = 'UTC'
 const { PGlite } = await import('../dist/vendor/pglite/index.js')
 const template = await PGlite.create()
 await template.close()
-const archive = await template.fs.dumpTar('pgdata', 'gzip')
-await writeFile(resolve(vendorRoot, 'pgdata.tar.gz'), new Uint8Array(await archive.arrayBuffer()))
 
 const gzipAsync = promisify(gzip)
-const compressed = await Promise.allSettled(
+const compression = Promise.allSettled(
   ['pglite.data', 'pglite.wasm'].map(async (file) => {
     const path = resolve(stagedPglite, file)
     const bytes = await gzipAsync(await readFile(path), { level: 6, chunkSize: 256 * 1024 })
     return { path, bytes }
   })
 )
-for (const result of compressed) {
+
+const archive = await template.fs.dumpTar('pgdata', 'gzip')
+await writeFile(resolve(vendorRoot, 'pgdata.tar.gz'), new Uint8Array(await archive.arrayBuffer()))
+
+for (const result of await compression) {
   if (result.status === 'rejected') throw result.reason
   const { path, bytes } = result.value
   await writeFile(`${path}.gz`, bytes)
