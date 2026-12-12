@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { open, readFile } from 'node:fs/promises'
 import { fork, type ChildProcess } from 'node:child_process'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
@@ -117,13 +117,23 @@ export async function openQueryProject(
           verifyInBatches(inputs, async ([path, hash]) => {
             let matches: boolean
             try {
-              const bytes = await readFile(path)
               const original = verifiedBytes.get(hash)
-              matches = original ? original.equals(bytes) : createHash('sha256').update(bytes).digest('hex') === hash
-              const size = bytes.buffer.byteLength
-              if (matches && !original && !closed && bytes.length >= 256 * 1024 && size <= remainingBytes) {
-                verifiedBytes.set(hash, bytes)
-                remainingBytes -= size
+              if (original) {
+                matches = await matchesVerifiedBytes(path, original)
+              } else {
+                const bytes = await readFile(path)
+                matches = createHash('sha256').update(bytes).digest('hex') === hash
+                const size = bytes.buffer.byteLength
+                if (
+                  matches &&
+                  !closed &&
+                  bytes.length >= 256 * 1024 &&
+                  size <= remainingBytes &&
+                  !verifiedBytes.has(hash)
+                ) {
+                  verifiedBytes.set(hash, bytes)
+                  remainingBytes -= size
+                }
               }
             } catch (error) {
               if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'ENOENT') throw error
@@ -319,6 +329,40 @@ export async function openQueryProject(
   } finally {
     cleanupStartup?.()
   }
+}
+
+async function matchesVerifiedBytes(path: string, original: Buffer): Promise<boolean> {
+  const file = await open(path, 'r')
+  let matches = true
+  try {
+    const stat = await file.stat()
+    if (!stat.isFile() || stat.size !== original.length) {
+      matches = original.equals(await file.readFile())
+    } else {
+      const block = Buffer.allocUnsafe(Math.min(original.length, 1024 * 1024))
+      // Check EOF even after a mismatch so later read errors still reach the caller.
+      const limit = original.length + 1
+      let offset = 0
+      while (offset < limit) {
+        const { bytesRead } = await file.read(block, 0, Math.min(block.length, limit - offset), null)
+        if (bytesRead === 0) break
+        const end = offset + bytesRead
+        matches &&= end <= original.length && block.compare(original, offset, end, 0, bytesRead) === 0
+        offset = end
+      }
+      matches &&= offset === original.length
+    }
+  } catch (error) {
+    try {
+      await file.close()
+    } catch (closeError) {
+      const readError = error as NodeJS.ErrnoException
+      throw Object.assign(new AggregateError([error, closeError], readError.message), { code: readError.code })
+    }
+    throw error
+  }
+  await file.close()
+  return matches
 }
 
 function closeWorker(child: ChildProcess, markClosed: () => void): Promise<void> {

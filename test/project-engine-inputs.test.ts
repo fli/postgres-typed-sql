@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -99,6 +99,39 @@ test('large configuration inputs reject same-size edits and missing files in ord
   }
 })
 
+test('large configuration replacements must match every block and end at the same byte', async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'typed-sql-replacements-')))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const config = join(root, 'config.mjs')
+  const input = join(root, 'input.bin')
+  const replacement = join(root, 'replacement.bin')
+  const block = 1024 * 1024
+  const original = Buffer.alloc(2 * block, 1).fill(2, block)
+  await writeFile(config, "export default {schema:'schema.sql',include:['.']}")
+  await writeFile(join(root, 'schema.sql'), 'create table widget (id integer);')
+  await writeFile(input, original)
+  const project = await openQueryProject(config, { configDependencies: [input] })
+  try {
+    await project.sources()
+    const rejectReplacement = async (bytes: Buffer) => {
+      await writeFile(replacement, bytes)
+      await rename(replacement, input)
+      await assert.rejects(project.sources(), /SQL configuration input changed.*input\.bin$/u)
+    }
+    for (const offset of [0, block - 1, block, original.length - 1]) {
+      const changed = Buffer.from(original)
+      changed[offset] = 3
+      await rejectReplacement(changed)
+    }
+    await rejectReplacement(original.subarray(0, -1))
+    await rejectReplacement(Buffer.concat([original, Buffer.of(3)]))
+    await writeFile(input, original)
+    await project.sources()
+  } finally {
+    await project.close()
+  }
+})
+
 test('overlapping requests share only scans that have not started', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'typed-sql-scan-batch-')))
   const tool = join(root, 'tool')
@@ -114,6 +147,7 @@ test('overlapping requests share only scans that have not started', async () => 
     await writeFile(
       join(tool, 'dist/read-file-hook.js'),
       `import {readFile as realReadFile} from 'node:fs/promises';
+      export {open} from 'node:fs/promises';
       export const state = {target: '', count: 0};
       export let enteredResolve, releaseResolve;
       export const entered = new Promise(resolve => { enteredResolve = resolve });
