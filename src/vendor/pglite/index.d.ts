@@ -1,5 +1,5 @@
 export class PGlite {
-  constructor(options?: { readonly extensions?: Readonly<Record<string, unknown>> })
+  constructor(options?: { readonly extensions?: Readonly<Record<string, unknown>>; readonly loadDataDir?: Blob })
   readonly waitReady: Promise<void>
   exec(sql: string): Promise<unknown>
   query<Row = Record<string, unknown>>(

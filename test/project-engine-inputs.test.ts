@@ -33,6 +33,7 @@ test('project snapshots include extension archives and engine JavaScript', async
         assert(archive, 'enabled extension archive is a verified engine input');
         assert(snapshot.inputs.some(input => input.role === 'engine' && input.path.endsWith('/pglite/index.js')));
         assert(snapshot.inputs.some(input => input.role === 'engine' && input.path.endsWith('/pglite/pglite.data')));
+        assert(snapshot.inputs.some(input => input.role === 'engine' && input.path.endsWith('/pgdata.tar.gz')));
         await project.verify(snapshot);
         const original = await readFile(archive.path);
         await appendFile(archive.path, 'changed');

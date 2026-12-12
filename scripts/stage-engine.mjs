@@ -1,4 +1,4 @@
-import { cp, mkdir, rm } from 'node:fs/promises'
+import { cp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 
@@ -20,3 +20,11 @@ await cp(pgliteDist, resolve(vendorRoot, 'pglite'), { recursive: true })
 await cp(analyzerArchive, resolve(vendorRoot, 'postgres_typed_sql_analyzer.tar.gz'))
 await cp(resolve(sourceRoot, 'LICENSE'), resolve(vendorRoot, 'licenses/PGLITE-LICENSE'))
 await cp(resolve(sourceRoot, 'postgres-pglite/COPYRIGHT'), resolve(vendorRoot, 'licenses/POSTGRESQL-COPYRIGHT'))
+
+// Package a pristine cluster from the same engine. A live dump includes postmaster.pid.
+process.env.TZ = 'UTC'
+const { PGlite } = await import('../dist/vendor/pglite/index.js')
+const template = await PGlite.create()
+await template.close()
+const archive = await template.fs.dumpTar('pgdata', 'gzip')
+await writeFile(resolve(vendorRoot, 'pgdata.tar.gz'), new Uint8Array(await archive.arrayBuffer()))

@@ -94,7 +94,11 @@ export async function createAnalysisDatabase(options: CreateAnalysisDatabaseOpti
     throw new Error('At least one schema file is required.')
   }
 
-  const pg = new PGlite({ extensions: extensionRegistry })
+  const archive = await readFile(new URL('./vendor/pgdata.tar.gz', import.meta.url))
+  const pg = new PGlite({
+    extensions: extensionRegistry,
+    loadDataDir: new Blob([archive], { type: 'application/gzip' }),
+  })
   try {
     await pg.waitReady
 

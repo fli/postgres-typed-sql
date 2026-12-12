@@ -51,3 +51,21 @@ create table public.extension_values (
   assert.equal(supportedExtensions.includes('hstore'), true)
   assert.equal(supportedExtensions.includes('pg_stat_statements'), true)
 })
+
+test('a new analysis starts without tables or extensions from the previous schema', async (context) => {
+  const schemaFiles = ['schema.sql']
+  const first = await createAnalysisDatabase({
+    schemaFiles,
+    extensions: ['citext'],
+    readSchemaFile: async () => 'create table contacts (email citext)',
+  })
+  await first.close()
+
+  const second = await createAnalysisDatabase({
+    schemaFiles,
+    readSchemaFile: async () => 'create table contacts (id integer)',
+  })
+  context.after(() => second.close())
+  const result = await second.query("select to_regtype('citext') is null as clean")
+  assert.deepEqual(result.rows, [{ clean: true }])
+})
