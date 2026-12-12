@@ -112,6 +112,12 @@ apply_pglite_patch() (
     git diff --quiet --ignore-submodules=dirty
 )
 
+managed_patch_changed() {
+  [ "$1" = "$default_source_dir" ] && [ -f "$managed_identity_file" ] || return 1
+  previous_hash=$(sed -n 's/^pglite-result-decoding-patch=\([0-9a-f]*\)$/\1/p' "$managed_identity_file")
+  [ "${#previous_hash}" -eq "${#pglite_patch_hash}" ] && [ "$previous_hash" != "$pglite_patch_hash" ]
+}
+
 prepare_source_tree() {
   tree=$1
   tree_postgres="$tree/postgres-pglite"
@@ -132,6 +138,9 @@ prepare_source_tree() {
   fi
 
   if ! apply_pglite_patch "$tree"; then
+    if managed_patch_changed "$tree"; then
+      return 1
+    fi
     echo "The PGlite source tree has unexpected modifications." >&2
     exit 1
   fi
@@ -318,6 +327,11 @@ seed_managed_source() {
   trap 'exit 130' HUP INT TERM
   echo "Seeding $cache_kind engine cache $identity_key." >&2
   copy_private_tree "$cache_source" "$temporary_source"
+  if [ -d "$source_dir" ]; then
+    previous_source=$(mktemp -d "$project_root/source/.pglite.previous.XXXXXX")
+    mv "$source_dir" "$previous_source/"
+    echo "Preserved previous managed engine source at $previous_source/pglite." >&2
+  fi
   mv "$temporary_source" "$source_dir"
   temporary_source=
   trap - EXIT HUP INT TERM
@@ -422,7 +436,6 @@ else
   if ! prepare_source_tree "$source_dir"; then
     if [ "$managed_source" = true ] && [ -f "$managed_identity_file" ]; then
       echo "Replacing incompatible managed engine source with exact cache state." >&2
-      rm -rf "$source_dir"
       seed_managed_source
     else
       exit 1
