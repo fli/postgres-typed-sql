@@ -322,8 +322,10 @@ test('project analysis shares contract projections with the same facts as standa
   )
   t.after(() => rm(root, { recursive: true, force: true }))
   await writeFile(join(root, 'queries/second.typed.sql'), sql)
-  await writeFile(join(root, 'queries/r-projected.typed.sql'), 'select :id::int4 as item_id')
-  await writeFile(join(root, 'external.typed.sql'), 'select true as available')
+  const projection = join(root, 'queries/r-projected.typed.sql')
+  const external = join(root, 'external.typed.sql')
+  await writeFile(projection, 'select :id::int4 as item_id')
+  await writeFile(external, 'select true as available')
 
   const configPath = join(root, 'postgres-typed-sql.config.mjs')
   const options = {
@@ -350,20 +352,27 @@ test('project analysis shares contract projections with the same facts as standa
   const project = await openQueryProject(configPath)
   t.after(() => project.close())
 
+  await project.compile(projection, 'select false as draft')
   const snapshot = await project.analyzeProject()
+  const query = snapshot.statements[0]
+  assert.ok(query)
+  assert.match(query.moduleText, /item_id/u)
+  assert.doesNotMatch(query.moduleText, /draft/u)
   assert.deepEqual(
     snapshot.statements.map((statement) => statement.source),
     ['query', 'r-projected', 'second'].map((name) => join(root, `queries/${name}.typed.sql`))
   )
-  assert.ok(
-    snapshot.inputs.some((input) => input.role === 'projection' && input.path === join(root, 'external.typed.sql'))
-  )
+  assert.ok(snapshot.inputs.some((input) => input.role === 'projection' && input.path === external))
   for (const statement of snapshot.statements) {
     assert.deepEqual(statement, await project.analyze(statement.source, await readFile(statement.source, 'utf8')))
   }
+  await writeFile(external, 'select 1 as available')
+  await assert.rejects(project.compile(query.source, sql), /SQL configuration input changed.*external\.typed\.sql/u)
+  await writeFile(external, 'select true as available')
+  await assert.rejects(project.compile(projection, sql), /Cyclic JSONB contract projections/u)
 })
 
-test('stable catalog reuse still analyzes each JSONB projection for each statement by default', async (t) => {
+async function openProjectionProbe(t: test.TestContext, config: Partial<PostgresTypedSqlConfig>) {
   const sql = 'select public.project_item() as result'
   const root = await createMinimalFixture(
     `create sequence projection_inputs maxvalue 2 start with 2;
@@ -378,7 +387,7 @@ test('stable catalog reuse still analyzes each JSONB projection for each stateme
   const options = {
     schema: 'schema.sql',
     include: ['queries'],
-    assumeStableAnalysisCatalog: true,
+    ...config,
     jsonbFunctionContracts: [
       {
         schema: 'public',
@@ -391,8 +400,29 @@ test('stable catalog reuse still analyzes each JSONB projection for each stateme
   await writeFile(configPath, `export default ${JSON.stringify(options)}`)
   const project = await openQueryProject(configPath)
   t.after(() => project.close())
+  return { project, source: join(root, 'queries/query.typed.sql'), sql }
+}
 
+test('stable catalog reuse still analyzes each JSONB projection for each statement by default', async (t) => {
+  const { project, source, sql } = await openProjectionProbe(t, { assumeStableAnalysisCatalog: true })
+  await project.compile(source, sql)
+  await assert.rejects(project.analyze(source, sql), /external\.typed\.sql:.*nextval: reached maximum value/u)
   await assert.rejects(project.analyzeProject(), /external\.typed\.sql:.*nextval: reached maximum value/u)
+})
+
+test('opted-in requests share projections until an analysis error resets the database', async (t) => {
+  const { project, source, sql } = await openProjectionProbe(t, { assumeRepeatableProjectionAnalysis: true })
+  const text = await project.compile(source, sql)
+  assert.match(text, /item_id/u)
+  assert.equal((await project.analyze(source, sql)).moduleText, text)
+  assert.equal((await project.analyzeProject()).statements[0]?.moduleText, text)
+
+  // The projection consumes the only sequence value in each new database.
+  const probe = "select 1 as id from unnest('{1}'::probe_value[])"
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal(await project.compile(source, sql), text)
+    await assert.rejects(project.analyze(source, probe), /query\.typed\.sql:.*nextval: reached maximum value/u)
+  }
 })
 
 test('contract projections infer nested fields and track external SQL inputs', async (t) => {

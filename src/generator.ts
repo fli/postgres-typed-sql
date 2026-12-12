@@ -1627,41 +1627,31 @@ export async function generateTypedSql(
   }
 }
 
-type QuerySourceAnalyzerContext = {
+export type QuerySourceAnalyzerContext = {
   readonly database: AnalysisDatabase
   readonly projectionContents?: ReadonlyMap<string, string>
   readonly config: ResolvedPostgresTypedSqlConfig
+  readonly sharedProjections?: SharedProjectionAnalysis
 }
 
-export async function analyzeTypedSqlSources(input: {
-  readonly sourcePaths: readonly string[]
-  readonly database: AnalysisDatabase
-  readonly projectionContents: ReadonlyMap<string, string>
-  readonly config: ResolvedPostgresTypedSqlConfig
-}): Promise<QueryAnalysis[]> {
-  const { sourcePaths, database, config, projectionContents } = input
-  const sharedProjections: SharedProjectionAnalysis | undefined = config.assumeRepeatableProjectionAnalysis
-    ? {}
-    : undefined
+export async function analyzeTypedSqlSources(
+  input: QuerySourceAnalyzerContext & { readonly sourcePaths: readonly string[] }
+): Promise<QueryAnalysis[]> {
   const statements: QueryAnalysis[] = []
-  for (const sourcePath of sourcePaths) {
+  for (const sourcePath of input.sourcePaths) {
     const content = await readFile(sourcePath, 'utf8')
-    statements.push(
-      await analyzeTypedSqlSource(
-        { sourcePath, content, database, config, projectionContents },
-        projectionContents.has(sourcePath) ? undefined : sharedProjections
-      )
-    )
+    statements.push(await analyzeTypedSqlSource({ ...input, sourcePath, content }))
   }
   return statements
 }
 
 export async function analyzeTypedSqlSource(
-  input: QuerySourceAnalyzerContext & { readonly sourcePath: string; readonly content: string },
-  sharedProjections?: SharedProjectionAnalysis
+  input: QuerySourceAnalyzerContext & { readonly sourcePath: string; readonly content: string }
 ): Promise<QueryAnalysis> {
   const parsed = parseTypedSqlConfig(input)
   const compiled = compileTypedSql(parsed, input.config.naming.parameterProperties)
+  // A caller can supply different SQL for a projection, so keep its contracts local to that request.
+  const sharedProjections = input.projectionContents?.has(input.sourcePath) ? undefined : input.sharedProjections
   const projections = sharedProjections?.contracts
     ? []
     : (await readProjectionConfigs(input.config, [parsed], input.projectionContents)).map((config) =>

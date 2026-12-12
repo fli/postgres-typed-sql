@@ -52,7 +52,7 @@ export interface PostgresTypedSqlConfig {
   readonly jsonbFunctionContracts?: readonly JsonbFunctionContract[]
   /** Reuse catalog query results in a project session whose catalog and catalog name resolution are stable. */
   readonly assumeStableAnalysisCatalog?: boolean
-  /** Reuse JSONB contract projections within a project analysis when their native analysis is repeatable. */
+  /** Reuse JSONB contract projections across requests when analysis is repeatable for the database session. */
   readonly assumeRepeatableProjectionAnalysis?: boolean
   /** Directories recursively searched for *.typed.sql files. Defaults to rootDir. */
   readonly include?: readonly string[]

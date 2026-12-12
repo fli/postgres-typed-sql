@@ -7,8 +7,13 @@ import { MessageChannel, type MessagePort } from 'node:worker_threads'
 
 import { jsonbContractProjectionPaths, resolveConfig, type PostgresTypedSqlConfig } from './config.js'
 import { trackConfigImports } from './config-loader-sync.js'
-import { createAnalysisDatabase, type AnalysisDatabase } from './engine.js'
-import { analyzeTypedSqlSource, analyzeTypedSqlSources, findTypedSqlFiles } from './generator.js'
+import { createAnalysisDatabase } from './engine.js'
+import {
+  analyzeTypedSqlSource,
+  analyzeTypedSqlSources,
+  findTypedSqlFiles,
+  type QuerySourceAnalyzerContext,
+} from './generator.js'
 import { buildCatalogTypes } from './catalog-generator.js'
 import { enableAnalysisCatalogReuse } from './analyzer-ir.js'
 import { projectAnalysisVersion } from './project-facts.js'
@@ -16,14 +21,14 @@ import { projectAnalysisVersion } from './project-facts.js'
 const watched = new Set<string>()
 let dependencyPort: MessagePort | undefined
 let syncHooks: ReturnType<typeof trackConfigImports>
-let database: AnalysisDatabase | undefined
+let session: QuerySourceAnalyzerContext | undefined
 let queue = Promise.resolve()
 
 process.on('disconnect', () => {
   const timer = setTimeout(() => process.exit(1), 5000)
   void queue.finally(async () => {
     try {
-      await database?.close()
+      await session?.database.close()
     } finally {
       clearTimeout(timer)
       process.exit(0)
@@ -150,8 +155,8 @@ async function main(): Promise<void> {
           if (message.operation === 'inventory') {
             result = await inventory()
           } else {
-            if (!database) {
-              database = await createAnalysisDatabase({
+            if (!session) {
+              const database = await createAnalysisDatabase({
                 extensions: config.extensions,
                 schemaFiles: config.schemaFiles,
                 readSchemaFile: async (path) => {
@@ -160,18 +165,20 @@ async function main(): Promise<void> {
                   return content
                 },
               })
+              session = {
+                database,
+                config,
+                projectionContents,
+                sharedProjections: config.assumeRepeatableProjectionAnalysis ? {} : undefined,
+              }
               if (config.assumeStableAnalysisCatalog) enableAnalysisCatalogReuse(database)
             }
+            const { database } = session
             if (message.operation === 'catalog') {
               result = await buildCatalogTypes(database, config)
             } else if (message.operation === 'project') {
               const paths = await inventory()
-              const statements = await analyzeTypedSqlSources({
-                sourcePaths: paths,
-                database,
-                config,
-                projectionContents,
-              })
+              const statements = await analyzeTypedSqlSources({ ...session, sourcePaths: paths })
               if (JSON.stringify(paths) !== JSON.stringify(await inventory()))
                 throw new Error('SQL inventory changed during analysis.')
               for (const statement of statements) {
@@ -189,7 +196,7 @@ async function main(): Promise<void> {
                 statements,
               }
             } else {
-              result = await analyzeTypedSqlSource({ ...message, database, config, projectionContents })
+              result = await analyzeTypedSqlSource({ ...message, ...session })
             }
           }
           syncHooks?.assertNoLateImports()
@@ -199,9 +206,9 @@ async function main(): Promise<void> {
           })
         } catch (error) {
           try {
-            await database?.close()
+            await session?.database.close()
           } finally {
-            database = undefined
+            session = undefined
           }
           process.send?.({ id: message.id, error: error instanceof Error ? error.message : String(error) })
         }
