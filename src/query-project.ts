@@ -345,7 +345,7 @@ async function matchesVerifiedBytes(path: string, original: Buffer): Promise<boo
   try {
     const stat = await file.stat()
     if (!stat.isFile() || stat.size !== original.length) {
-      matches = original.equals(await file.readFile())
+      matches = original.equals(stat.isDirectory() ? await readFile(path) : await file.readFile())
     } else {
       const block = Buffer.allocUnsafe(Math.min(original.length, 1024 * 1024))
       const readLimitWithEofProbe = original.length + 1

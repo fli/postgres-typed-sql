@@ -163,6 +163,11 @@ test('large configuration replacements must match every block and end at the sam
     await rejectReplacement(Buffer.concat([original, Buffer.of(3)]))
     await writeFile(input, original)
     await project.sources()
+    await rm(input)
+    await mkdir(input)
+    const error = await readFile(input).catch((error: unknown) => error)
+    assert.ok(error instanceof Error)
+    await assert.rejects(project.sources(), error)
   } finally {
     await project.close()
   }
