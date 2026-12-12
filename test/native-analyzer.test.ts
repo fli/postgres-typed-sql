@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 
+import type { TypedSqlNullAdmissionReason } from '../src/analyzer-ir-model.js'
 import { type AnalysisDatabase } from '../src/engine.js'
 
 import { analyzeNative, testWithDatabase } from './analyzer-test-support.js'
@@ -17,6 +18,7 @@ function assertAdmissionFacts(
 interface NativeAnalysis {
   readonly paramTypeOids: readonly number[]
   readonly paramTypeNullAdmissions: readonly ('accepts' | 'rejects' | 'unknown')[]
+  readonly paramUsageNullAdmissionReasons: readonly (readonly TypedSqlNullAdmissionReason[])[]
   readonly paramUsageNullAdmissions: readonly ('accepts' | 'rejects' | 'unknown')[]
   readonly postgresVersionNum: number
   readonly rawStatementCount: number
@@ -3381,6 +3383,38 @@ testWithDatabase('tracks indirect parameter use and range function outputs', asy
   assert.equal(rte?.functionOrdinality, true)
   assert.equal(rte?.functionOutputs?.[0]?.columnCount, 1)
   assert.equal(rte?.functionOutputs?.[0]?.expression.tag, 'FuncExpr')
+})
+
+testWithDatabase('repeated CTE references preserve the NULL diagnostics at each call site', async (database) => {
+  await database.query(`create function public.guard(value integer) returns integer language plpgsql as $$
+    begin if value is null then raise exception 'null input'; end if; return value; end $$`)
+
+  const opaqueCalls = (analysis: NativeAnalysis) =>
+    analysis.paramUsageNullAdmissionReasons[0]
+      ?.filter(({ code }) => code === 'opaque_callable')
+      .map(({ compiledByteOffset }) => compiledByteOffset)
+
+  const projected = `with input as (select 1 as x, $1::int as y)
+    select public.guard(input.x), public.guard((select 1 from input)) from input`
+  assert.deepEqual(opaqueCalls(await analyze(database, projected)), [projected.lastIndexOf('public.guard')])
+
+  const chain = ['c0 as (select 1)']
+  for (let i = 1; i <= 31; i++) chain.push(`c${i} as (select 1 from c${i - 1})`)
+  const deep = `with ${chain.join(', ')}
+    select public.guard((select 1 from c0)), public.guard((select 1 from c31)), $1::int`
+  assert.deepEqual(opaqueCalls(await analyze(database, deep)), [deep.lastIndexOf('public.guard')])
+
+  const sql = `select * from (select $1::int as x, $2::int as y) outer_input
+    cross join lateral (
+      with gate as (select 1 where outer_input.x is not null),
+        pair as (select 1 as x, 2 as y from gate a cross join gate b)
+      select public.guard((select x from pair)), public.guard((select y from pair))
+    ) as nested`
+  const analysis = await analyze(database, sql)
+  assert.deepEqual(analysis.paramUsageNullAdmissions, ['unknown', 'accepts'])
+  assert.deepEqual(opaqueCalls(analysis), [sql.indexOf('public.guard'), sql.lastIndexOf('public.guard')])
+  await assert.rejects(database.query(sql, [null, 1]), /null input/u)
+  await database.query(sql, [1, null])
 })
 
 testWithDatabase(

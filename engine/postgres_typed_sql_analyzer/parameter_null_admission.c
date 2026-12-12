@@ -292,7 +292,23 @@ indirect_parameter_walker(Node *node, void *opaque)
     PtsQueryScope child = {query, context->scope};
     IndirectParameterContext nested = {context->usage, &child,
                                       context->depth + 1};
+    IndirectQueryKey key;
+    IndirectQueryEntry *entry;
     ListCell *cell;
+    bool found;
+
+    /* Whole-row Vars expand into positive columns, leaving zero for the query. */
+    MemSet(&key, 0, sizeof(key));
+    key.query = query;
+    key.owner = intern_indirect_scope(context->usage->indirect_scopes,
+                                     context->scope);
+    key.depth = context->depth;
+    key.output_attnum = 0;
+    entry = hash_search(context->usage->indirect_queries, &key, HASH_ENTER, &found);
+    if (found)
+      return entry->mentions_parameter;
+
+    entry->mentions_parameter = true;
     if (query_tree_walker((Query *) query, indirect_parameter_walker,
                           &nested, QTW_IGNORE_CTE_SUBQUERIES))
       return true;
@@ -312,6 +328,7 @@ indirect_parameter_walker(Node *node, void *opaque)
       producer.depth = nested.depth;
       if (indirect_parameter_walker((Node *) cte->ctequery, &producer)) return true;
     }
+    entry->mentions_parameter = false;
     return false;
   }
   if (IsA(node, Var))
@@ -968,14 +985,18 @@ pts_update_parameter_usage_null_admissions(const Query *query,
       NULL
     };
 
+    scope_ctl.hcxt = CurrentMemoryContext;
     scope_ctl.keysize = sizeof(IndirectScopeKey);
     scope_ctl.entrysize = sizeof(IndirectScopeEntry);
     context.indirect_scopes = hash_create("indirect parameter scopes", 32,
-                                          &scope_ctl, HASH_ELEM | HASH_BLOBS);
+                                          &scope_ctl,
+                                          HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+    query_ctl.hcxt = CurrentMemoryContext;
     query_ctl.keysize = sizeof(IndirectQueryKey);
     query_ctl.entrysize = sizeof(IndirectQueryEntry);
     context.indirect_queries = hash_create("indirect parameter queries", 32,
-                                           &query_ctl, HASH_ELEM | HASH_BLOBS);
+                                           &query_ctl,
+                                           HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 
     pts_execution_reachable_query_walker(
       query, parameter_usage_null_admission_query, &context);
