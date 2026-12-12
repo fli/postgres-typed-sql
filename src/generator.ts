@@ -1645,8 +1645,16 @@ export async function analyzeTypedSqlSources(
   input: QuerySourceAnalyzerContext & { readonly sourcePaths: readonly string[] }
 ): Promise<QueryAnalysis[]> {
   const statements: QueryAnalysis[] = []
-  for (const sourcePath of input.sourcePaths) {
-    const bytes = await readFile(sourcePath)
+  const batchSize = 16
+  let reads: PromiseSettledResult<Buffer>[] = []
+  for (const [index, sourcePath] of input.sourcePaths.entries()) {
+    if (input.previousStatements?.size && reads.length === 0) {
+      const batch = input.sourcePaths.slice(index, index + batchSize)
+      reads = await Promise.allSettled(batch.map((path) => readFile(path)))
+    }
+    const read = reads.shift()
+    if (read?.status === 'rejected') throw read.reason
+    const bytes = read?.value ?? (await readFile(sourcePath))
     const previous = input.previousStatements?.get(sourcePath)
     if (previous && previous.sourceSha256 === sha256(bytes)) {
       statements.push(previous)

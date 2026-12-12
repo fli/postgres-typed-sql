@@ -9,7 +9,8 @@ import test from 'node:test'
 import { ModuleKind, transpileModule } from 'typescript'
 
 import { resolveConfig } from '../src/config.js'
-import { findTypedSqlFiles, generateTypedSql } from '../src/generator.js'
+import { createAnalysisDatabase } from '../src/engine.js'
+import { analyzeTypedSqlSources, findTypedSqlFiles, generateTypedSql } from '../src/generator.js'
 import { openQueryProject, QueryProjectError } from '../src/query-project.js'
 
 const imports = { runtime: 'postgres-typed-sql/adapters/node-postgres', scalars: 'postgres-typed-sql/scalars' }
@@ -146,6 +147,40 @@ test('only statement reuse skips native analysis of unchanged project files in t
   assert.deepEqual((await project.analyzeProject()).statements, [changed.statements[1]])
   await writeFile(sourcePath, sql)
   await assert.rejects(project.analyzeProject(), sequenceExhausted)
+})
+
+test('repeat scans preserve source order for edits and errors across read batches', async (t) => {
+  const { root, sourcePath } = await fixture()
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const config = resolveConfig({ rootDir: root, schema: 'schema.sql', assumeRepeatableStatementAnalysis: true })
+  const database = await createAnalysisDatabase(config)
+  t.after(() => database.close())
+  const lastPath = join(root, 'last.typed.sql')
+  const sourcePaths = [...Array.from({ length: 16 }, (_, i) => join(root, `query${i}.typed.sql`)), sourcePath, lastPath]
+  const sql = 'select 1 as value'
+  await Promise.all(sourcePaths.map((path) => writeFile(path, sql)))
+  const first = await analyzeTypedSqlSources({ config, database, sourcePaths })
+  const previousStatements = new Map(first.map((statement) => [statement.source, statement]))
+  const input = { config, database, sourcePaths, previousStatements }
+
+  await writeFile(sourcePath, 'select 2 as value')
+  const changed = await analyzeTypedSqlSources(input)
+  assert.deepEqual(
+    changed.map((statement) => statement.source),
+    sourcePaths
+  )
+  assert.equal(changed[15], first[15])
+  assert.match(changed[16]?.moduleText ?? '', /select 2 as value/u)
+  assert.equal(changed[17], first[17])
+
+  await writeFile(sourcePath, 'select id from missing_table')
+  await rm(lastPath)
+  await assert.rejects(
+    analyzeTypedSqlSources(input),
+    /findWidget\.typed\.sql:.*relation "missing_table" does not exist/u
+  )
+  await writeFile(sourcePath, sql)
+  await assert.rejects(analyzeTypedSqlSources(input), { code: 'ENOENT', path: lastPath })
 })
 
 function assertDeeplyFrozen(value: unknown, path = 'snapshot'): void {
