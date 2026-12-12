@@ -1,7 +1,8 @@
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { dirname, resolve } from 'node:path'
-import { gzipSync } from 'node:zlib'
+import { promisify } from 'node:util'
+import { gzip } from 'node:zlib'
 
 import { supportedExtensions } from '../dist/supported-extensions.js'
 
@@ -58,8 +59,17 @@ await template.close()
 const archive = await template.fs.dumpTar('pgdata', 'gzip')
 await writeFile(resolve(vendorRoot, 'pgdata.tar.gz'), new Uint8Array(await archive.arrayBuffer()))
 
-for (const file of ['pglite.data', 'pglite.wasm']) {
-  const path = resolve(stagedPglite, file)
-  await writeFile(`${path}.gz`, gzipSync(await readFile(path), { level: 6 }))
+const gzipAsync = promisify(gzip)
+const compressed = await Promise.allSettled(
+  ['pglite.data', 'pglite.wasm'].map(async (file) => {
+    const path = resolve(stagedPglite, file)
+    const bytes = await gzipAsync(await readFile(path), { level: 6, chunkSize: 256 * 1024 })
+    return { path, bytes }
+  })
+)
+for (const result of compressed) {
+  if (result.status === 'rejected') throw result.reason
+  const { path, bytes } = result.value
+  await writeFile(`${path}.gz`, bytes)
   await rm(path)
 }
