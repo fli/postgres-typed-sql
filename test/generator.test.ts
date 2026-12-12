@@ -3,6 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
 
+import { loadPGliteAssets } from '../src/engine.js'
 import { PGlite } from '../src/vendor/pglite/index.js'
 import {
   assertTypeScriptBindingIdentifier,
@@ -237,7 +238,7 @@ from (values (array[10, 20])) as input(numbers)
   assert.match(output, /parameterNames: \['useFirst'\]/u)
   assert.match(output, /numbers\[case when \$1 then 1 else 2 end\]/u)
 
-  const database = new PGlite()
+  const database = new PGlite(await loadPGliteAssets())
   try {
     await database.waitReady
     const compiledSql =

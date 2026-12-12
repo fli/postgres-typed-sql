@@ -1,4 +1,7 @@
 import { readFile } from 'node:fs/promises'
+import { setTimeout } from 'node:timers/promises'
+import { promisify } from 'node:util'
+import { gunzip } from 'node:zlib'
 
 import { PGlite } from './vendor/pglite/index.js'
 import { btree_gin } from './vendor/pglite/contrib/btree_gin.js'
@@ -13,6 +16,15 @@ import { uuid_ossp } from './vendor/pglite/contrib/uuid_ossp.js'
 import { bindTypedSqlPostgresAnalyzer } from './analyzer-ir.js'
 import type { PostgresQueryable } from './database.js'
 import { supportedExtensions } from './supported-extensions.js'
+
+declare const WebAssembly: { compile(bytes: Uint8Array): Promise<object> }
+
+const gunzipAsync = promisify(gunzip)
+const gunzipOptions = {
+  chunkSize: 256 * 1024,
+  maxOutputLength: 16 * 1024 * 1024,
+  rejectGarbageAfterEnd: true,
+}
 
 export const postgresVersion = '18.3' as const
 
@@ -80,15 +92,59 @@ function quotedIdentifier(value: string): string {
   return `"${value.replaceAll('"', '""')}"`
 }
 
+async function loadPGliteAsset<T>(url: URL, decode: (bytes: Buffer) => T | Promise<T>): Promise<T> {
+  const packed = await readFile(url)
+  try {
+    return await decode(await gunzipAsync(packed, gunzipOptions))
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause)
+    throw new Error(`Cannot load ${url.pathname}: ${message}`, { cause })
+  }
+}
+
+export async function loadPGliteAssets(): Promise<{
+  fsBundle: { arrayBuffer(): Promise<ArrayBuffer> }
+  pgliteWasmModule: object
+}> {
+  const [data, wasm] = await Promise.allSettled([
+    loadPGliteAsset(new URL('./vendor/pglite/pglite.data.gz', import.meta.url), (bytes) => new Blob([bytes])),
+    loadPGliteAsset(new URL('./vendor/pglite/pglite.wasm.gz', import.meta.url), (bytes) => WebAssembly.compile(bytes)),
+  ])
+  if (data.status === 'rejected') throw data.reason
+  if (wasm.status === 'rejected') throw wasm.reason
+  return { fsBundle: data.value, pgliteWasmModule: wasm.value }
+}
+
+async function preloadDataDir(archive: Buffer) {
+  if (typeof CompressionStream !== 'function' || typeof DecompressionStream !== 'function') return
+
+  try {
+    const bytes = await gunzipAsync(archive, { ...gunzipOptions, maxOutputLength: 64 * 1024 * 1024 })
+    const tar = bytes.buffer.byteLength === bytes.byteLength ? bytes.buffer : Uint8Array.from(bytes).buffer
+    return {
+      type: 'application/x-tar',
+      async arrayBuffer() {
+        // Let timers run between WebAssembly initialization and synchronous tar extraction.
+        await setTimeout()
+        return tar
+      },
+    }
+  } catch {
+    return undefined
+  }
+}
+
 export async function createAnalysisDatabase(options: CreateAnalysisDatabaseOptions): Promise<AnalysisDatabase> {
   if (options.schemaFiles.length === 0) {
     throw new Error('At least one schema file is required.')
   }
 
   const archive = await readFile(new URL('./vendor/pgdata.tar.gz', import.meta.url))
+  const [loadDataDir, assets] = await Promise.all([preloadDataDir(archive), loadPGliteAssets()])
   const pg = new PGlite({
+    ...assets,
     extensions: extensionRegistry,
-    loadDataDir: new Blob([archive], { type: 'application/gzip' }),
+    loadDataDir: loadDataDir ?? new Blob([archive], { type: 'application/gzip' }),
   })
   try {
     await pg.waitReady

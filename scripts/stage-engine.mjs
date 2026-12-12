@@ -1,6 +1,7 @@
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { dirname, resolve } from 'node:path'
+import { gzipSync } from 'node:zlib'
 
 import { supportedExtensions } from '../dist/supported-extensions.js'
 
@@ -56,3 +57,9 @@ const template = await PGlite.create()
 await template.close()
 const archive = await template.fs.dumpTar('pgdata', 'gzip')
 await writeFile(resolve(vendorRoot, 'pgdata.tar.gz'), new Uint8Array(await archive.arrayBuffer()))
+
+for (const file of ['pglite.data', 'pglite.wasm']) {
+  const path = resolve(stagedPglite, file)
+  await writeFile(`${path}.gz`, gzipSync(await readFile(path), { level: 6 }))
+  await rm(path)
+}

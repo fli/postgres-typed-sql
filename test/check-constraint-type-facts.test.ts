@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import { loadCheckConstraintLiteralUnionFacts } from '../src/check-constraint-type-facts.js'
 import type { PostgresQueryable, PostgresQueryResult } from '../src/database.js'
+import { loadPGliteAssets } from '../src/engine.js'
 import { PGlite } from '../src/vendor/pglite/index.js'
 
 interface TestCatalogRow {
@@ -143,7 +144,7 @@ test('refines collatable CHECK literals only when the effective attribute collat
 })
 
 test('ignores deparsed literal equality through a custom operator while preserving built-in inference', async () => {
-  const database = new PGlite()
+  const database = new PGlite(await loadPGliteAssets())
   try {
     await database.waitReady
     await database.exec(`
@@ -212,7 +213,7 @@ test('ignores deparsed literal equality through a custom operator while preservi
 })
 
 test('does not narrow CHECK literals under a nondeterministic ICU collation', async () => {
-  const database = new PGlite()
+  const database = new PGlite(await loadPGliteAssets())
   try {
     await database.waitReady
     await database.exec(`
@@ -245,7 +246,7 @@ test('does not narrow CHECK literals under a nondeterministic ICU collation', as
 })
 
 test('refreshes inherited enum CHECKs by relation and schema in the same order', async () => {
-  const database = new PGlite()
+  const database = new PGlite(await loadPGliteAssets())
   try {
     await database.waitReady
     await database.exec(`

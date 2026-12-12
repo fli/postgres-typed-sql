@@ -14,6 +14,11 @@ test('staged PGlite omits declarations, CommonJS builds and source maps', async 
   const root = join(import.meta.dirname, '../src/vendor/pglite')
   const files = await readdir(root, { recursive: true })
   assert(files.includes('index.js'))
+  assert(files.includes('initdb.wasm'))
+  for (const name of ['pglite.data', 'pglite.wasm']) {
+    assert(files.includes(`${name}.gz`))
+    assert(!files.includes(name))
+  }
   for (const file of files) {
     assert.doesNotMatch(file, /\.(?:d\.ts|d\.cts|cjs|map)$/u)
     if (file.endsWith('.js')) {
@@ -23,7 +28,7 @@ test('staged PGlite omits declarations, CommonJS builds and source maps', async 
   }
 })
 
-test('project snapshots include extension archives and engine JavaScript', async () => {
+test('project snapshots verify extension archives, engine JavaScript and both packed assets', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'typed-sql-engine-inputs-')))
   const tool = join(root, 'tool')
   await mkdir(tool)
@@ -34,11 +39,17 @@ test('project snapshots include extension archives and engine JavaScript', async
     await writeFile(join(root, 'query.typed.sql'), 'select name from widget')
     await writeFile(
       join(root, 'config.mjs'),
-      `export default {schema:'schema.sql',include:['.'],extensions:['citext'],imports:{runtime:'postgres-typed-sql/runtime',scalars:'postgres-typed-sql/scalars'}}`
+      `import {appendFileSync, existsSync, readFileSync} from 'node:fs';
+      const trigger = new URL('./change-asset', import.meta.url);
+      process.on('message', () => {
+        if (existsSync(trigger)) appendFileSync(readFileSync(trigger, 'utf8'), Buffer.of(0));
+      });
+      export default {schema:'schema.sql',include:['.'],extensions:['citext'],imports:{runtime:'postgres-typed-sql/runtime',scalars:'postgres-typed-sql/scalars'}}`
     )
     const script = `
       import assert from 'node:assert/strict';
-      import {appendFile, readFile, writeFile} from 'node:fs/promises';
+      import {createHash} from 'node:crypto';
+      import {appendFile, readFile, rm, stat, writeFile} from 'node:fs/promises';
       import {pathToFileURL} from 'node:url';
       const {openQueryProject} = await import(pathToFileURL(process.argv[1] + '/tool/dist/query-project.js').href);
       const project = await openQueryProject(process.argv[1] + '/config.mjs');
@@ -47,7 +58,6 @@ test('project snapshots include extension archives and engine JavaScript', async
         const archive = snapshot.inputs.find(input => input.role === 'engine' && input.path.endsWith('/citext.tar.gz'));
         assert(archive, 'enabled extension archive is a verified engine input');
         assert(snapshot.inputs.some(input => input.role === 'engine' && input.path.endsWith('/pglite/index.js')));
-        assert(snapshot.inputs.some(input => input.role === 'engine' && input.path.endsWith('/pglite/pglite.data')));
         assert(snapshot.inputs.some(input => input.role === 'engine' && input.path.endsWith('/pgdata.tar.gz')));
         await project.verify(snapshot);
         const original = await readFile(archive.path);
@@ -55,6 +65,32 @@ test('project snapshots include extension archives and engine JavaScript', async
         await assert.rejects(project.verify(snapshot), /input changed/);
         await writeFile(archive.path, original);
         await project.verify(snapshot);
+
+        const trigger = process.argv[1] + '/change-asset';
+        for (const name of ['pglite.data.gz', 'pglite.wasm.gz']) {
+          const asset = snapshot.inputs.find(input => input.role === 'engine' && input.path.endsWith('/pglite/' + name));
+          assert(asset, name);
+          const packed = await readFile(asset.path);
+          assert.equal(asset.sha256, createHash('sha256').update(packed).digest('hex'));
+          const changed = error => error.message.includes('input changed') && error.message.endsWith(asset.path);
+          await writeFile(trigger, asset.path);
+          try {
+            for (const offset of [0, Math.floor(packed.length / 2), packed.length - 1]) {
+              const edited = Buffer.from(packed);
+              edited[offset] ^= 1;
+              await writeFile(asset.path, edited);
+              await assert.rejects(project.verify(snapshot), changed);
+              assert.equal((await stat(asset.path)).size, packed.length, 'worker must not run after an input edit');
+            }
+            await writeFile(asset.path, packed);
+            await assert.rejects(project.sources(), changed);
+            assert.equal((await stat(asset.path)).size, packed.length + 1, 'worker appended a byte during the request');
+          } finally {
+            await rm(trigger);
+            await writeFile(asset.path, packed);
+          }
+          await project.verify(snapshot);
+        }
       } finally {await project.close();}
     `
     const result = await execFileAsync(process.execPath, ['--input-type=module', '--eval', script, root])

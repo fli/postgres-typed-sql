@@ -2,10 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { loadPostgresTypeFacts } from '../src/postgres-type-facts.js'
+import { loadPGliteAssets } from '../src/engine.js'
 import { PGlite } from '../src/vendor/pglite/index.js'
 
 test('catalog facts follow arrays through domains and exclude array-like scalars', async () => {
-  const database = new PGlite()
+  const database = new PGlite(await loadPGliteAssets())
   try {
     await database.waitReady
     await database.exec(`

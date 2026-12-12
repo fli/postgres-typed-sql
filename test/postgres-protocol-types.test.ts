@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { loadPGliteAssets } from '../src/engine.js'
 import { PGlite } from '../src/vendor/pglite/index.js'
 import { parseJson } from '../src/json-values.js'
 
 test('PostgreSQL prepares and executes authored casts with untyped wire parameters', async () => {
-  const database = new PGlite()
+  const database = new PGlite(await loadPGliteAssets())
   try {
     await database.waitReady
 
@@ -25,7 +26,7 @@ test('PostgreSQL prepares and executes authored casts with untyped wire paramete
 })
 
 test('PostgreSQL result metadata flattens domains but preserves custom array and scalar OIDs', async () => {
-  const database = new PGlite()
+  const database = new PGlite(await loadPGliteAssets())
   try {
     await database.waitReady
     await database.exec('create domain score as integer check (value >= 0)')
