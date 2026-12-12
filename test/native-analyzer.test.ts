@@ -645,6 +645,26 @@ testWithDatabase('native analyzer releases work tables after domain errors', asy
   assert.deepEqual(retained.rows, [])
 })
 
+testWithDatabase('window frame NULL proofs and diagnostics stay specific to each parameter', async (database) => {
+  const sql = `select count(*) over (
+      rows (case when $1::boolean then coalesce($2::bigint, 0) end) preceding
+    ), $3::integer`
+  const analysis = await analyze(database, sql)
+  const compiledByteOffset = sql.indexOf('case')
+
+  assert.deepEqual(analysis.paramUsageNullAdmissions, ['rejects', 'unknown', 'accepts'])
+  assert.deepEqual(
+    analysis.paramUsageNullAdmissionReasons.map((reasons) =>
+      reasons.map(({ code, compiledByteOffset }) => ({ code, compiledByteOffset }))
+    ),
+    [
+      [{ code: 'required_nonnull', compiledByteOffset }],
+      [{ code: 'conditional_required_nonnull', compiledByteOffset }],
+      [],
+    ]
+  )
+})
+
 testWithDatabase('native analyzer classifies NULL admission at PostgreSQL expression contexts', async (database) => {
   await database.query('create table public.null_admission_sample (value integer)')
   await database.query('insert into public.null_admission_sample(value) values (1), (2)')

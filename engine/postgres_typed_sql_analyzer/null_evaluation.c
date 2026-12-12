@@ -40,15 +40,10 @@ typedef struct NullProofSubject
   int depth;
 } NullProofSubject;
 
-typedef struct PtsParameterNodeKey
+typedef struct PtsParameterNodeAnalysisEntry
 {
   const Node *node;
   int param_id;
-} PtsParameterNodeKey;
-
-typedef struct PtsParameterNodeAnalysisEntry
-{
-  PtsParameterNodeKey key;
   PtsNullEvaluation null_evaluation;
   bool proof_known;
   bool mentions_parameter;
@@ -113,37 +108,47 @@ static PtsNullEvaluation
 check_null_evaluation_for_subject_uncached(const Node *expr,
                                            const NullProofSubject *subject);
 
+static PtsParameterNodeAnalysisEntry *
+parameter_node_entry(const Node *node, int param_id,
+                     PtsParameterNodeAnalysis *analysis)
+{
+  PtsParameterNodeAnalysisEntry *entry;
+  bool found;
+
+  if (analysis == NULL || param_id <= 0 || node == NULL ||
+      IsA(node, Param) || IsA(node, Const) || IsA(node, Var))
+    return NULL;
+
+  /* PostgreSQL dynahash keeps entry pointers stable as recursion grows the table. */
+  entry = hash_search(analysis->entries, &node, HASH_ENTER, &found);
+  if (!found || entry->param_id != param_id)
+  {
+    entry->param_id = param_id;
+    entry->proof_known = false;
+    entry->mention_known = false;
+  }
+  return entry;
+}
+
 static PtsNullEvaluation
 check_null_evaluation_for_subject(const Node *expr,
                                   const NullProofSubject *subject)
 {
-  PtsParameterNodeKey key;
-  PtsParameterNodeAnalysisEntry *entry;
+  PtsParameterNodeAnalysisEntry *entry = parameter_node_entry(
+    expr, subject->param_id, subject->node_analysis);
   PtsNullEvaluation evaluation;
-  bool found;
 
-  if (expr == NULL || subject->node_analysis == NULL || subject->param_id <= 0)
-  {
-    return check_null_evaluation_for_subject_uncached(expr, subject);
-  }
-
-  memset(&key, 0, sizeof(key));
-  key.node = expr;
-  key.param_id = subject->param_id;
-  entry = hash_search(subject->node_analysis->entries, &key, HASH_FIND, &found);
-  if (found && entry->proof_known)
+  if (entry != NULL && entry->proof_known)
   {
     return entry->null_evaluation;
   }
 
   evaluation = check_null_evaluation_for_subject_uncached(expr, subject);
-  entry = hash_search(subject->node_analysis->entries, &key, HASH_ENTER, &found);
-  if (!found)
+  if (entry != NULL)
   {
-    entry->mention_known = false;
+    entry->null_evaluation = evaluation;
+    entry->proof_known = true;
   }
-  entry->null_evaluation = evaluation;
-  entry->proof_known = true;
   return evaluation;
 }
 
@@ -765,7 +770,7 @@ pts_create_parameter_node_analysis(void)
   analysis = palloc(sizeof(*analysis));
   memset(&control, 0, sizeof(control));
   control.hcxt = CurrentMemoryContext;
-  control.keysize = sizeof(PtsParameterNodeKey);
+  control.keysize = sizeof(const Node *);
   control.entrysize = sizeof(PtsParameterNodeAnalysisEntry);
   analysis->entries = hash_create("typed SQL parameter node analysis", 128,
                                   &control,
@@ -787,20 +792,8 @@ pts_destroy_parameter_node_analysis(PtsParameterNodeAnalysis *analysis)
 static bool
 node_mentions_external_parameter_walker(Node *node, void *context)
 {
-  const ParameterMentionContext *mention =
-    (const ParameterMentionContext *) context;
-
-  return pts_node_mentions_external_parameter(node, mention->param_id,
-                                               mention->analysis);
-}
-
-bool
-pts_node_mentions_external_parameter(const Node *node, int param_id,
-                                     PtsParameterNodeAnalysis *analysis)
-{
-  PtsParameterNodeKey key;
+  const ParameterMentionContext *mention = context;
   PtsParameterNodeAnalysisEntry *entry;
-  bool found;
   bool mentions_parameter;
 
   if (node == NULL)
@@ -808,63 +801,37 @@ pts_node_mentions_external_parameter(const Node *node, int param_id,
     return false;
   }
 
-  if (analysis == NULL)
-  {
-    if (IsA(node, Param))
-    {
-      const Param *param = (const Param *) node;
-
-      return param->paramkind == PARAM_EXTERN && param->paramid == param_id;
-    }
-    else
-    {
-      ParameterMentionContext mention = {param_id, NULL};
-
-      return IsA(node, Query)
-        ? query_tree_walker((Query *) node,
-                            node_mentions_external_parameter_walker,
-                            &mention, QTW_EXAMINE_SORTGROUP)
-        : expression_tree_walker((Node *) node,
-                                 node_mentions_external_parameter_walker,
-                                 &mention);
-    }
-  }
-
-  memset(&key, 0, sizeof(key));
-  key.node = node;
-  key.param_id = param_id;
-  entry = hash_search(analysis->entries, &key, HASH_FIND, &found);
-  if (found && entry->mention_known)
-  {
-    return entry->mentions_parameter;
-  }
-
   if (IsA(node, Param))
   {
     const Param *param = (const Param *) node;
 
-    mentions_parameter = param->paramkind == PARAM_EXTERN &&
-                         param->paramid == param_id;
-  }
-  else
-  {
-    ParameterMentionContext mention = {param_id, analysis};
-
-    mentions_parameter = IsA(node, Query)
-      ? query_tree_walker((Query *) node,
-                          node_mentions_external_parameter_walker,
-                          &mention, QTW_EXAMINE_SORTGROUP)
-      : expression_tree_walker((Node *) node,
-                               node_mentions_external_parameter_walker,
-                               &mention);
+    return param->paramkind == PARAM_EXTERN && param->paramid == mention->param_id;
   }
 
-  entry = hash_search(analysis->entries, &key, HASH_ENTER, &found);
-  if (!found)
+  entry = parameter_node_entry(node, mention->param_id, mention->analysis);
+  if (entry != NULL && entry->mention_known)
   {
-    entry->proof_known = false;
+    return entry->mentions_parameter;
   }
-  entry->mentions_parameter = mentions_parameter;
-  entry->mention_known = true;
+
+  mentions_parameter = IsA(node, Query)
+    ? query_tree_walker((Query *) node, node_mentions_external_parameter_walker,
+                        context, QTW_EXAMINE_SORTGROUP)
+    : expression_tree_walker(node, node_mentions_external_parameter_walker,
+                             context);
+  if (entry != NULL)
+  {
+    entry->mentions_parameter = mentions_parameter;
+    entry->mention_known = true;
+  }
   return mentions_parameter;
+}
+
+bool
+pts_node_mentions_external_parameter(const Node *node, int param_id,
+                                     PtsParameterNodeAnalysis *analysis)
+{
+  ParameterMentionContext mention = {param_id, analysis};
+
+  return node_mentions_external_parameter_walker((Node *) node, &mention);
 }
