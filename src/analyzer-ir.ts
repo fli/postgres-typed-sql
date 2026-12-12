@@ -109,6 +109,7 @@ interface AnalysisCatalogCache {
   readonly checks: CatalogRowsByOid<CheckConstraintLiteralUnionFact>
   readonly columns: CatalogRowsByOid<ColumnCatalogRow>
   readonly equalityOperators: CatalogRowsByOid<UniqueEqualityOperatorCatalogRow>
+  readonly indexAnalyses?: Map<string, string>
   readonly indexes: CatalogRowsByOid<UniqueIndexCatalogRow>
   readonly procs: CatalogRowsByOid<ProcCatalogRow>
   readonly types: CatalogRowsByOid<PostgresTypeFact>
@@ -116,12 +117,16 @@ interface AnalysisCatalogCache {
 
 const analysisCatalogCaches = new WeakMap<PostgresQueryable, AnalysisCatalogCache>()
 
-export function enableAnalysisCatalogReuse(client: PostgresQueryable): void {
+export function enableAnalysisCatalogReuse(
+  client: PostgresQueryable,
+  options?: { readonly reuseIndexAnalysis: boolean }
+): void {
   if (!analysisCatalogCaches.has(client)) {
     analysisCatalogCaches.set(client, {
       checks: new Map(),
       columns: new Map(),
       equalityOperators: new Map(),
+      indexAnalyses: options?.reuseIndexAnalysis ? new Map() : undefined,
       indexes: new Map(),
       procs: new Map(),
       types: new Map(),
@@ -1937,10 +1942,11 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
         // pg_get_expr supplies PostgreSQL's own deparse, and the native entry
         // point only parses/analyzes this SELECT. Index expressions and
         // predicates are never executed while loading catalog evidence.
-        const analysis = await invokeNativeAnalyzer(
-          client,
-          `select ${row.expressions_sql ?? '1'} from only ${row.qualified_relation}${row.predicate_sql ? ` where ${row.predicate_sql}` : ''}`
-        )
+        const sql = `select ${row.expressions_sql ?? '1'} from only ${row.qualified_relation}${row.predicate_sql ? ` where ${row.predicate_sql}` : ''}`
+        const indexAnalyses = sql.length <= 4096 ? cache?.indexAnalyses : undefined
+        const cached = indexAnalyses?.get(sql)
+        const raw = cached ?? (await readNativeAnalysis(client, sql))
+        const analysis = parseNativeAnalysis(raw)
         validateAnalyzerSchema(analysis)
         const indexQuery = validateSingleStatementAnalyzerEnvelope(analysis, 0).primaryQuery
         expressions = row.expressions_sql
@@ -1948,6 +1954,9 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
           : []
         predicate = indexQuery.whereQual ?? null
         if (expressions.length !== row.attnums.filter((attnum) => attnum === 0).length) continue
+        if (indexAnalyses && !cached && indexAnalyses.size < 256 && typeof raw === 'string' && raw.length <= 32768) {
+          indexAnalyses.set(sql, raw)
+        }
       }
       const entries = uniqueIndexesByRelid.get(row.relid) ?? []
       entries.push({ ...row, expressions, predicate })
@@ -4593,11 +4602,14 @@ interface ValidatedAnalyzerEnvelope {
 
 const nativeAnalyzerProbeSql = 'select 1'
 
-async function invokeNativeAnalyzer(client: PostgresQueryable, sql: string): Promise<PgAnalyzerResult | undefined> {
+async function readNativeAnalysis(client: PostgresQueryable, sql: string): Promise<string | undefined> {
   const result = await client.query<{ readonly analysis: string }>(
     `select ${ANALYZER_SQL_FUNCTION}(${dollarQuotedSqlText(sql)}) as analysis`
   )
-  const analysis = result.rows[0]?.analysis
+  return result.rows[0]?.analysis
+}
+
+function parseNativeAnalysis(analysis: string | undefined): PgAnalyzerResult | undefined {
   return analysis === undefined ? undefined : JSON.parse(analysis)
 }
 
@@ -4703,7 +4715,7 @@ async function assertNativeAnalyzerHealthy(client: PostgresQueryable, rejectedIn
     // Re-establish the same parameter-free boundary before probing the native
     // analyzer itself. This is a continuation gate, not a retry of user SQL.
     await client.query('select 1')
-    const analysis = await invokeNativeAnalyzer(client, nativeAnalyzerProbeSql)
+    const analysis = parseNativeAnalysis(await readNativeAnalysis(client, nativeAnalyzerProbeSql))
     validateAnalyzerSchema(analysis)
     const probe = validateSingleStatementAnalyzerEnvelope(analysis, 0)
     validateNativeAnalyzerProbe(probe)
@@ -4732,7 +4744,7 @@ async function attemptAnalyzeCompiledConfig(
 
   let analysis: PgAnalyzerResult | undefined
   try {
-    analysis = await invokeNativeAnalyzer(client, config.sql)
+    analysis = parseNativeAnalysis(await readNativeAnalysis(client, config.sql))
   } catch (cause) {
     await assertNativeAnalyzerHealthy(client, cause)
     return { cause, kind: 'failure' }

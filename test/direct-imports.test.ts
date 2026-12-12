@@ -106,6 +106,33 @@ test('catalog reuse preserves project output, first SQL error, and schema refres
   }
 })
 
+test('only combined catalog and statement reuse skips repeated index analysis', async (t) => {
+  const { root, config, sourcePath } = await fixture(`
+    create table widget (id integer);
+    create sequence inputs maxvalue 2;
+    create domain probe as integer check (nextval('inputs') > 0);
+    create unique index on widget (id) where id = any('{1}'::probe[]);
+    alter sequence inputs restart with 2;
+  `)
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const sql = 'select id from widget'
+  for (const assumeStableAnalysisCatalog of [false, true]) {
+    for (const assumeRepeatableStatementAnalysis of [false, true]) {
+      const options = { schema: 'schema.sql', assumeStableAnalysisCatalog, assumeRepeatableStatementAnalysis }
+      await writeFile(config, `export default ${JSON.stringify(options)}`)
+      const project = await openQueryProject(config)
+      try {
+        const first = await project.compile(sourcePath, sql)
+        const next = project.compile(sourcePath, sql)
+        if (assumeStableAnalysisCatalog && assumeRepeatableStatementAnalysis) assert.equal(await next, first)
+        else await assert.rejects(next, /nextval: reached maximum value/u)
+      } finally {
+        await project.close()
+      }
+    }
+  }
+})
+
 test('only statement reuse skips native analysis of unchanged project files in the same database', async (t) => {
   const { root, config, sourcePath } = await fixture(
     "create sequence inputs maxvalue 2 start with 2; create domain probe as integer check (nextval('inputs') > 0);"

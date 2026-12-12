@@ -66,6 +66,8 @@ Set `assumeRepeatableStatementAnalysis: true` to reuse results for unchanged fil
 `analyzeProject()` calls in one worker database. Enable it only if all statement analysis,
 including projections, is deterministic, independent of other statements, and free of observable
 side effects. The catalog and name resolution must stay stable for the session.
+With `assumeStableAnalysisCatalog: true` as well, the worker can reuse analysis of index
+expressions and predicates under the same conditions.
 The worker retains only the most recent project's statements and drops them on analysis error
 or close. Each call still reads every file and verifies paths, source hashes, and configuration inputs.
 `compile()` and `analyze()` still analyze the supplied SQL. This option defaults to `false`

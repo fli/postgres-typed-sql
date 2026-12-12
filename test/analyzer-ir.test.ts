@@ -201,7 +201,7 @@ testWithDatabase('preserves native index analysis order across catalog reuse', a
     },
   }
   const analyzeBoth = () => buildTypedSqlPostgresIrFromCompiledConfigs(client, [second, first])
-  await analyzeBoth()
+  const baseline = await analyzeBoth()
   const uncached = indexCalls.splice(0)
   assert.equal(uncached.length, 3)
 
@@ -211,8 +211,72 @@ testWithDatabase('preserves native index analysis order across catalog reuse', a
   await analyzeBoth()
   assert.deepEqual(indexCalls.splice(0), uncached)
   await analyzeBoth()
-  assert.deepEqual(indexCalls, uncached)
+  assert.deepEqual(indexCalls.splice(0), uncached)
+
+  const repeatable = { query: client.query }
+  enableAnalysisCatalogReuse(repeatable, { reuseIndexAnalysis: true })
+  await buildTypedSqlPostgresIrFromCompiledConfigs(repeatable, [second])
+  assert.deepEqual(indexCalls.splice(0), [uncached[1]])
+  assert.deepEqual(await buildTypedSqlPostgresIrFromCompiledConfigs(repeatable, [second, first]), baseline)
+  assert.deepEqual(indexCalls.splice(0), [uncached[0], uncached[2]])
+  assert.deepEqual(await buildTypedSqlPostgresIrFromCompiledConfigs(repeatable, [second, first]), baseline)
+  assert.deepEqual(indexCalls, [])
 })
+
+testWithDatabase('reuses index analysis per client while analyzing identical source SQL', async (database) => {
+  await database.query('create table public.index_source (name text)')
+  await database.query('create unique index on public.index_source (lower(name))')
+  const sql = 'select lower(name) from only public.index_source'
+  const statement = config('names', sql)
+  const baseline = await buildTypedSqlPostgresIrFromCompiledConfigs(database, [statement])
+  const calls: string[] = []
+  const query = <Row>(text: string, params?: readonly unknown[]) => {
+    if (text.includes('pg_temp.postgres_typed_sql_analyze(')) calls.push(text)
+    return database.query<Row>(text, params)
+  }
+  for (const client of [{ query }, { query }]) {
+    enableAnalysisCatalogReuse(client, { reuseIndexAnalysis: true })
+    assert.deepEqual(await buildTypedSqlPostgresIrFromCompiledConfigs(client, [statement]), baseline)
+    const cold = calls.splice(0)
+    assert.equal(cold.length, 2)
+    assert.equal(cold[0], cold[1])
+    assert.deepEqual(await buildTypedSqlPostgresIrFromCompiledConfigs(client, [statement]), baseline)
+    assert.deepEqual(calls.splice(0), [cold[0]])
+  }
+})
+
+testWithDatabase(
+  'retries failed, missing and invalid index analyses without changing diagnostics',
+  async (database) => {
+    await database.query('create table public.index_retry (name text)')
+    await database.query('create unique index on public.index_retry (lower(name))')
+    const statement = config('retry', 'select name from public.index_retry')
+    const baseline = await buildTypedSqlPostgresIrFromCompiledConfigs(database, [statement])
+    const failure = new Error('index analysis failed')
+    let attempts = 0
+    const client: PostgresQueryable = {
+      async query<Row>(text: string, params?: readonly unknown[]) {
+        if (text.includes(' from only public.index_retry')) {
+          attempts++
+          if (attempts === 1) throw failure
+          if (attempts === 2) return { rows: [] }
+          if (attempts === 3) return { rows: [{ analysis: '{' }] as Row[] }
+          if (attempts === 4) return { rows: [{ analysis: '{"schemaVersion":6}' }] as Row[] }
+        }
+        return database.query<Row>(text, params)
+      },
+    }
+    enableAnalysisCatalogReuse(client, { reuseIndexAnalysis: true })
+    const analyze = () => buildTypedSqlPostgresIrFromCompiledConfigs(client, [statement])
+    await assert.rejects(analyze(), failure)
+    await assert.rejects(analyze(), /analyzer returned unsupported schema version missing/u)
+    await assert.rejects(analyze(), SyntaxError)
+    await assert.rejects(analyze(), /analyzer returned unsupported schema version 6/u)
+    assert.deepEqual(await analyze(), baseline)
+    assert.deepEqual(await analyze(), baseline)
+    assert.equal(attempts, 5)
+  }
+)
 
 testWithDatabase('loads only missing catalog OIDs and isolates overlapping results', async (database) => {
   await database.query('create table public.events (day date primary key)')

@@ -174,7 +174,11 @@ async function main(): Promise<void> {
                 sharedProjections: config.assumeRepeatableProjectionAnalysis ? {} : undefined,
                 previousStatements: config.assumeRepeatableStatementAnalysis ? new Map() : undefined,
               }
-              if (config.assumeStableAnalysisCatalog) enableAnalysisCatalogReuse(database)
+              if (config.assumeStableAnalysisCatalog) {
+                enableAnalysisCatalogReuse(database, {
+                  reuseIndexAnalysis: config.assumeRepeatableStatementAnalysis === true,
+                })
+              }
             }
             const { database } = session
             if (message.operation === 'catalog') {
