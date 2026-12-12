@@ -1796,7 +1796,7 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
           a.atttypid::int as atttypid,
           a.attname,
           a.attnotnull,
-          case when c.relkind in ('r', 'p')
+          case when not a.attnotnull and c.relchecks > 0 and c.relkind in ('r', 'p')
             then pg_temp.postgres_typed_sql_column_check_not_null(c.oid, a.attnum::integer)
             else false end as check_rejects_null,
           (c.relhastriggers or c.relhassubclass or a.attgenerated <> '') as update_may_change_implicitly

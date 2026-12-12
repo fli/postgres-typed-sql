@@ -61,6 +61,26 @@ function firstEnvelopeQuery(analysis: MutableEnvelopeObject): MutableEnvelopeObj
   return envelopeObject(envelopeArray(statement.queries)[0])
 }
 
+testWithDatabase('refreshes column nullability as NOT NULL and CHECK constraints change', async (database) => {
+  await database.query('create table public.column_probe (value integer)')
+  const statement = config('columnProbe', 'select value from public.column_probe')
+  const nullability = async () => {
+    const result = await buildTypedSqlPostgresIrFromCompiledConfigs(database, [statement])
+    return result.queries[0]?.resultColumns[0]?.nullability
+  }
+  const nullable = { kind: 'nullable', evidence: 'nullable_column:column_probe.value' }
+  const checked = { kind: 'nonNull', basis: 'check_rejects_null_column:column_probe.value' }
+  assert.deepEqual(await nullability(), nullable)
+  await database.query('alter table public.column_probe add constraint required check (value is not null)')
+  assert.deepEqual(await nullability(), checked)
+  await database.query('alter table public.column_probe alter column value set not null')
+  assert.deepEqual(await nullability(), { kind: 'nonNull', basis: 'not_null_column:column_probe.value' })
+  await database.query('alter table public.column_probe alter column value drop not null')
+  assert.deepEqual(await nullability(), checked)
+  await database.query('alter table public.column_probe drop constraint required')
+  assert.deepEqual(await nullability(), nullable)
+})
+
 testWithDatabase('reuses successful catalog reads without skipping statement or index analysis', async (database) => {
   await database.query('create table public.catalog_reuse (name text)')
   await database.query('create unique index on public.catalog_reuse (lower(name)) where name is not null')
