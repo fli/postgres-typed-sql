@@ -52,8 +52,14 @@ export async function openQueryProject(
     stderr = (stderr + chunk.toString()).slice(-8192)
   })
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>()
+  const verifiedBytes = new Map<string, Buffer>()
+  let remainingBytes = 32 * 1024 * 1024
   let nextId = 0
   let closed = false
+  const markClosed = () => {
+    closed = true
+    verifiedBytes.clear()
+  }
   let ready = false
   let closePromise: Promise<void> | undefined
   let openingFailure: Error | undefined
@@ -67,9 +73,7 @@ export async function openQueryProject(
     const stopStartup = (error: Error): void => {
       if (ready || closed) return
       openingFailure = error
-      closePromise ??= closeWorker(child, () => {
-        closed = true
-      })
+      closePromise ??= closeWorker(child, markClosed)
     }
     const cancel = () => stopStartup(new Error('SQL analysis project opening was canceled.'))
     const timeout = setTimeout(
@@ -83,7 +87,7 @@ export async function openQueryProject(
     }
     child.on('error', fail)
     child.on('exit', (code) => {
-      closed = true
+      markClosed()
       fail(openingFailure ?? new Error(`SQL analysis worker exited (${code}). ${stderr}`))
     })
     child.on('message', (message: unknown) => {
@@ -111,16 +115,21 @@ export async function openQueryProject(
         if (!inputs) return fail(new Error('Invalid SQL worker inputs.'))
         const verifyInputs = (): Promise<void> =>
           verifyInBatches(inputs, async ([path, hash]) => {
-            let current: string
+            let matches: boolean
             try {
-              current = createHash('sha256')
-                .update(await readFile(path))
-                .digest('hex')
+              const bytes = await readFile(path)
+              const original = verifiedBytes.get(hash)
+              matches = original ? original.equals(bytes) : createHash('sha256').update(bytes).digest('hex') === hash
+              const size = bytes.buffer.byteLength
+              if (matches && !original && !closed && bytes.length >= 256 * 1024 && size <= remainingBytes) {
+                verifiedBytes.set(hash, bytes)
+                remainingBytes -= size
+              }
             } catch (error) {
               if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'ENOENT') throw error
-              current = 'missing'
+              matches = hash === 'missing'
             }
-            if (current !== hash) throw new Error(`SQL configuration input changed. Refresh the project: ${path}`)
+            if (!matches) throw new Error(`SQL configuration input changed. Refresh the project: ${path}`)
           })
         let activeScan = Promise.resolve()
         let queuedScan: Promise<void> | undefined
@@ -285,7 +294,7 @@ export async function openQueryProject(
           verify: verifySnapshot,
           close() {
             closePromise ??= closeWorker(child, () => {
-              closed = true
+              markClosed()
               fail(new Error('SQL analysis project is closed.'))
             })
             return closePromise
@@ -303,9 +312,7 @@ export async function openQueryProject(
   try {
     return await result
   } catch (error) {
-    await (closePromise ??= closeWorker(child, () => {
-      closed = true
-    }))
+    await (closePromise ??= closeWorker(child, markClosed))
     throw new QueryProjectError(error instanceof Error ? error.message : String(error), [
       ...new Set([...knownInputs, ...(error instanceof QueryProjectError ? error.watchedFiles : [])]),
     ])

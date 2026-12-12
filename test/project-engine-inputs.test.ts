@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import test from 'node:test'
+
+import { openQueryProject } from '../src/query-project.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -59,6 +61,41 @@ test('project snapshots include extension archives and engine JavaScript', async
     assert.equal(result.stderr, '')
   } finally {
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('large configuration inputs reject same-size edits and missing files in order until restored', async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'typed-sql-large-inputs-')))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const config = join(root, 'config.mjs')
+  const first = join(root, 'first.bin')
+  const second = join(root, 'second.bin')
+  const original = Buffer.alloc(256 * 1024)
+  const changed = Buffer.from(original)
+  changed[changed.length - 1] = 1
+  const timestamp = new Date('2025-01-01T00:00:00Z')
+  const write = async (path: string, bytes: Buffer) => {
+    await writeFile(path, bytes)
+    await utimes(path, timestamp, timestamp)
+  }
+  await writeFile(config, "export default {schema:'schema.sql',include:['.']}")
+  await writeFile(join(root, 'schema.sql'), 'create table widget (id integer);')
+  await write(first, original)
+  await write(second, original)
+  const project = await openQueryProject(config, { configDependencies: [second, first] })
+  try {
+    await project.sources()
+    await write(first, changed)
+    await rm(second)
+    await assert.rejects(project.sources(), /SQL configuration input changed.*first\.bin$/u)
+    await write(first, original)
+    await assert.rejects(project.sources(), /SQL configuration input changed.*second\.bin$/u)
+    await write(second, changed)
+    await assert.rejects(project.sources(), /SQL configuration input changed.*second\.bin$/u)
+    await write(second, original)
+    await project.sources()
+  } finally {
+    await project.close()
   }
 })
 
