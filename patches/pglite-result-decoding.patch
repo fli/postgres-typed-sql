@@ -36,3 +36,14 @@ diff --git a/packages/pglite/src/parse.ts b/packages/pglite/src/parse.ts
 +    : defaultParsers
 
    messages.forEach((message) => {
+diff --git a/packages/pglite/tsup.config.ts b/packages/pglite/tsup.config.ts
+--- a/packages/pglite/tsup.config.ts
++++ b/packages/pglite/tsup.config.ts
+@@ -39,6 +39,7 @@
+ export default defineConfig([
+   {
+     entry: entryPoints,
++    target: 'es2022',
+     sourcemap: true,
+     dts: {
+       entry: entryPoints,
