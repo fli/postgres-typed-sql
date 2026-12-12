@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -58,6 +58,35 @@ test('build project refreshes saved inputs, handles parallel requests and recove
   }
 })
 
+test('build project reloads a large schema after a same-size edit with unchanged timestamps', async () => {
+  const f = await fixture()
+  const project = new SqlBuildProject({ config: f.config })
+  const timestamp = new Date('2025-01-01T00:00:00Z')
+  const writeSchema = async (type: string) => {
+    await writeFile(f.schema, ' '.repeat(256 * 1024) + `create table widget (id ${type} not null);`)
+    await utimes(f.schema, timestamp, timestamp)
+  }
+  const compile = () => project.compile(f.source, 'select id from widget')
+  try {
+    await writeSchema('int4')
+    const first = await compile()
+    assert.match(first, /readonly id: number/u)
+    assert.equal(await compile(), first)
+    await writeSchema('text')
+    const second = await compile()
+    assert.match(second, /readonly id: string/u)
+    assert.equal(await compile(), second)
+    await rm(f.schema)
+    await mkdir(f.schema)
+    const error = await readFile(f.schema).catch((error: unknown) => error)
+    assert.ok(error instanceof Error)
+    await assert.rejects(compile(), error)
+  } finally {
+    await project.close()
+    await rm(f.root, { recursive: true, force: true })
+  }
+})
+
 test('loader registers dependencies and lets its host process exit after use', async () => {
   const f = await fixture()
   const loader = new URL('../src/turbopack-loader.cjs', import.meta.url)
@@ -77,7 +106,7 @@ test('loader registers dependencies and lets its host process exit after use', a
   }
 })
 
-test('Vite accepts missing optional helpers and refreshes when they appear', async () => {
+test('Vite refreshes when a large optional helper appears or disappears', async () => {
   const f = await fixture()
   const optional = join(f.root, 'optional.mjs')
   await writeFile(
@@ -95,8 +124,10 @@ test('Vite accepts missing optional helpers and refreshes when they appear', asy
   try {
     assert.match((await compile())?.code ?? '', /propertyName: "displayName"/u)
     assert.ok(watched.has(optional))
-    await writeFile(optional, "export default {resultColumns: 'preserve'}")
+    await writeFile(optional, ' '.repeat(256 * 1024) + "export default {resultColumns: 'preserve'}")
     assert.match((await compile())?.code ?? '', /propertyName: "display_name"/u)
+    await rm(optional)
+    assert.match((await compile())?.code ?? '', /propertyName: "displayName"/u)
   } finally {
     await plugin.closeBundle()
     await rm(f.root, { recursive: true, force: true })

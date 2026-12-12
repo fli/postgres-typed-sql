@@ -34,6 +34,12 @@ export interface QueryProject {
   close(): Promise<void>
 }
 
+const verifiedByProject = new WeakMap<QueryProject, ReadonlyMap<string, Buffer>>()
+
+export function matchesVerifiedInput(project: QueryProject, hash: string, bytes: Buffer): boolean | undefined {
+  return verifiedByProject.get(project)?.get(hash)?.equals(bytes)
+}
+
 export async function openQueryProject(
   configPath: string,
   options: Pick<QueryProjectOptions, 'configDependencies'> & { readonly signal?: AbortSignal } = {}
@@ -320,7 +326,9 @@ export async function openQueryProject(
     })
   })
   try {
-    return await result
+    const project = await result
+    verifiedByProject.set(project, verifiedBytes)
+    return project
   } catch (error) {
     await (closePromise ??= closeWorker(child, markClosed))
     throw new QueryProjectError(error instanceof Error ? error.message : String(error), [
