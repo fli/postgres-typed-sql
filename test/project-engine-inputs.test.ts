@@ -1,12 +1,25 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import test from 'node:test'
 
 const execFileAsync = promisify(execFile)
+
+test('staged PGlite omits declarations, CommonJS builds and source maps', async () => {
+  const root = join(import.meta.dirname, '../src/vendor/pglite')
+  const files = await readdir(root, { recursive: true })
+  assert(files.includes('index.js'))
+  for (const file of files) {
+    assert.doesNotMatch(file, /\.(?:d\.ts|d\.cts|cjs|map)$/u)
+    if (file.endsWith('.js')) {
+      const source = await readFile(join(root, file), 'utf8')
+      assert.doesNotMatch(source, /sourceMappingURL=|\.cjs['"`]/u, file)
+    }
+  }
+})
 
 test('project snapshots include extension archives and engine JavaScript', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'typed-sql-engine-inputs-')))

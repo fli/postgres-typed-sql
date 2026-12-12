@@ -1,4 +1,4 @@
-import { cp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 
@@ -16,7 +16,21 @@ execFileSync('sh', [resolve(projectRoot, 'scripts/prepare-engine.sh'), '--verify
 
 await rm(vendorRoot, { force: true, recursive: true })
 await mkdir(resolve(vendorRoot, 'licenses'), { recursive: true })
-await cp(pgliteDist, resolve(vendorRoot, 'pglite'), { recursive: true })
+const stagedPglite = resolve(vendorRoot, 'pglite')
+await cp(pgliteDist, stagedPglite, {
+  recursive: true,
+  filter: (path) => !/\.(?:cjs|d\.c?ts|c?js\.map)$/u.test(path),
+})
+for (const file of await readdir(stagedPglite, { recursive: true })) {
+  if (!file.endsWith('.js')) continue
+  const path = resolve(stagedPglite, file)
+  const source = await readFile(path, 'utf8')
+  const runtime = source.replace(
+    /\n\/\/# sourceMappingURL=\S+\.js\.map\s*$/u,
+    '\n// postgres-typed-sql removed the source map reference.\n'
+  )
+  if (runtime !== source) await writeFile(path, runtime)
+}
 await cp(analyzerArchive, resolve(vendorRoot, 'postgres_typed_sql_analyzer.tar.gz'))
 await cp(resolve(sourceRoot, 'LICENSE'), resolve(vendorRoot, 'licenses/PGLITE-LICENSE'))
 await cp(resolve(sourceRoot, 'postgres-pglite/COPYRIGHT'), resolve(vendorRoot, 'licenses/POSTGRESQL-COPYRIGHT'))
