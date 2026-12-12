@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { fork } from 'node:child_process'
 import { once } from 'node:events'
 import { watch } from 'node:fs'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -528,6 +528,37 @@ test('public project snapshots expose runtime facts without outputs and reject f
   } finally {
     await project.close()
     await assert.rejects(project.catalog(), /closed/u)
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('source inventory keeps the first include alias and rescans overlapping roots', async () => {
+  const { root, config, sourcePath } = await fixture()
+  const nested = join(root, 'queries', 'nested')
+  const alias = join(root, 'z-link')
+  await mkdir(nested, { recursive: true })
+  await symlink(nested, alias, 'dir')
+  await writeFile(config, "export default {schema:'schema.sql',include:['z-link','queries','.','queries/nested']}")
+  await writeFile(join(nested, '猫.typed.sql'), 'select 1')
+  await writeFile(sourcePath, 'select 2')
+  for (const ignored of ['dist', '.hidden']) {
+    await mkdir(join(root, ignored))
+    await writeFile(join(root, ignored, 'ignored.typed.sql'), 'select 3')
+  }
+  await symlink(join(root, 'dist'), join(root, 'linked'), 'dir')
+  await symlink(sourcePath, join(root, 'link.typed.sql'), 'file')
+
+  const project = await openQueryProject(config)
+  try {
+    assert.deepEqual(await project.sources(), [sourcePath, join(alias, '猫.typed.sql')])
+    await rm(sourcePath)
+    await writeFile(join(nested, 'added.typed.sql'), 'select 4')
+    assert.deepEqual(await project.sources(), [join(alias, 'added.typed.sql'), join(alias, '猫.typed.sql')])
+    await rm(alias)
+    await writeFile(alias, 'no longer a directory')
+    await assert.rejects(project.sources(), /ENOTDIR/u)
+  } finally {
+    await project.close()
     await rm(root, { recursive: true, force: true })
   }
 })

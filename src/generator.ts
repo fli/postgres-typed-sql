@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 
 import { buildTypedSqlPostgresIrFromCompiledConfigs } from './analyzer-ir.js'
@@ -269,16 +269,16 @@ export async function findTypedSqlFiles(
   suffixes: readonly string[]
 ): Promise<string[]> {
   const files = new Map<string, string>()
-  async function walk(directory: string): Promise<void> {
-    const entries = await readdir(directory, { withFileTypes: true })
+  function walk(directory: string): void {
+    const entries = readdirSync(directory, { withFileTypes: true })
     for (const entry of entries) {
-      const entryPath = join(directory, entry.name)
       if (entry.isDirectory()) {
         if (!ignoredDiscoveryDirectories.has(entry.name) && !entry.name.startsWith('.')) {
-          await walk(entryPath)
+          walk(join(directory, entry.name))
         }
       } else if (entry.isFile() && suffixes.some((suffix) => entry.name.endsWith(suffix))) {
-        const canonical = await realpath(entryPath)
+        const entryPath = join(directory, entry.name)
+        const canonical = realpathSync.native(entryPath)
         if (!files.has(canonical)) {
           files.set(canonical, entryPath)
         }
@@ -294,7 +294,7 @@ export async function findTypedSqlFiles(
     }
   }
   for (const includeRoot of includeRoots.values()) {
-    await walk(includeRoot)
+    walk(includeRoot)
   }
   return [...files.values()]
 }
