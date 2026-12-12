@@ -323,10 +323,12 @@ pts_execution_reachable_query_walker(
   bool result;
 
   memset(&control, 0, sizeof(control));
+  control.hcxt = CurrentMemoryContext;
   control.keysize = sizeof(PtsExecutionReachableQueryKey);
   control.entrysize = sizeof(PtsExecutionReachableQueryKey);
   visited = hash_create("typed SQL reachable query visits", 32,
-                        &control, HASH_ELEM | HASH_BLOBS);
+                        &control,
+                        HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
   result = pts_execution_reachable_query_walker_internal(
     query, NULL, visitor, context, visited);
   hash_destroy(visited);

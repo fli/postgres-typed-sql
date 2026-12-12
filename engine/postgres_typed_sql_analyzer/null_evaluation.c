@@ -764,10 +764,12 @@ pts_create_parameter_node_analysis(void)
 
   analysis = palloc(sizeof(*analysis));
   memset(&control, 0, sizeof(control));
+  control.hcxt = CurrentMemoryContext;
   control.keysize = sizeof(PtsParameterNodeKey);
   control.entrysize = sizeof(PtsParameterNodeAnalysisEntry);
   analysis->entries = hash_create("typed SQL parameter node analysis", 128,
-                                  &control, HASH_ELEM | HASH_BLOBS);
+                                  &control,
+                                  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
   return analysis;
 }
 

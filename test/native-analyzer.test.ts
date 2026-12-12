@@ -624,6 +624,27 @@ testWithDatabase(
   }
 )
 
+testWithDatabase('native analyzer releases work tables after domain errors', async (database) => {
+  await database.query('create domain public.invalid_check as integer check (value > 1 / 0)')
+  await database.query('create table public.recovery_target (value integer)')
+
+  const valid = 'insert into public.recovery_target values ($1::int)'
+  const expected = await analyze(database, valid)
+  assert.deepEqual(expected.paramTypeOids, [23])
+
+  for (const sql of [
+    'select $1::int::public.invalid_check',
+    'insert into public.recovery_target values (random()::int), (1::public.invalid_check)',
+  ]) {
+    await assert.rejects(analyze(database, sql), { code: '22012', message: 'division by zero' })
+    assert.deepEqual(await analyze(database, valid), expected)
+  }
+
+  const retained = await database.query(`select name, total_bytes from pg_backend_memory_contexts
+    where name like 'typed SQL %' or name like 'indirect parameter %'`)
+  assert.deepEqual(retained.rows, [])
+})
+
 testWithDatabase('native analyzer classifies NULL admission at PostgreSQL expression contexts', async (database) => {
   await database.query('create table public.null_admission_sample (value integer)')
   await database.query('insert into public.null_admission_sample(value) values (1), (2)')

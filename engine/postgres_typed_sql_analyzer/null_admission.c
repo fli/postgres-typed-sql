@@ -127,17 +127,19 @@ pts_create_null_admission_analysis(void)
   PtsNullAdmissionAnalysis *analysis = palloc(sizeof(*analysis));
 
   memset(&type_control, 0, sizeof(type_control));
+  type_control.hcxt = CurrentMemoryContext;
   type_control.keysize = sizeof(Oid);
   type_control.entrysize = sizeof(TypeNullAdmissionEntry);
   analysis->type_admissions = hash_create(
     "typed SQL type NULL admissions", 16, &type_control,
-    HASH_ELEM | HASH_BLOBS);
+    HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
   memset(&column_control, 0, sizeof(column_control));
+  column_control.hcxt = CurrentMemoryContext;
   column_control.keysize = sizeof(ColumnNullAdmissionKey);
   column_control.entrysize = sizeof(ColumnNullAdmissionEntry);
   analysis->column_admissions = hash_create(
     "typed SQL column NULL admissions", 16, &column_control,
-    HASH_ELEM | HASH_BLOBS);
+    HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
   return analysis;
 }
 
