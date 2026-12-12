@@ -51,6 +51,7 @@ typedef struct PtsParameterUsageContext
   PtsParameterNodeAnalysis *node_analysis;
   const PtsQueryScope *scope;
   HTAB *indirect_scopes;
+  const IndirectScopeEntry *last_indirect_scope;
   HTAB *indirect_queries;
 } PtsParameterUsageContext;
 
@@ -225,6 +226,22 @@ intern_indirect_scope(HTAB *scopes, const PtsQueryScope *scope)
   return hash_search(scopes, &key, HASH_ENTER, NULL);
 }
 
+static const IndirectScopeEntry *
+cached_indirect_scope(PtsParameterUsageContext *usage, const PtsQueryScope *scope)
+{
+  const PtsQueryScope *current = scope;
+  const IndirectScopeEntry *entry = usage->last_indirect_scope;
+
+  while (current != NULL && entry != NULL && current->query == entry->key.query)
+  {
+    current = current->parent;
+    entry = entry->key.parent;
+  }
+  if (current != NULL || entry != NULL)
+    usage->last_indirect_scope = intern_indirect_scope(usage->indirect_scopes, scope);
+  return usage->last_indirect_scope;
+}
+
 static bool
 projection_source_cardinality_independent(const PtsQueryScope *scope, int depth)
 {
@@ -300,8 +317,7 @@ indirect_parameter_walker(Node *node, void *opaque)
     /* Whole-row Vars expand into positive columns, leaving zero for the query. */
     MemSet(&key, 0, sizeof(key));
     key.query = query;
-    key.owner = intern_indirect_scope(context->usage->indirect_scopes,
-                                     context->scope);
+    key.owner = cached_indirect_scope(context->usage, context->scope);
     key.depth = context->depth;
     key.output_attnum = 0;
     entry = hash_search(context->usage->indirect_queries, &key, HASH_ENTER, &found);
@@ -429,7 +445,7 @@ indirect_parameter_walker(Node *node, void *opaque)
     nested.depth = context->depth + 1;
     MemSet(&key, 0, sizeof(key));
     key.query = source;
-    key.owner = intern_indirect_scope(context->usage->indirect_scopes, owner);
+    key.owner = cached_indirect_scope(context->usage, owner);
     key.depth = nested.depth;
     key.output_attnum = var->varattno;
     entry = hash_search(context->usage->indirect_queries, &key, HASH_FIND, NULL);
@@ -983,6 +999,7 @@ pts_update_parameter_usage_null_admissions(const Query *query,
       {false, PTS_NULL_UNKNOWN, NIL},
       null_admission_analysis,
       node_analysis,
+      NULL,
       NULL,
       NULL,
       NULL
