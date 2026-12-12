@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { fork } from 'node:child_process'
 import { once } from 'node:events'
 import { watch } from 'node:fs'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -459,6 +459,42 @@ export default {schema:'schema.sql',naming,imports:${JSON.stringify(imports)}}`
     }
   } finally {
     await first.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('project verification reports same-size edits in input order even with restored timestamps', async () => {
+  const { root, config, sourcePath } = await fixture()
+  const second = join(root, 'second.typed.sql')
+  const helper = join(root, 'helper.mjs')
+  const schema = join(root, 'schema.sql')
+  const sql = 'select 1 as value'
+  const timestamp = new Date('2025-01-01T00:00:00Z')
+  const write = async (path: string, text: string) => {
+    await writeFile(path, text)
+    await utimes(path, timestamp, timestamp)
+  }
+  await write(sourcePath, sql)
+  await write(second, sql)
+  const project = await openQueryProject(config)
+  try {
+    const snapshot = await project.analyzeProject()
+    await write(sourcePath, 'select 2 as value')
+    await write(second, 'select 3 as value')
+    await assert.rejects(project.verify(snapshot), /SQL input changed.*findWidget\.typed\.sql$/u)
+    await write(sourcePath, sql)
+    await assert.rejects(project.verify(snapshot), /SQL input changed.*second\.typed\.sql$/u)
+    await write(second, sql)
+    await project.verify(snapshot)
+
+    const original = await readFile(helper, 'utf8')
+    await writeFile(helper, original + '\n')
+    await rm(schema)
+    await assert.rejects(project.sources(), /SQL configuration input changed.*helper\.mjs$/u)
+    await writeFile(helper, original)
+    await assert.rejects(project.sources(), /SQL configuration input changed.*schema\.sql$/u)
+  } finally {
+    await project.close()
     await rm(root, { recursive: true, force: true })
   }
 })

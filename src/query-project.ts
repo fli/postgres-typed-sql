@@ -4,6 +4,7 @@ import { fork, type ChildProcess } from 'node:child_process'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import type { ProjectAnalysis, ProjectInput, QueryAnalysis } from './project-facts.js'
+import { verifyInBatches } from './verify-inputs.js'
 
 export class QueryProjectError extends Error {
   readonly watchedFiles: string[]
@@ -108,8 +109,8 @@ export async function openQueryProject(
       ) {
         const inputs = parseInputs('inputs' in message ? message.inputs : undefined)
         if (!inputs) return fail(new Error('Invalid SQL worker inputs.'))
-        const verifyInputs = async (): Promise<void> => {
-          for (const [path, hash] of inputs) {
+        const verifyInputs = (): Promise<void> =>
+          verifyInBatches(inputs, async ([path, hash]) => {
             let current: string
             try {
               current = createHash('sha256')
@@ -120,8 +121,7 @@ export async function openQueryProject(
               current = 'missing'
             }
             if (current !== hash) throw new Error(`SQL configuration input changed. Refresh the project: ${path}`)
-          }
-        }
+          })
         let activeScan = Promise.resolve()
         let queuedScan: Promise<void> | undefined
         const verify = (): Promise<void> => {
@@ -209,13 +209,13 @@ export async function openQueryProject(
           const sqlInputs = analysis.inputs.filter((input) => input.role === 'sql')
           if (JSON.stringify(paths) !== JSON.stringify(sqlInputs.map((input) => input.path)))
             throw new Error('SQL inventory changed. Refresh the project analysis.')
-          for (const input of sqlInputs) {
+          await verifyInBatches(sqlInputs, async (input) => {
             const current = createHash('sha256')
               .update(await readFile(input.path))
               .digest('hex')
             if (current !== input.sha256)
               throw new Error(`SQL input changed. Refresh the project analysis: ${input.path}`)
-          }
+          })
           const finalPaths = (await request('inventory')) as string[]
           if (JSON.stringify(paths) !== JSON.stringify(finalPaths))
             throw new Error('SQL inventory changed. Refresh the project analysis.')
