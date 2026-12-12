@@ -247,13 +247,12 @@ export async function openQueryProject(
           },
           async analyzeProject() {
             const previous = lastSnapshot?.analysis.deref()
-            const {
-              snapshotId,
-              statements: payload,
-              ...snapshot
-            } = (await request('project', {
+            const reply = (await request('project', {
               previousSnapshotId: previous && lastSnapshot?.id,
             })) as WorkerProjectReply
+            // Freeze new statements while references to the verified snapshot are still paths.
+            deepFreeze(reply)
+            const { snapshotId, statements: payload, ...snapshot } = reply
             const bySource = previous && new Map(previous.statements.map((statement) => [statement.source, statement]))
             const statements = payload.map((value) => {
               if (typeof value !== 'string') return value
@@ -274,7 +273,9 @@ export async function openQueryProject(
                 })),
               ],
             }
-            freezeSnapshot(analysis)
+            deepFreeze(analysis.inputs)
+            Object.freeze(analysis.statements)
+            Object.freeze(analysis)
             snapshots.add(analysis)
             await verifySnapshot(analysis)
             if (snapshotId !== undefined && (!lastSnapshot || snapshotId > lastSnapshot.id))
@@ -327,9 +328,9 @@ function closeWorker(child: ChildProcess, markClosed: () => void): Promise<void>
   })
 }
 
-function freezeSnapshot(value: unknown): void {
+function deepFreeze(value: unknown): void {
   if (!value || typeof value !== 'object') return
-  for (const child of Object.values(value)) freezeSnapshot(child)
+  for (const child of Object.values(value)) deepFreeze(child)
   Object.freeze(value)
 }
 

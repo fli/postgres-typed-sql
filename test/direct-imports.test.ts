@@ -148,6 +148,12 @@ test('only statement reuse skips native analysis of unchanged project files in t
   await assert.rejects(project.analyzeProject(), sequenceExhausted)
 })
 
+function assertDeeplyFrozen(value: unknown, path = 'snapshot'): void {
+  if (value === null || typeof value !== 'object') return
+  assert.ok(Object.isFrozen(value), `${path} is mutable`)
+  for (const [key, child] of Object.entries(value)) assertDeeplyFrozen(child, `${path}.${key}`)
+}
+
 test('overlapping project scans reuse only matching frozen statements after edits', async (t) => {
   const { root, config, sourcePath } = await fixture()
   t.after(() => rm(root, { recursive: true, force: true }))
@@ -160,6 +166,8 @@ test('overlapping project scans reuse only matching frozen statements after edit
   t.after(() => project.close())
   const first = await project.analyzeProject()
   const repeated = await project.analyzeProject()
+  assertDeeplyFrozen(first)
+  assertDeeplyFrozen(repeated)
   assert.equal(repeated.statements[0], first.statements[0])
   await writeFile(edited, 'select 2 as value')
   await writeFile(added, 'select 3 as value')
@@ -173,12 +181,11 @@ test('overlapping project scans reuse only matching frozen statements after edit
   assert.match(left.statements[2]?.moduleText ?? '', /select 2 as value/u)
   assert.deepEqual(right, left)
   for (const snapshot of [left, right]) {
-    for (const statement of snapshot.statements) {
-      const column = statement.descriptor.columns[0]
-      assert.ok(column && Object.isFrozen(column))
-    }
+    for (const statement of snapshot.statements) assert.ok(statement.descriptor.columns[0])
+    assertDeeplyFrozen(snapshot)
     await project.verify(snapshot)
     await assert.rejects(project.verify(structuredClone(snapshot)), /unchanged snapshot/u)
+    await assert.rejects(project.verify(Object.freeze({ ...snapshot })), /unchanged snapshot/u)
   }
   await assert.rejects(project.verify(repeated), /inventory changed/u)
   await rm(added)
