@@ -1971,17 +1971,15 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
             operator.amopfamily::int as amopfamily,
             operator.amopopr::int as amopopr
           from pg_amop operator
-          join pg_operator definition
-            on definition.oid = operator.amopopr
-          join pg_proc implementation
-            on implementation.oid = definition.oprcode
-          join pg_am access_method
-            on access_method.oid = operator.amopmethod
           where operator.amopfamily = any($1::oid[])
             and operator.amopstrategy = 3
             and operator.amoppurpose = 's'
-            and access_method.amname = 'btree'
-            and implementation.proisstrict
+            and operator.amopmethod = (select oid from pg_am where amname = 'btree')
+            and (
+              select proisstrict
+              from pg_proc
+              where oid = (select oprcode from pg_operator where oid = operator.amopopr)
+            )
         `,
               [oids]
             )
