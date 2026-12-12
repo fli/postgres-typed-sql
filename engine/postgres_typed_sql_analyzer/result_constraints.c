@@ -13,6 +13,7 @@ PG_FUNCTION_INFO_V1(postgres_typed_sql_column_check_not_null);
 typedef struct CachedCheck
 {
   char *ccbin;
+  Size length;
   Node *expression;
 } CachedCheck;
 
@@ -24,6 +25,28 @@ typedef struct RelationChecks
   CachedCheck checks[FLEXIBLE_ARRAY_MEMBER];
 } RelationChecks;
 
+static bool
+check_changed(const CachedCheck *check, const char *ccbin, Size length)
+{
+  const char *cached = check->ccbin;
+
+  if (cached == NULL)
+    return false;
+  if (check->length != length)
+    return true;
+
+  /* Constant-size comparisons compile to unaligned word loads in WebAssembly. */
+  while (length >= sizeof(uint64))
+  {
+    if (memcmp(cached, ccbin, sizeof(uint64)) != 0)
+      return true;
+    cached += sizeof(uint64);
+    ccbin += sizeof(uint64);
+    length -= sizeof(uint64);
+  }
+  return memcmp(cached, ccbin, length) != 0;
+}
+
 /* A catalog scan visits several attributes of the same relation. Keep only
  * the decoded trees in the calling expression's context. Relcache pointers
  * can expire between calls, even when the relation OID hasn't changed. */
@@ -33,10 +56,11 @@ decoded_check(FmgrInfo *flinfo, Oid relid, const TupleConstr *constraints,
 {
   RelationChecks *cache = flinfo->fn_extra;
   const char *ccbin = constraints->check[index].ccbin;
+  Size length = strlen(ccbin);
   CachedCheck *check;
 
   if (cache == NULL || cache->relid != relid || cache->count != constraints->num_check ||
-      (cache->checks[index].ccbin != NULL && strcmp(cache->checks[index].ccbin, ccbin) != 0))
+      check_changed(&cache->checks[index], ccbin, length))
   {
     MemoryContext context;
 
@@ -61,10 +85,12 @@ decoded_check(FmgrInfo *flinfo, Oid relid, const TupleConstr *constraints,
   if (check->ccbin == NULL)
   {
     MemoryContext previous = MemoryContextSwitchTo(cache->context);
-    char *copy = pstrdup(ccbin);
+    char *copy = palloc(length + 1);
 
+    memcpy(copy, ccbin, length + 1);
     check->expression = stringToNode(copy);
     check->ccbin = copy;
+    check->length = length;
     MemoryContextSwitchTo(previous);
   }
   return check->expression;

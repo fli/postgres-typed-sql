@@ -734,6 +734,23 @@ testWithDatabase('native analyzer classifies NULL admission at PostgreSQL expres
   await assert.rejects(database.query('call public.reject_null($1)', [null]), /procedure rejected null/u)
 })
 
+testWithDatabase('refreshes a CHECK proof when an equal-length expression replaces it', async (database) => {
+  await database.query('create table public.replaced_check (value integer)')
+  await database.query('alter table public.replaced_check add constraint value_check check (value is not null)')
+  await database.query('begin')
+  try {
+    await database.query(`declare proofs cursor for
+      select pg_temp.postgres_typed_sql_column_check_not_null(to_regclass('public.replaced_check'), 1) as proven
+      from generate_series(1, 2)`)
+    assert.deepEqual((await database.query('fetch 1 from proofs')).rows, [{ proven: true }])
+    await database.query('alter table public.replaced_check drop constraint value_check')
+    await database.query('alter table public.replaced_check add constraint value_check check (value is null)')
+    assert.deepEqual((await database.query('fetch 1 from proofs')).rows, [{ proven: false }])
+  } finally {
+    await database.query('rollback')
+  }
+})
+
 testWithDatabase(
   'native analyzer requires CHECK expressions to be safe when proving NULL admission',
   async (database) => {
