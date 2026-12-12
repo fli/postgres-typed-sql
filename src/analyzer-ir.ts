@@ -1919,7 +1919,9 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
           )
         ).rows
     )
-    for (const row of rows) {
+    const orderedIndexes =
+      cache && relationRelids.size > 1 ? rows.toSorted((left, right) => left.indexrelid - right.indexrelid) : rows
+    for (const row of orderedIndexes) {
       let expressions: readonly PgAnalyzerExpr[] = []
       let predicate: PgAnalyzerExpr | null = null
       if (row.expressions_sql || row.predicate_sql) {
