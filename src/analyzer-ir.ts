@@ -147,7 +147,6 @@ async function cachedCatalogRows<Row>(
   })
 
   if (missing.size > 0) {
-    // Cache empty groups too, but only after the entire lookup succeeds.
     for (const row of await load([...missing.keys()])) {
       missing.get(rowOid(row))?.push(row)
     }

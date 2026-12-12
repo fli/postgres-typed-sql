@@ -1650,8 +1650,8 @@ export async function analyzeTypedSqlSource(
 ): Promise<QueryAnalysis> {
   const parsed = parseTypedSqlConfig(input)
   const compiled = compileTypedSql(parsed, input.config.naming.parameterProperties)
-  // A caller can supply different SQL for a projection, so keep its contracts local to that request.
-  const sharedProjections = input.projectionContents?.has(input.sourcePath) ? undefined : input.sharedProjections
+  const isProjectionSource = input.projectionContents?.has(input.sourcePath)
+  const sharedProjections = isProjectionSource ? undefined : input.sharedProjections
   const projections = sharedProjections?.contracts
     ? []
     : (await readProjectionConfigs(input.config, [parsed], input.projectionContents)).map((config) =>

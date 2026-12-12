@@ -372,7 +372,7 @@ test('project analysis shares contract projections with the same facts as standa
   await assert.rejects(project.compile(projection, sql), /Cyclic JSONB contract projections/u)
 })
 
-async function openProjectionProbe(t: test.TestContext, config: Partial<PostgresTypedSqlConfig>) {
+async function openProjectWithSingleUseProjection(t: test.TestContext, config: Partial<PostgresTypedSqlConfig>) {
   const sql = 'select public.project_item() as result'
   const root = await createMinimalFixture(
     `create sequence projection_inputs maxvalue 2 start with 2;
@@ -404,20 +404,21 @@ async function openProjectionProbe(t: test.TestContext, config: Partial<Postgres
 }
 
 test('stable catalog reuse still analyzes each JSONB projection for each statement by default', async (t) => {
-  const { project, source, sql } = await openProjectionProbe(t, { assumeStableAnalysisCatalog: true })
+  const { project, source, sql } = await openProjectWithSingleUseProjection(t, { assumeStableAnalysisCatalog: true })
   await project.compile(source, sql)
   await assert.rejects(project.analyze(source, sql), /external\.typed\.sql:.*nextval: reached maximum value/u)
   await assert.rejects(project.analyzeProject(), /external\.typed\.sql:.*nextval: reached maximum value/u)
 })
 
 test('opted-in requests share projections until an analysis error resets the database', async (t) => {
-  const { project, source, sql } = await openProjectionProbe(t, { assumeRepeatableProjectionAnalysis: true })
+  const { project, source, sql } = await openProjectWithSingleUseProjection(t, {
+    assumeRepeatableProjectionAnalysis: true,
+  })
   const text = await project.compile(source, sql)
   assert.match(text, /item_id/u)
   assert.equal((await project.analyze(source, sql)).moduleText, text)
   assert.equal((await project.analyzeProject()).statements[0]?.moduleText, text)
 
-  // The projection consumes the only sequence value in each new database.
   const probe = "select 1 as id from unnest('{1}'::probe_value[])"
   for (let attempt = 0; attempt < 2; attempt++) {
     assert.equal(await project.compile(source, sql), text)
