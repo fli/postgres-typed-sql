@@ -85,8 +85,6 @@ test('refines collatable CHECK literals only when the effective attribute collat
       { attname: 'number_value', labels: ['1', '2'] },
     ]
   )
-  assert.match(client.sql[0] ?? '', /attribute\.attcollation = 0 or collation_definition\.collisdeterministic/u)
-  assert.match(client.sql[0] ?? '', /left join pg_collation collation_definition/u)
   assert.match(client.sql[0] ?? '', /operator_dependency\.classid = 'pg_constraint'::regclass/u)
   assert.match(client.sql[0] ?? '', /operator_dependency\.refclassid = 'pg_operator'::regclass/u)
 })
@@ -188,6 +186,44 @@ test('does not narrow CHECK literals under a nondeterministic ICU collation', as
       'select nondeterministic_value from public.collation_probe'
     )
     assert.deepEqual(result.rows, [{ nondeterministic_value: 'é' }])
+  } finally {
+    await database.close()
+  }
+})
+
+test('refreshes inherited enum CHECKs by relation and schema in the same order', async () => {
+  const database = new PGlite()
+  try {
+    await database.waitReady
+    await database.exec(`
+      create schema checks;
+      create type checks.state as enum ('draft', 'open', 'closed');
+      create table checks.parent (
+        id integer,
+        status checks.state,
+        constraint states check (status in ('draft', 'open', 'closed')),
+        constraint allowed check (status is null or status in ('closed', 'open'))
+      );
+      create table checks.child () inherits (checks.parent);
+    `)
+    const { rows } = await database.query<{ relid: number }>(
+      "select oid::int as relid from pg_class where relnamespace = 'checks'::regnamespace order by relname desc"
+    )
+    const relids = rows.map((row) => row.relid)
+    const check = async (expectedLabels: string[]) => {
+      const facts = await loadCheckConstraintLiteralUnionFacts(database, { relids })
+      assert.deepEqual(facts, await loadCheckConstraintLiteralUnionFacts(database, { schemas: ['checks'] }))
+      assert.deepEqual(
+        facts.map(({ relname, attname, labels }) => [relname, attname, labels]),
+        [
+          ['child', 'status', expectedLabels],
+          ['parent', 'status', expectedLabels],
+        ]
+      )
+    }
+    await check(['closed', 'open'])
+    await database.exec('alter table checks.parent drop constraint allowed')
+    await check(['draft', 'open', 'closed'])
   } finally {
     await database.close()
   }

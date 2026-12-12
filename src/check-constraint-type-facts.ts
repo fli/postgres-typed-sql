@@ -291,14 +291,15 @@ export async function loadCheckConstraintLiteralUnionFacts(
         class.relname,
         attribute.attnum::int as attnum,
         attribute.attname,
-        (attribute.attcollation = 0 or collation_definition.collisdeterministic) as collation_is_deterministic,
+        (attribute.attcollation = 0 or (
+          select collisdeterministic from pg_collation where oid = attribute.attcollation
+        )) as collation_is_deterministic,
         con.conname as constraint_name,
         pg_get_expr(con.conbin, con.conrelid) as expression,
-        not exists (
-          select 1
+        con.oid not in (
+          select operator_dependency.objid
           from pg_depend operator_dependency
           where operator_dependency.classid = 'pg_constraint'::regclass
-            and operator_dependency.objid = con.oid
             and operator_dependency.objsubid = 0
             and operator_dependency.refclassid = 'pg_operator'::regclass
         ) as operators_are_builtin
@@ -307,19 +308,21 @@ export async function loadCheckConstraintLiteralUnionFacts(
         on class.oid = con.conrelid
       join pg_namespace namespace
         on namespace.oid = class.relnamespace
-      join pg_attribute attribute
-        on attribute.attrelid = con.conrelid
-        and attribute.attnum = con.conkey[1]
-      left join pg_collation collation_definition
-        on collation_definition.oid = attribute.attcollation
+      cross join lateral (
+        select attnum, attname, attcollation
+        from pg_attribute
+        where attrelid = con.conrelid
+          and attnum = con.conkey[1]
+          and attnum > 0
+          and not attisdropped
+        limit 1
+      ) attribute
       where ${relationFilter}
         and con.contype = 'c'
         and con.conenforced
         and not con.connoinherit
         and con.convalidated
         and array_length(con.conkey, 1) = 1
-        and attribute.attnum > 0
-        and not attribute.attisdropped
       order by namespace.nspname, class.relname, attribute.attnum, con.conname
     `,
     params
