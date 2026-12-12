@@ -1865,12 +1865,16 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
         select
           i.indrelid::int as relid,
           i.indexrelid::int as indexrelid,
-          index_class.relname as index_name,
+          (select relname from pg_class where oid = i.indexrelid) as index_name,
           i.indisprimary,
           i.indnullsnotdistinct,
           min(pg_get_expr(i.indexprs, i.indrelid)) as expressions_sql,
           min(pg_get_expr(i.indpred, i.indrelid)) as predicate_sql,
-          format('%I.%I', relation_namespace.nspname, relation_class.relname) as qualified_relation,
+          format(
+            '%I.%I',
+            (select nspname from pg_namespace where oid = relation_class.relnamespace),
+            relation_class.relname
+          ) as qualified_relation,
           relation_class.relkind,
           exists (
             select 1
@@ -1881,12 +1885,8 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
           array_agg(key.collation_oid::int order by key.ordinality) as collation_oids,
           array_agg(opclass.opcfamily::int order by key.ordinality) as opfamily_oids
         from pg_index i
-        join pg_class index_class
-          on index_class.oid = i.indexrelid
         join pg_class relation_class
           on relation_class.oid = i.indrelid
-        join pg_namespace relation_namespace
-          on relation_namespace.oid = relation_class.relnamespace
         cross join lateral unnest(
           i.indkey::smallint[],
           i.indclass::oid[],
@@ -1894,9 +1894,7 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
         ) with ordinality as key(attnum, opclass_oid, collation_oid, ordinality)
         join pg_opclass opclass
           on opclass.oid = key.opclass_oid
-        join pg_am access_method
-          on access_method.oid = opclass.opcmethod
-         and access_method.amname = 'btree'
+         and opclass.opcmethod = (select oid from pg_am where amname = 'btree')
         where i.indrelid = any($1::oid[])
           and i.indisunique
           and i.indisvalid
@@ -1906,12 +1904,11 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
         group by
           i.indrelid,
           i.indexrelid,
-          index_class.relname,
           i.indisprimary,
           i.indnullsnotdistinct,
           i.indnkeyatts,
           relation_class.relkind,
-          relation_namespace.nspname,
+          relation_class.relnamespace,
           relation_class.relname
         having count(*) = i.indnkeyatts
       `,
