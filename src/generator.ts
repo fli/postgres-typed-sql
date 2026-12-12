@@ -270,7 +270,9 @@ export async function findTypedSqlFiles(
   suffixes: readonly string[]
 ): Promise<string[]> {
   const files = new Map<string, string>()
-  async function walk(entries: readonly Dirent[]): Promise<void> {
+  // Node 21.0 through 21.3 expose the parent directory as path.
+  type DiscoveryEntry = Dirent | (Omit<Dirent, 'parentPath'> & { readonly path: string })
+  async function walk(entries: readonly DiscoveryEntry[]): Promise<void> {
     const selected = entries.filter((entry) =>
       entry.isDirectory()
         ? !ignoredDiscoveryDirectories.has(entry.name) && !entry.name.startsWith('.')
@@ -278,12 +280,12 @@ export async function findTypedSqlFiles(
     )
     for (let i = 0; i < selected.length; i += discoveryBatchSize) {
       const reads = selected.slice(i, i + discoveryBatchSize).map(async (entry) => {
-        const path = join(entry.parentPath, entry.name)
+        const path = join('parentPath' in entry ? entry.parentPath : entry.path, entry.name)
         if (entry.isDirectory()) return readdir(path, { withFileTypes: true })
         return { path, canonical: await realpath(path) }
       })
       // Consecutive directories can share a batch, but must finish before the next file or error.
-      const children: Dirent[] = []
+      const children: DiscoveryEntry[] = []
       for (const result of await Promise.allSettled(reads)) {
         if (result.status === 'rejected') {
           await walk(children)
