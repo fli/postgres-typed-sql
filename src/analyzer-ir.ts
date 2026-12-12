@@ -22,6 +22,7 @@ import {
   singletonPredicateFact,
   unaryFunctionFalseFactKey,
   unaryFunctionNonNullFactKey,
+  type PredicateFactKey,
   type PredicateFacts,
 } from './analyzer-predicate-facts.js'
 import {
@@ -289,6 +290,7 @@ type QueryEvaluationPhase = 'input' | 'result'
 
 interface PredicateWork {
   readonly catalog: CatalogFacts
+  readonly caseArms: WeakMap<QueryScope, WeakMap<PgAnalyzerExpr, readonly CaseArm[]>>
   readonly expressionKeys: WeakMap<
     PgAnalyzerQuery,
     Record<QueryEvaluationPhase, WeakMap<PgAnalyzerExpr, string | null>>
@@ -2293,31 +2295,38 @@ function scopeProvesExpressionNonNull(scope: QueryScope, expr: PgAnalyzerExpr): 
 }
 
 function nonNullPredicateFacts(scope: QueryScope, expression: PgAnalyzerExpr | null | undefined): PredicateFacts {
-  const expr = unwrapValuePreservingExpr(expression)
-  if (!expr || expr.truncated) return noPredicateFacts
-  let facts: PredicateFacts = noPredicateFacts
-  const location = varLocation(scope, expr)
-  if (location) {
-    facts = singletonPredicateFact(location.query, nonNullVarFactKey(location.key))
-    const row = rowLocation(scope, expr)
-    if (row) facts = mergePredicateFacts(facts, singletonPredicateFact(row.query, rowPresentFactKey(row.key)))
+  const facts = new Map<PgAnalyzerQuery, Set<PredicateFactKey>>()
+  const add = (query: PgAnalyzerQuery, key: PredicateFactKey): void => {
+    let keys = facts.get(query)
+    if (!keys) {
+      keys = new Set()
+      facts.set(query, keys)
+    }
+    keys.add(key)
   }
-  const key = predicateExpressionKey(scope, expr)
-  if (key) facts = mergePredicateFacts(facts, singletonPredicateFact(scope.query, nonNullExpressionFactKey(key)))
-  if (expr.tag === 'FuncExpr' && expr.isImmutable === true && expr.funcid && expr.args?.length === 1) {
-    const argument = varLocation(scope, unwrapValuePreservingExpr(targetExprFromAggregateArg(expr.args[0])))
-    if (argument)
-      facts = mergePredicateFacts(
-        facts,
-        singletonPredicateFact(argument.query, unaryFunctionNonNullFactKey(expr.funcid, argument.key))
-      )
-  }
-  if ((expr.tag === 'FuncExpr' || expr.tag === 'OpExpr') && expr.isStrict === true) {
-    for (const arg of expr.args ?? []) {
-      facts = mergePredicateFacts(facts, nonNullPredicateFacts(scope, targetExprFromAggregateArg(arg)))
+
+  const visit = (value: PgAnalyzerExpr | null | undefined): void => {
+    const expr = unwrapValuePreservingExpr(value)
+    if (!expr || expr.truncated) return
+    const location = varLocation(scope, expr)
+    if (location) {
+      add(location.query, nonNullVarFactKey(location.key))
+      const row = rowLocation(scope, expr)
+      if (row) add(row.query, rowPresentFactKey(row.key))
+    }
+    const key = predicateExpressionKey(scope, expr)
+    if (key) add(scope.query, nonNullExpressionFactKey(key))
+    if (expr.tag === 'FuncExpr' && expr.isImmutable === true && expr.funcid && expr.args?.length === 1) {
+      const argument = varLocation(scope, unwrapValuePreservingExpr(targetExprFromAggregateArg(expr.args[0])))
+      if (argument) add(argument.query, unaryFunctionNonNullFactKey(expr.funcid, argument.key))
+    }
+    if ((expr.tag === 'FuncExpr' || expr.tag === 'OpExpr') && expr.isStrict === true) {
+      for (const arg of expr.args ?? []) visit(targetExprFromAggregateArg(arg))
     }
   }
-  return facts
+
+  visit(expression)
+  return facts.size > 0 ? facts : noPredicateFacts
 }
 
 function nullPredicateFacts(scope: QueryScope, expr: PgAnalyzerExpr | null | undefined): PredicateFacts {
@@ -2477,6 +2486,14 @@ function scopeProvesNonNull(scope: QueryScope, expr: PgAnalyzerExpr): boolean {
 }
 
 function caseArms(scope: QueryScope, expr: PgAnalyzerExpr): readonly CaseArm[] {
+  let byExpr = scope.work.caseArms.get(scope)
+  if (!byExpr) {
+    byExpr = new WeakMap()
+    scope.work.caseArms.set(scope, byExpr)
+  }
+  const cached = byExpr.get(expr)
+  if (cached) return cached
+
   const arms: CaseArm[] = []
   let remainingScope = scope
   let canFallThrough = true
@@ -2503,6 +2520,7 @@ function caseArms(scope: QueryScope, expr: PgAnalyzerExpr): readonly CaseArm[] {
   if (expr.defresult && canFallThrough) {
     arms.push({ result: expr.defresult, scope: remainingScope })
   }
+  byExpr.set(expr, arms)
   return arms
 }
 
@@ -4439,6 +4457,7 @@ function normalizeCompiledIr(catalog: CatalogFacts, analyzed: AnalyzedCompiledCo
   const { analysis, config, primaryQuery: query, rewrittenQueries } = analyzed
   const rootScope = queryScope(query, null, {
     catalog,
+    caseArms: new WeakMap(),
     expressionKeys: new WeakMap(),
     queryScopes: new WeakMap(),
     rowBounds: new WeakMap(),
