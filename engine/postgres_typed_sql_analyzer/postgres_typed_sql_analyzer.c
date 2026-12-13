@@ -63,10 +63,15 @@ PG_MODULE_MAGIC;
 PG_FUNCTION_INFO_V1(postgres_typed_sql_analyze);
 PG_FUNCTION_INFO_V1(postgres_typed_sql_analyze_batch);
 
+/* Preserve the complete inspection format for single-statement clients.
+ * Compilation batches use the same resolved expression tree, without the
+ * redundant target summary or unused parser debugging fields. */
+typedef enum { PTS_NESTED, PTS_INSPECT, PTS_COMPILE } PtsOutputMode;
+
 static void append_expr_node(StringInfo out, const PtsQueryScope *scope, const Node *expr, int depth);
 static void append_query_summary(StringInfo out, const Query *query,
                                  const PtsQueryScope *parent_scope,
-                                 bool protocol_output,
+                                 PtsOutputMode mode,
                                  bool bind_io_invokes_volatile);
 static void append_from_node(StringInfo out, const PtsQueryScope *scope, const Node *node, int depth);
 static void append_rtable(StringInfo out, const PtsQueryScope *scope, int depth);
@@ -1134,11 +1139,10 @@ node_has_expr_type(const Node *node)
 }
 
 static void
-append_expr_type_fields(StringInfo out, const Node *expr)
+append_expr_type_fields(StringInfo out, const Node *expr, bool compact)
 {
   Oid type_oid;
   int32 typmod;
-  Oid collation_oid;
   char *type_name;
 
   if (!node_has_expr_type(expr))
@@ -1148,13 +1152,15 @@ append_expr_type_fields(StringInfo out, const Node *expr)
 
   type_oid = exprType(expr);
   typmod = exprTypmod(expr);
-  collation_oid = exprCollation(expr);
   type_name = OidIsValid(type_oid) ? format_type_extended(type_oid, typmod, FORMAT_TYPE_TYPEMOD_GIVEN) : NULL;
 
   append_oid_field(out, "typeOid", type_oid);
   append_optional_name_field(out, "typeName", type_name);
-  append_int_field(out, "typmod", typmod);
-  append_oid_field(out, "collationOid", collation_oid);
+  if (!compact)
+  {
+    append_int_field(out, "typmod", typmod);
+    append_oid_field(out, "collationOid", exprCollation(expr));
+  }
 }
 
 static void
@@ -1469,7 +1475,8 @@ append_expr_node(StringInfo out, const PtsQueryScope *scope, const Node *expr, i
 
   appendStringInfoString(out, "{\"tag\":");
   append_json_string(out, expr_tag_name(expr));
-  append_int_field(out, "nodeTag", (int) nodeTag(expr));
+  if (!scope->compact)
+    append_int_field(out, "nodeTag", (int) nodeTag(expr));
 
   if (depth <= 0)
   {
@@ -1478,7 +1485,7 @@ append_expr_node(StringInfo out, const PtsQueryScope *scope, const Node *expr, i
     return;
   }
 
-  append_expr_type_fields(out, expr);
+  append_expr_type_fields(out, expr, scope->compact);
   append_expr_specific_fields(out, scope, expr);
 
   switch (nodeTag(expr))
@@ -1490,9 +1497,12 @@ append_expr_node(StringInfo out, const PtsQueryScope *scope, const Node *expr, i
       append_json_string(out, param_kind_name(param->paramkind));
       append_int_field(out, "paramId", param->paramid);
       append_oid_field(out, "paramTypeOid", param->paramtype);
-      append_optional_name_field(out, "paramTypeName", OidIsValid(param->paramtype) ? format_type_extended(param->paramtype, param->paramtypmod, FORMAT_TYPE_TYPEMOD_GIVEN) : NULL);
-      append_int_field(out, "paramTypmod", param->paramtypmod);
-      append_oid_field(out, "paramCollationOid", param->paramcollid);
+      if (!scope->compact)
+      {
+        append_optional_name_field(out, "paramTypeName", OidIsValid(param->paramtype) ? format_type_extended(param->paramtype, param->paramtypmod, FORMAT_TYPE_TYPEMOD_GIVEN) : NULL);
+        append_int_field(out, "paramTypmod", param->paramtypmod);
+        append_oid_field(out, "paramCollationOid", param->paramcollid);
+      }
       break;
     }
     case T_FuncExpr:
@@ -1690,8 +1700,11 @@ append_expr_node(StringInfo out, const PtsQueryScope *scope, const Node *expr, i
     case T_ArrayExpr:
     {
       const ArrayExpr *array_expr = (const ArrayExpr *) expr;
-      append_oid_field(out, "elementTypeOid", array_expr->element_typeid);
-      append_optional_name_field(out, "elementTypeName", OidIsValid(array_expr->element_typeid) ? format_type_extended(array_expr->element_typeid, -1, FORMAT_TYPE_TYPEMOD_GIVEN) : NULL);
+      if (!scope->compact)
+      {
+        append_oid_field(out, "elementTypeOid", array_expr->element_typeid);
+        append_optional_name_field(out, "elementTypeName", OidIsValid(array_expr->element_typeid) ? format_type_extended(array_expr->element_typeid, -1, FORMAT_TYPE_TYPEMOD_GIVEN) : NULL);
+      }
       append_bool_field(out, "multidims", array_expr->multidims);
       append_expr_list(out, scope, "elements", array_expr->elements, depth);
       break;
@@ -1708,7 +1721,7 @@ append_expr_node(StringInfo out, const PtsQueryScope *scope, const Node *expr, i
       {
         appendStringInfoString(out, ",\"subquery\":");
         append_query_summary(out, (const Query *) sublink->subselect, scope,
-                             false, false);
+                             PTS_NESTED, false);
       }
       else
       {
@@ -1753,7 +1766,7 @@ append_cte_list(StringInfo out, const PtsQueryScope *scope)
       appendStringInfoString(out, ",\"commandType\":");
       append_json_string(out, command_type_name(cte_query->commandType));
       appendStringInfoString(out, ",\"query\":");
-      append_query_summary(out, cte_query, scope, false, false);
+      append_query_summary(out, cte_query, scope, PTS_NESTED, false);
     }
     appendStringInfoChar(out, '}');
   }
@@ -1772,11 +1785,6 @@ append_target_list(StringInfo out, const PtsQueryScope *scope)
   {
     const TargetEntry *target = lfirst_node(TargetEntry, cell);
     const Node *expr = (const Node *) target->expr;
-    Oid type_oid = exprType(expr);
-    int32 typmod = exprTypmod(expr);
-    Oid collation_oid = exprCollation(expr);
-    char *type_name = OidIsValid(type_oid) ? format_type_extended(type_oid, typmod, FORMAT_TYPE_TYPEMOD_GIVEN) : NULL;
-
     if (!first)
     {
       appendStringInfoChar(out, ',');
@@ -1786,14 +1794,22 @@ append_target_list(StringInfo out, const PtsQueryScope *scope)
     appendStringInfo(out, "{\"resno\":%d,\"resjunk\":%s,\"resname\":",
                      target->resno, target->resjunk ? "true" : "false");
     append_json_string(out, target->resname);
-    appendStringInfoString(out, ",\"exprTag\":");
-    append_json_string(out, expr_tag_name(expr));
-    append_int_field(out, "nodeTag", expr == NULL ? 0 : (int) nodeTag(expr));
-    append_oid_field(out, "typeOid", type_oid);
-    append_optional_name_field(out, "typeName", type_name);
-    append_int_field(out, "typmod", typmod);
-    append_oid_field(out, "collationOid", collation_oid);
-    append_expr_specific_fields(out, scope, expr);
+    if (!scope->compact)
+    {
+      Oid type_oid = exprType(expr);
+      int32 typmod = exprTypmod(expr);
+      Oid collation_oid = exprCollation(expr);
+      char *type_name = OidIsValid(type_oid) ? format_type_extended(type_oid, typmod, FORMAT_TYPE_TYPEMOD_GIVEN) : NULL;
+
+      appendStringInfoString(out, ",\"exprTag\":");
+      append_json_string(out, expr_tag_name(expr));
+      append_int_field(out, "nodeTag", expr == NULL ? 0 : (int) nodeTag(expr));
+      append_oid_field(out, "typeOid", type_oid);
+      append_optional_name_field(out, "typeName", type_name);
+      append_int_field(out, "typmod", typmod);
+      append_oid_field(out, "collationOid", collation_oid);
+      append_expr_specific_fields(out, scope, expr);
+    }
     appendStringInfoString(out, ",\"expr\":");
     append_expr_node(out, scope, expr, 8);
     appendStringInfoChar(out, '}');
@@ -1959,7 +1975,7 @@ append_rtable(StringInfo out, const PtsQueryScope *scope, int depth)
     if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL)
     {
       appendStringInfoString(out, ",\"subquery\":");
-      append_query_summary(out, rte->subquery, scope, false, false);
+      append_query_summary(out, rte->subquery, scope, PTS_NESTED, false);
     }
     appendStringInfoChar(out, '}');
     index++;
@@ -4442,7 +4458,7 @@ append_sort_group_expressions(StringInfo out, const PtsQueryScope *scope,
 static void
 append_query_summary(StringInfo out, const Query *query,
                      const PtsQueryScope *parent_scope,
-                     bool protocol_output,
+                     PtsOutputMode mode,
                      bool bind_io_invokes_volatile)
 {
   /* Query ownership is complete. Bound expression detail within each query,
@@ -4454,9 +4470,10 @@ append_query_summary(StringInfo out, const Query *query,
   check_stack_depth();
   CHECK_FOR_INTERRUPTS();
   scope = pts_make_query_scope(query, parent_scope);
+  scope->compact = parent_scope ? parent_scope->compact : mode == PTS_COMPILE;
   has_volatile_functions = bind_io_invokes_volatile ||
                                 query_contains_volatile_functions(query) ||
-                                (protocol_output &&
+                                (mode != PTS_NESTED &&
                                  query_result_io_invokes_volatile(query));
 
   appendStringInfoString(out, "{\"commandType\":");
@@ -4581,7 +4598,7 @@ append_param_usage_null_admissions(StringInfo out,
 }
 
 static text *
-analyze_statement(text *sql_text)
+analyze_statement(text *sql_text, PtsOutputMode mode)
 {
   char *sql = text_to_cstring(sql_text);
   int param_count = 0;
@@ -4654,7 +4671,7 @@ analyze_statement(text *sql_text)
       }
       first_query = false;
 
-      append_query_summary(&out, query, NULL, true,
+      append_query_summary(&out, query, NULL, mode,
                            bind_io_invokes_volatile);
     }
 
@@ -4688,7 +4705,7 @@ analyze_statement(text *sql_text)
 Datum
 postgres_typed_sql_analyze(PG_FUNCTION_ARGS)
 {
-  PG_RETURN_TEXT_P(analyze_statement(PG_GETARG_TEXT_PP(0)));
+  PG_RETURN_TEXT_P(analyze_statement(PG_GETARG_TEXT_PP(0), PTS_INSPECT));
 }
 
 /* Each source has its own parameter namespace and scratch memory. Keep only
@@ -4716,7 +4733,7 @@ postgres_typed_sql_analyze_batch(PG_FUNCTION_ARGS)
 
     CHECK_FOR_INTERRUPTS();
     parent = MemoryContextSwitchTo(scratch);
-    result = analyze_statement(DatumGetTextPP(values[i]));
+    result = analyze_statement(DatumGetTextPP(values[i]), PTS_COMPILE);
     MemoryContextSwitchTo(parent);
     values[i] = PointerGetDatum(PG_DETOAST_DATUM_COPY(PointerGetDatum(result)));
     MemoryContextReset(scratch);

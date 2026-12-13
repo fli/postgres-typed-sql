@@ -119,9 +119,19 @@ entries include a content hash, so reverting a query can reuse its previous resu
   `ADD COLUMN`, the compiler reads PostgreSQL's column and index metadata. A simple
   `SELECT id FROM widget` can survive adding an unrelated column. `SELECT *` depends on
   every column. Changes to a selected or filtered column, or to a relevant index, invalidate
-  the lookup. Complex DDL, extensions and unrecognized queries use the full schema fingerprint.
-  The new schema must load successfully.
-- Changes to the compiler, engine or configuration invalidate incompatible entries.
+  the lookup. Embedded projects with extensions or JSONB projections can reuse simple
+  lookups on ordinary heap tables when catalog resolution, column and index facts agree.
+  The compiler can also recognize an exact schema prefix followed by a single simple
+  `CREATE TABLE public.name (...)`. It checks catalog evidence and excludes queries
+  that may refer to the new table. Other migrations or unsupported queries fall back
+  to the schema key. The new schema must load successfully.
+- The cache stores resolved statements separately from runtime and declaration rendering.
+  A change confined to a renderer can regenerate its output without redoing SQL inference.
+  Changes to configuration source bytes or semantic dependencies invalidate those entries.
+  Original input hashes remain available even when leading schema comments are ignored.
+- A checked journal records up to 64 batches or 4 MiB of changes beside the project index.
+  Reopening still checks the inventory and source bytes. Torn or incompatible records
+  fall back to the base index and per-query cache.
 
 Use `project.lastReuse` or the `reuse` field returned by `generateTypedSql()` to inspect
 hits, misses and whether the worker has opened PostgreSQL. Saved statements avoid starting
@@ -137,12 +147,14 @@ disk space and add work to the initial build. Use `cache.schema: 'blocks'` for c
 or damaged block forces an earlier checkpoint or schema replay.
 
 For large cold projects, `cache.workers` accepts 1 (the default), 2, 3, 4 or `'auto'`.
-Each worker has its own database. Automatic selection caps the count at four, available
-parallelism and one worker per 2 GiB of available memory after reserving 1 GiB.
-This is a scheduling estimate. Actual memory use depends on the workload. The compiler
-also limits the count to one per 128 statements. Extra workers can increase memory and database work or slow
-down builds on busy machines. Benchmark this setting with the CPU and memory limits of
-your build environment.
+Each worker owns its database. Only the primary writes schema checkpoints. The scheduler
+distributes batches by source size and previous per-query analysis costs, then restores
+the original path order. A failed parallel batch replays in order for diagnostics.
+Automatic selection caps the count at four and the available CPU parallelism. Explicit
+and automatic counts are upper bounds. The compiler also accounts for detected container
+limits, average source size and a minimum of 128 statements per worker. These estimates
+cannot guarantee a memory ceiling. Measure with the CPU and memory limits of your build
+environment.
 
 Use a private, trusted cache directory. Its contents can include SQL, schema data and executable
 module text. Checksums detect accidental corruption. Anyone who can write the cache can also
@@ -193,6 +205,37 @@ and Vite plugins and the Turbopack loader accept `{ config, prepared: { file, sh
 The adapter resolves the file relative to the SQL config and verifies it on opening.
 Omit `prepared` to compile live buffers.
 
+### Compile a single revision
+
+Use `compileProject` with a config path and `cache.deterministic: true` to share one
+analysis among multiple outputs. The worker closes before the promise resolves.
+
+```js
+import { compileProject } from 'postgres-typed-sql/project'
+
+const build = await compileProject(configPath, {
+  outputs: {
+    analysis: true,
+    provenance: true,
+    catalog: true,
+    runtime: true,
+    declarations: true,
+    prepared: 'runtime',
+    generate: true,
+  },
+})
+const receipt = await build.prepared.write('.build/runtime.pts')
+const types = build.declarations(absoluteQueryPath, sourceText)
+```
+
+With no `outputs`, the result includes the analysis. Every result includes the revision,
+config identity and work metrics. Runtime and declaration readers check the source digest.
+Generation is opt-in. Use `generate: 'check'` to verify outputs without installing them.
+Choose `prepared: true` for a complete artifact, or `'runtime'` or `'declarations'` for a
+smaller artifact. A live revision supports the same selection with
+`revision.write(file, 'declarations')`. Single-output packs require a compatible reader
+and reject requests for the omitted output.
+
 ### Read a previously verified revision
 
 A coordinator that has already verified an immutable input revision can pass the pack
@@ -209,6 +252,22 @@ const declarations = saved.declarations(absoluteQueryPath, sourceText)
 This entry point loads no configuration or database. It checks the pack digest, identity,
 path and supplied SQL bytes. It cannot discover new files, schema edits or changed dependencies
 in a working tree. Use `openPreparedProject` for independent checkout validation.
+
+The esbuild and Vite plugins, Turbopack loader, content mapper and programmatic
+`openBuildSession` accept the same immutable receipt. Use an absolute root for bundlers.
+The content mapper resolves a relative root against its tsconfig directory. The artifact
+path is relative to that root.
+
+```js
+const options = {
+  immutable: { rootDir: checkoutRoot, file: '.build/runtime.pts', sha256, configIdentity },
+}
+```
+
+For a no-emit mapper use a full or declaration-only pack. Supply `immutable` alone,
+without `config`, `configDependencies`, `prepared` or `compiler`. The adapter watches
+the artifact and checks every incoming buffer. It skips worker startup and checkout
+discovery. Only use this route when the coordinator guarantees the exact input revision.
 
 ### Update a live project
 
@@ -293,6 +352,43 @@ watcher errors force a rescan, and the next update after 30 seconds reconciles a
 Use the default server mode or an independent fresh verification for CI. The same development
 watcher is available through `openIncrementalProject(configPath, { watch: true })`.
 
+### Request individual results from the watch compiler
+
+`requestCompilation` uses the same fixed socket, config and output as `serve --watch`.
+Supply normalized absolute paths. Send the paths and SHA-256 values of newly saved SQL
+files to avoid racing event delivery. Only the server chooses where to publish.
+
+```js
+import { requestCompilation } from 'postgres-typed-sql/project'
+
+const request = (message) => requestCompilation(socket, configPath, packPath, message)
+const saved = await request({
+  operation: 'archive',
+  changed: [{ path: absoluteQueryPath, sha256: savedSourceDigest }],
+  removed: [],
+})
+const result = await request({
+  operation: 'query',
+  revision: saved.revision,
+  path: absoluteQueryPath,
+  content: unsavedText,
+  output: 'declarations',
+})
+```
+
+`archive` publishes changed objects under `packPath + '.objects'` and returns a revision
+for `openAnalysisSnapshot`. Keep the directory append-only while in use. Use `update`
+for an in-memory revision without publication, `info` to inspect the current revision or
+`refresh` for a full reload. Omit `content` for the saved result. A query can request
+`runtime`, `declarations` or `analysis`. An unsaved buffer stays private to the request.
+A stale query revision or mismatched source digest fails.
+
+Repeat `{ operation: 'wait', revision }` to watch for changes. A wait returns the current
+revision after at most 25 seconds of idle polling. Pass a cancellation signal as the
+fifth argument to disconnect. The server holds one live project and accepts up to 64
+connections, with requests limited to 8 MiB and client responses to 64 MiB. Already
+running database operations can finish after a disconnect.
+
 ### Optional native implementations
 
 The default package uses the JavaScript reader and embedded PostgreSQL. There are no
@@ -372,8 +468,10 @@ pnpm exec tsrs --project tsconfig.json --runExternalCode
 
 Omit `prepared` for live editing so unsaved SQL buffers can be analyzed. To reuse a running
 compiler, set `options.compiler` to `{ "socket": ".build/sql.sock", "output": ".build/queries.pts" }`.
-The mapper requests and checks a pack when opening the project, then uses live analysis
-for unsaved buffers. Choose either `compiler` or `prepared`. Identical concurrent transforms
+With a watch compiler the mapper requests saved or unsaved results directly from the
+shared session. With a strict compiler or extra config dependencies it checks a pack
+and uses local analysis for unsaved buffers. Choose one of `compiler`, `immutable` and
+`prepared`. Identical concurrent transforms
 share work. Clients supporting cancellation can use `$/cancelRequest`. Setting
 `options.latestOnly` to true reports superseded requests as diagnostics. Cancellation
 suppresses a stale response and lets any database operation already in progress finish.

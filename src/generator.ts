@@ -900,7 +900,8 @@ async function resolveTypedSqlWithAnalyzer(
   client: AnalysisDatabase,
   generatorConfig: ResolvedPostgresTypedSqlConfig,
   projections: readonly CompiledTypedSql[],
-  sharedProjections?: SharedProjectionAnalysis
+  sharedProjections?: SharedProjectionAnalysis,
+  observe?: (index: number, cost: number) => void
 ): Promise<ResolvedTypedSql[]> {
   const result = await buildTypedSqlPostgresIrFromCompiledConfigs(
     client,
@@ -910,7 +911,7 @@ async function resolveTypedSqlWithAnalyzer(
       sourceFile: config.sourceFile,
       sql: config.sql,
     })),
-    { batch: canBatch(generatorConfig, configs) }
+    { batch: canBatch(generatorConfig, configs), observe }
   )
 
   const dependencies = sharedProjections?.dependencies ?? new Map<number, Set<string>>()
@@ -1635,7 +1636,8 @@ async function resolveSource(input: QuerySource): Promise<ResolvedTypedSql> {
 // promise that analyzing one statement cannot affect any other statement.
 export async function analyzeIndependentSources(
   context: QuerySourceAnalyzerContext,
-  sources: readonly { sourcePath: string; content: string }[]
+  sources: readonly { sourcePath: string; content: string }[],
+  observe?: (index: number, cost: number) => void
 ): Promise<QueryAnalysis[]> {
   const { config, database, sharedProjections, projectionContents } = context
   const compiled = sources.map((source) =>
@@ -1646,7 +1648,14 @@ export async function analyzeIndependentSources(
     : (await readProjectionConfigs(config, [], projectionContents)).map((entry) =>
         compileTypedSql(entry, config.naming.parameterProperties)
       )
-  const resolved = await resolveTypedSqlWithAnalyzer(compiled, database, config, projections, sharedProjections)
+  const resolved = await resolveTypedSqlWithAnalyzer(
+    compiled,
+    database,
+    config,
+    projections,
+    sharedProjections,
+    observe
+  )
   return resolved.map((statement, index) => {
     const source = sources[index]
     if (!source || source.sourcePath !== statement.sourcePath) throw new Error('Mismatched SQL batch response.')

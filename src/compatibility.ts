@@ -10,6 +10,7 @@ const clients = new Set([
   'content-mapper.js',
   'mapper-spans.js',
   'compiler-client.js',
+  'compiler-transport.js',
   'compiler-server.js',
   'reader.js',
   'project.js',

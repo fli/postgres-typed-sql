@@ -10,8 +10,8 @@
  }
 
  static text *
--analyze_statement(text *sql_text)
-+analyze_statement(text *sql_text, StringInfo frame)
+-analyze_statement(text *sql_text, PtsOutputMode mode)
++analyze_statement(text *sql_text, PtsOutputMode mode, StringInfo frame)
  {
    char *sql = text_to_cstring(sql_text);
    int param_count = 0;
@@ -100,8 +100,8 @@
  Datum
  postgres_typed_sql_analyze(PG_FUNCTION_ARGS)
  {
--  PG_RETURN_TEXT_P(analyze_statement(PG_GETARG_TEXT_PP(0)));
-+  PG_RETURN_TEXT_P(analyze_statement(PG_GETARG_TEXT_PP(0), NULL));
+-  PG_RETURN_TEXT_P(analyze_statement(PG_GETARG_TEXT_PP(0), PTS_INSPECT));
++  PG_RETURN_TEXT_P(analyze_statement(PG_GETARG_TEXT_PP(0), PTS_INSPECT, NULL));
  }
 
  /* Each source has its own parameter namespace and scratch memory. Keep only
@@ -109,8 +109,8 @@
 
      CHECK_FOR_INTERRUPTS();
      parent = MemoryContextSwitchTo(scratch);
--    result = analyze_statement(DatumGetTextPP(values[i]));
-+    result = analyze_statement(DatumGetTextPP(values[i]), NULL);
+-    result = analyze_statement(DatumGetTextPP(values[i]), PTS_COMPILE);
++    result = analyze_statement(DatumGetTextPP(values[i]), PTS_COMPILE, NULL);
      MemoryContextSwitchTo(parent);
      values[i] = PointerGetDatum(PG_DETOAST_DATUM_COPY(PointerGetDatum(result)));
      MemoryContextReset(scratch);
@@ -146,7 +146,7 @@
 +
 +    CHECK_FOR_INTERRUPTS();
 +    parent = MemoryContextSwitchTo(scratch);
-+    analyze_statement(DatumGetTextPP(values[i]), &frame);
++    analyze_statement(DatumGetTextPP(values[i]), PTS_COMPILE, &frame);
 +    MemoryContextSwitchTo(parent);
 +    MemoryContextReset(scratch);
 +  }

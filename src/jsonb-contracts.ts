@@ -102,30 +102,40 @@ export async function resolveJsonbContracts(
   dependencies?: Map<number, Set<string>>
 ): Promise<Map<number, TypedSqlPostgresIrJsonShape>> {
   const definitions = new Map<number, JsonbFunctionContract>()
-  for (const contract of contracts) {
-    const args = contract.argumentTypes.map((arg) =>
-      typeof arg === 'string' ? { schema: 'pg_catalog', name: arg } : arg
-    )
-    const rows = await client.query<{ oid: number; valid: boolean }>(
-      `
-      SELECT p.oid::int AS oid,
-        (p.prokind = 'f' AND p.prorettype = 'pg_catalog.jsonb'::regtype) AS valid
-      FROM pg_catalog.pg_proc p
-      JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-      WHERE n.nspname::text = $1 AND p.proname::text = $2
-        AND ARRAY(SELECT unnest(p.proargtypes::oid[])) = ARRAY(
-          SELECT t.oid FROM jsonb_array_elements($3::jsonb) WITH ORDINALITY AS a(value, ord)
+  if (!contracts.length) return new Map()
+  const requests = contracts.map(({ schema, name, argumentTypes }) => ({
+    schema,
+    name,
+    args: argumentTypes.map((arg) => (typeof arg === 'string' ? { schema: 'pg_catalog', name: arg } : arg)),
+  }))
+  // Resolve all signatures in one catalog snapshot. Missing argument types
+  // must not accidentally match a shorter overload.
+  const { rows } = await client.query<{ ordinal: number; oid: number; valid: boolean }>(
+    `
+    WITH requested AS MATERIALIZED (
+      SELECT ord::int AS ordinal, spec->>'schema' AS namespace, spec->>'name' AS name,
+        jsonb_array_length(spec->'args') AS argc,
+        ARRAY(SELECT t.oid FROM jsonb_array_elements(spec->'args') WITH ORDINALITY AS a(value,pos)
           JOIN pg_catalog.pg_namespace tn ON tn.nspname::text = a.value->>'schema'
           JOIN pg_catalog.pg_type t ON t.typnamespace = tn.oid AND t.typname::text = a.value->>'name'
-          ORDER BY a.ord
-        )
-        AND p.pronargs = jsonb_array_length($3::jsonb)
-    `,
-      [contract.schema, contract.name, JSON.stringify(args)]
+          ORDER BY a.pos) AS args
+      FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS input(spec,ord)
     )
+    SELECT r.ordinal,p.oid::int AS oid,(p.prokind='f' AND p.prorettype='pg_catalog.jsonb'::regtype) AS valid
+    FROM requested r JOIN pg_catalog.pg_namespace n ON n.nspname::text = r.namespace
+    JOIN pg_catalog.pg_proc p ON p.pronamespace=n.oid AND p.proname::text=r.name
+      AND p.pronargs=r.argc AND ARRAY(SELECT unnest(p.proargtypes::oid[]))=r.args
+    ORDER BY r.ordinal
+  `,
+    [JSON.stringify(requests)]
+  )
+  let cursor = 0
+  for (const [index, contract] of contracts.entries()) {
+    const args = requests[index]?.args ?? []
     const signature = `${contract.schema}.${contract.name}(${args.map((arg) => `${arg.schema}.${arg.name}`).join(', ')})`
-    const row = rows.rows[0]
-    if (!row || rows.rows.length !== 1) throw new Error(`JSONB function contract overload not found: ${signature}.`)
+    const row = rows[cursor++]
+    if (!row || row.ordinal !== index + 1 || rows[cursor]?.ordinal === row.ordinal)
+      throw new Error(`JSONB function contract overload not found: ${signature}.`)
     if (!row.valid) throw new Error(`JSONB function contract requires a function returning jsonb: ${signature}.`)
     if (definitions.has(row.oid)) throw new Error(`Duplicate JSONB function contract: ${signature}.`)
     definitions.set(row.oid, contract)

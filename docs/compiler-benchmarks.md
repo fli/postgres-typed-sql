@@ -53,6 +53,8 @@ can vary across installations.
 
 ```sh
 node scripts/benchmark-incremental.mjs 1000 30
+WORKERS=4 node scripts/benchmark-incremental.mjs 1000 30
+sh scripts/experiments/benchmark-linux.sh
 ```
 
 The first argument is the query count and the second is the sample count. The script
@@ -63,8 +65,14 @@ Worker metrics include database work, inventory scans, configuration reads, work
 and the sum of worker memory high-water marks. This sum is an upper bound on simultaneous
 worker peaks. It excludes separate native PostgreSQL processes.
 
-The unchanged case passes an authoritative empty change list. Edits include saving the file
-and committing the generated output. The check case independently reads the tree and
+The Linux script runs offline containers with 2 CPUs and 2 GiB, 4 CPUs and 2 GiB,
+and 4 CPUs and 4 GiB. It needs Docker, cgroup v2 and the Node image locally. Override
+`IMAGE`, `COUNT` or `SAMPLES` as needed. Check the cgroup memory peak in bytes and
+`oom_kill` alongside database starts. An explicit worker count is an upper bound.
+
+The unchanged case passes an authoritative empty change list. Separate edit cases change
+a comment, a selected column, a join, a parameter and a scalar subquery. They include saving
+the file and committing the generated output. The check case independently reads the tree and
 outputs. Immutable pack admission requires an already verified revision. Keep those timings
 separate. The script also fails if a warm analysis opens a database, a no-op wakes a worker,
 or an ordinary edit reprocesses unrelated queries, rescans the project or rebuilds the catalog.
@@ -90,6 +98,9 @@ verifies the combined project and publishes the index.
 ```sh
 python3 scripts/experiments/compare-mapping.py artifacts/performance/receipt.json
 node scripts/experiments/benchmark-frames.mjs postgres-typed-sql.config.mjs
+node scripts/experiments/benchmark-frames.mjs postgres-typed-sql.config.mjs --indexed
+node scripts/experiments/benchmark-frames.mjs postgres-typed-sql.config.mjs --inspection
+node scripts/experiments/benchmark-storage.mjs "$ROOT" "$PACK" "$SHA256" "$IDENTITY" "$ADDON"
 ```
 
 The mapping experiment alternates reading and mapping a private, fixed copy of the pack
@@ -98,4 +109,21 @@ It does not time the Node reader. The frame experiment needs the PostgreSQL deve
 installation above, Make and patch. It patches a temporary copy of the staged C analyzer,
 then compares native text results with a binary envelope containing raw counts, parameter
 type identifiers, relation identifiers and nested JSON. It checks decoded analysis equality.
-Neither experiment changes the installed reader or database.
+The indexed variant interns repeated variable references within a query scope and
+counts the resolved relation references. The inspection variant compares compiler batches
+(`text`) against the more verbose inspection format (`frames`). Both run the same
+PostgreSQL statements in alternating order. Comparisons of the projected evidence run
+outside the timers. These experiments build temporary extensions.
+
+The storage experiment accepts a trusted complete pack, its root, expected digest,
+configuration identity and optional absolute Rust reader path. It creates a private
+SQLite database with the same runtime and declaration text. Each sample reads and hashes
+the artifact, opens a reader, verifies a source and fetches one declaration. SQLite can
+seek to its row directly, while the pack readers validate the full path index. This
+measures consumer startup. It does not compare transaction or concurrent writer throughput.
+The script requires a Node version with `node:sqlite`. The package itself has no SQLite
+dependency.
+
+Keep elapsed-time comparisons on a dedicated host with the same filesystem, CPU quota
+and memory budget. The ordinary tests check work counts, journal recovery, stale revision
+rejection, exact generated text and deterministic ordering without wall-clock thresholds.

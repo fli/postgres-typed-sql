@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { setTimeout as delay } from 'node:timers/promises'
 import { createHash } from 'node:crypto'
 import { requestCompilation, openAnalysisSnapshot } from '../src/project.js'
 import { requestPreparation } from '../src/compiler-server.js'
@@ -363,7 +362,8 @@ test(
     const direct = (req: Parameters<typeof requestCompilation>[3], signal?: AbortSignal) =>
       requestCompilation(socket, config, output, req, signal)
     const original = await direct({ operation: 'archive' })
-    const frozen = await openAnalysisSnapshot(original.archive!, original.revision, root)
+    assert.ok(original.archive)
+    const frozen = await openAnalysisSnapshot(original.archive, original.revision, root)
     assert.equal((await frozen.analysis(fileName)).moduleText, saved.compile(fileName, content))
     const controller = new AbortController()
     const pending = direct({ operation: 'wait', revision: original.revision }, controller.signal)
@@ -378,7 +378,7 @@ test(
       content: edit,
       revision: original.revision,
     })
-    assert.equal(edited.analysis!.declarationText, next.text)
+    assert.equal(edited.analysis?.declarationText, next.text)
     assert.equal(edited.revision, original.revision)
     await assert.rejects(
       direct({ operation: 'query', path: join(root, 'unknown.typed.sql'), output: 'analysis' }),
@@ -390,7 +390,8 @@ test(
     assert.notEqual(updated.revision, initial.revision)
     assert.equal((await subscription).revision, updated.revision)
     assert.deepEqual(await readFile(output), before)
-    const archived = await openAnalysisSnapshot(updated.archive!, updated.revision, root)
+    assert.ok(updated.archive)
+    const archived = await openAnalysisSnapshot(updated.archive, updated.revision, root)
     assert.equal((await archived.analysis(fileName)).declarationText, next.text)
     assert.equal((await frozen.analysis(fileName)).declarationText, saved.declarations(fileName, content))
     await assert.rejects(

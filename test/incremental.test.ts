@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import test, { type TestContext } from 'node:test'
 import { openIncrementalProject, openAnalysisSnapshot, openPreparedProject, openQueryProject } from '../src/project.js'
+import { planAnalysis, workerLimit } from '../src/analysis-scheduler.js'
 import { compatibility } from '../src/compatibility.js'
 import { generateTypedSql } from '../src/generator.js'
 
@@ -117,7 +118,11 @@ test('a journal restores live edits without rewriting the base and recovers from
   const dir = join(root, 'node_modules/.cache/postgres-typed-sql')
   const project = await openIncrementalProject(config)
   t.after(() => project.close())
-  const file = async (kind: string) => join(dir, (await readdir(dir)).find((f) => f.endsWith('.' + kind))!)
+  const file = async (kind: string) => {
+    const name = (await readdir(dir)).find((f) => f.endsWith('.' + kind))
+    assert.ok(name)
+    return join(dir, name)
+  }
   const base = await readFile(await file('facts'))
   const baseline = project.metrics
   for (const [path, content] of [
@@ -332,6 +337,25 @@ test('compressed schema checkpoints recover from absent blocks and preserve SQL 
   await rm(join(directory, blocks[0]))
   await writeFile(a, sql + '  ')
   assert.deepEqual(await run(), first)
+})
+
+test('workers honor memory limits and schedule skewed and oversized batches exactly once', () => {
+  assert.equal(workerLimit(4, 100, 1000, 2048 * 1024 ** 2), 2)
+  assert.equal(workerLimit(4, 2048, 1000, 2048 * 1024 ** 2), 1)
+  assert.equal(workerLimit(4, 10, 127, 8192 * 1024 ** 2), 1)
+  const tasks = Array.from({ length: 300 }, (_, i) => ({
+    path: String(i),
+    cost: i < 4 ? 500 : 1,
+    bytes: i === 0 ? 512 * 1024 : 100,
+  }))
+  const groups = planAnalysis(tasks, 4)
+  assert.equal(groups.flat().length, 300)
+  assert.deepEqual(new Set(groups.flat()), new Set(tasks.map((t) => t.path)))
+  assert.ok(groups.every((g) => g.length <= 64 && g.filter((p) => Number(p) < 4).length <= 1))
+  assert.deepEqual(
+    groups.find((g) => g.includes('0')),
+    ['0']
+  )
 })
 
 test('cold parallel workers produce ordered facts and cache a verified complete analysis', async (t) => {

@@ -1,4 +1,5 @@
-import { createConnection, type Socket } from 'node:net'
+import { createConnection } from 'node:net'
+import { checkSocket, line } from './compiler-transport.js'
 import type { QueryAnalysis } from './project-facts.js'
 import type { ProjectSignal } from './query-project.js'
 
@@ -32,38 +33,6 @@ export interface CompilerResponse {
   readonly analysis?: QueryAnalysis
   readonly sha256?: string
 }
-export function checkSocket(socket: string) {
-  if (process.platform === 'win32' || Buffer.byteLength(socket) > 100)
-    throw new Error('Use a local Unix socket path of at most 100 bytes.')
-}
-
-export function line(socket: Socket, limit: number): Promise<string> {
-  return new Promise((accept, reject) => {
-    let length = 0
-    const pieces: string[] = []
-    socket.setEncoding('utf8')
-    socket.on('error', reject)
-    socket.once('close', () => reject(new Error('Compiler connection closed.')))
-    function receive(chunk: string) {
-      length += Buffer.byteLength(chunk)
-      if (length > limit) {
-        reject(new Error('SQL compiler message too large.'))
-        socket.destroy()
-        return
-      }
-      const end = chunk.indexOf('\n')
-      if (end < 0) {
-        pieces.push(chunk)
-        return
-      }
-      socket.off('data', receive)
-      pieces.push(chunk.slice(0, end))
-      accept(pieces.join(''))
-    }
-    socket.on('data', receive)
-  })
-}
-
 /** One request per connection. Disconnecting cancels queued work and long polls. */
 export async function requestCompilation(
   socket: string,

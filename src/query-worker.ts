@@ -250,6 +250,7 @@ async function main(): Promise<void> {
         native: config.native,
         schemaFiles: config.schemaFiles,
         schemaCache,
+        readOnlyCheckpoints: process.argv[5] === 'helper',
         readSchemaFile: async (path) => {
           const content = schemaContents.get(path)
           if (content === undefined) throw new Error(`Missing schema snapshot ${path}.`)
@@ -285,8 +286,18 @@ async function main(): Promise<void> {
     (message: {
       id: number
       previousSnapshotId?: number
+      measure?: boolean
       paths: string[]
-      operation: 'prewarm' | 'changes' | 'compile' | 'declarations' | 'analyze' | 'project' | 'inventory' | 'catalog'
+      operation:
+        | 'overlay'
+        | 'prewarm'
+        | 'changes'
+        | 'compile'
+        | 'declarations'
+        | 'analyze'
+        | 'project'
+        | 'inventory'
+        | 'catalog'
       sourcePath: string
       content: string
     }) => {
@@ -326,12 +337,18 @@ async function main(): Promise<void> {
               await catalogSlot?.write(Buffer.from(text))
               result = text
             }
+          } else if (message.operation === 'overlay' && cache) {
+            // An unsaved buffer belongs to one pinned revision and never goes
+            // into the on-disk cache, even if a save races this request.
+            result = await analyzeTypedSqlSource({ ...message, ...(await getSession()), declarations: true })
+            work.analyzedStatements++
           } else if (message.operation === 'changes' && cache) {
-            const { statements, reused, commit } = await cache.project(message.paths, getSession, true)
+            const costs: [string, number][] | undefined = message.measure ? [] : undefined
+            const { statements, reused, commit } = await cache.project(message.paths, getSession, true, costs)
             syncHooks?.assertNoLateImports()
             await commit()
             work.analyzedStatements += statements.length - reused
-            result = { statements, reused }
+            result = { statements, reused, costs }
           } else if (message.operation === 'project') {
             const paths = await inventory()
             const cached = await cache?.project(paths, getSession)

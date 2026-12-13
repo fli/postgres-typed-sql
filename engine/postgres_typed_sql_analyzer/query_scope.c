@@ -86,6 +86,7 @@ pts_make_query_scope(const Query *query, const PtsQueryScope *parent)
 
   scope->query = query;
   scope->parent = parent;
+  scope->compact = false;
   return scope;
 }
 

@@ -4869,7 +4869,7 @@ function formatTypedSqlAnalysisFailures(failures: readonly Error[]): string {
 export async function buildTypedSqlPostgresIrFromCompiledConfigs(
   client: PostgresQueryable,
   configs: readonly TypedSqlPostgresIrCompiledConfig[],
-  options: { batch?: boolean } = {}
+  options: { batch?: boolean; observe?: (index: number, cost: number) => void } = {}
 ): Promise<TypedSqlPostgresIrBuildResult> {
   let batch: readonly { analysis: string }[] | undefined
   if (options.batch && configs.length > 1) {
@@ -4887,14 +4887,17 @@ export async function buildTypedSqlPostgresIrFromCompiledConfigs(
       await assertNativeAnalyzerHealthy(client, error)
     }
   }
+  const observed = options.observe ? new Float64Array(configs.length) : undefined
   const analyses: AnalyzedCompiledConfig[] = []
   const failures: Error[] = []
   for (const [index, config] of configs.entries()) {
     let attempt: AnalyzedCompiledConfigAttempt
+    const started = observed ? performance.now() : 0
     try {
       attempt = batch
         ? validateAttempt(config, parseNativeAnalysis(batch[index]?.analysis))
         : await attemptAnalyzeCompiledConfig(client, config)
+      if (observed) observed[index] = performance.now() - started
     } catch (cause) {
       throw contextualizedAnalysisFailure(config, cause)
     }
@@ -4925,9 +4928,17 @@ export async function buildTypedSqlPostgresIrFromCompiledConfigs(
       types: catalog.types.size,
       uniqueIndexes: [...catalog.uniqueIndexesByRelid.values()].reduce((count, entries) => count + entries.length, 0),
     },
-    queries: analyses.map((analyzed) => {
+    queries: analyses.map((analyzed, index) => {
       try {
-        return normalizeCompiledIr(catalog, analyzed)
+        const start = observed ? performance.now() : 0
+        const query = normalizeCompiledIr(catalog, analyzed)
+        if (observed) {
+          // Time the per-query stages. Native work is batched, so weight it
+          // by the size of that query's resolved evidence.
+          const micros = ((observed[index] ?? 0) + performance.now() - start) * 1000
+          options.observe?.(index, Math.round(100 + micros + (batch?.[index]?.analysis.length ?? 0) / 32))
+        }
+        return query
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         throw new Error(

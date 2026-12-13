@@ -106,7 +106,8 @@ export function statementCache(inputs: Inputs) {
       if (text === undefined) return
       dependencies.push([path, digest(text)])
     }
-    const { sourcePath, sourceFile: _file, outputPath: _output, ...statement } = resolved
+    const { sourcePath } = resolved
+    const statement = { ...resolved, sourceFile: undefined, sourcePath: undefined, outputPath: undefined }
     const saved: SavedStatement = {
       source: portablePath(root, sourcePath),
       sha: query.sourceSha256,
@@ -130,7 +131,12 @@ export function statementCache(inputs: Inputs) {
       await save(query, content)
       await markValid()
     },
-    async project(paths: readonly string[], getSession: () => Promise<QuerySourceAnalyzerContext>, partial = false) {
+    async project(
+      paths: readonly string[],
+      getSession: () => Promise<QuerySourceAnalyzerContext>,
+      partial = false,
+      costs?: [string, number][]
+    ) {
       await facts?.load(getSession)
       const result: QueryAnalysis[] = []
       let reused = 0
@@ -146,7 +152,32 @@ export function statementCache(inputs: Inputs) {
           })
         )
         const missing = batch.filter((item) => !item.found)
-        const resolved = missing.length ? await analyzeIndependentSources(await getSession(), missing) : []
+        const resolved: QueryAnalysis[] = []
+        // Large batches used to disable batching for every statement.
+        for (let i = 0; i < missing.length; ) {
+          const start = i
+          let bytes = 0
+          while (i < missing.length) {
+            const input = missing[i]
+            if (!input) throw new Error('Missing SQL batch input.')
+            if (i > start && bytes + input.content.length >= 480 * 1024) break
+            bytes += input.content.length
+            i++
+          }
+          const group = missing.slice(start, i)
+          resolved.push(
+            ...(await analyzeIndependentSources(
+              await getSession(),
+              group,
+              costs
+                ? (index, cost) => {
+                    const item = group[index]
+                    if (item) costs.push([item.sourcePath, cost])
+                  }
+                : undefined
+            ))
+          )
+        }
         return { batch, missing, resolved }
       }
       let publishing: Promise<unknown> = Promise.resolve()

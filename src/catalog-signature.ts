@@ -108,7 +108,8 @@ export function catalogSignature(inputs: Inputs) {
       if (saved) catalog = JSON.parse(saved.toString('utf8')) as Catalog
       else {
         const { database } = await getSession()
-        const env = (await database.query<{ environment: string }>(resolution)).rows[0]!.environment
+        const env = (await database.query<{ environment: string }>(resolution)).rows[0]?.environment
+        if (!env) throw new Error('Missing PostgreSQL catalog signature.')
         const rows = await database.query<Table>(relations)
         const files = [...inputs.schemas.values()]
         catalog = {

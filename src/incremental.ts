@@ -84,6 +84,7 @@ export async function openIncrementalProject(configPath: string, options: Option
           event === 'rename' &&
           !path.endsWith('.typed-sql.ts') &&
           !path.endsWith('.pts') &&
+          !path.endsWith('.ptsobj') &&
           !path.endsWith('.tmp') &&
           !path.includes('/node_modules/')
         )
@@ -136,13 +137,33 @@ export async function openIncrementalProject(configPath: string, options: Option
     )
     return task
   }
+  async function reconcile() {
+    // A periodic inventory pass can keep the existing database and projection
+    // analysis. A configuration mismatch always starts a new project.
+    pending.clear()
+    structural = false
+    try {
+      const analysis = await project.analyzeProject()
+      const keep = new Set(analysis.statements.map((q) => q.source))
+      const removed = tree.snapshot.sources.filter((path) => !keep.has(path))
+      const changes = analysis.statements.filter(
+        (q) => !treeHas(q.source) || tree.snapshot.analysis(q.source).sourceSha256 !== q.sourceSha256
+      )
+      if (removed.length || changes.length) {
+        tree = revise(project.rootDir, project.configIdentity, tree, changes, removed)
+        installed = false
+        outputs.clear()
+      }
+      lastScan = Date.now()
+      return tree.snapshot
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('configuration input changed')) return reload()
+      throw error
+    }
+  }
   async function sync(hints?: ProjectChanges) {
-    if (
-      uncertain ||
-      (!hints && !options.watch) ||
-      (options.watch && (!watchers.length || Date.now() - lastScan > 30000))
-    )
-      return reload()
+    if (uncertain || (options.watch && !watchers.length)) return reload()
+    if ((!hints && !options.watch) || (options.watch && Date.now() - lastScan > 30000)) return reconcile()
     for (const path of [...(hints?.changed ?? []), ...(hints?.removed ?? [])]) {
       if (!isAbsolute(path) || resolve(path) !== path) throw new Error('Expected a normalized absolute input path.')
       pending.add(path)
@@ -215,7 +236,8 @@ export async function openIncrementalProject(configPath: string, options: Option
         if (revision !== undefined && revision !== snapshot.revision) throw new Error('SQL revision changed.')
         const saved = snapshot.analysis(path)
         if (digest(content) === saved.sourceSha256) return saved
-        const query = await project.analyze(path, content)
+        const query =
+          revision === undefined ? await project.analyze(path, content) : await currentServices().overlay(path, content)
         // Never publish or mutate a saved revision while serving overlays.
         return query
       }, false)

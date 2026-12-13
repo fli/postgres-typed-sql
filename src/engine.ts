@@ -31,6 +31,7 @@ export interface CreateAnalysisDatabaseOptions {
   /** Internal hook to capture the same bytes used to construct the analysis schema. */
   readonly readSchemaFile?: (path: string) => Promise<string>
   readonly schemaFiles: readonly string[]
+  readonly readOnlyCheckpoints?: boolean
   /** Optional local, restartable database image. The caller binds it to all inputs. */
   readonly schemaCache?: readonly (
     | { read(): Promise<Uint8Array | undefined>; write(data: Uint8Array): Promise<void> }
@@ -181,7 +182,7 @@ async function initializeDatabase(
       await pg.exec(executableSchema(contents, schemaFile))
       await pg.exec('reset all')
       const slot = options.schemaCache?.[index]
-      if (slot) {
+      if (slot && !options.readOnlyCheckpoints) {
         await pg.exec('checkpoint')
         const dump = await pg.dumpDataDir('none')
         await slot.write(Buffer.from(await dump.arrayBuffer()))

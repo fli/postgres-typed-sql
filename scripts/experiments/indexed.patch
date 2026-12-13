@@ -1,0 +1,120 @@
+--- a/postgres_typed_sql_analyzer.c
++++ b/postgres_typed_sql_analyzer.c
+@@ -62,6 +62,26 @@
+
+ PG_FUNCTION_INFO_V1(postgres_typed_sql_analyze);
+ PG_FUNCTION_INFO_V1(postgres_typed_sql_analyze_batch);
++PG_FUNCTION_INFO_V1(pts_indexed_batch);
++
++typedef struct
++{
++  const PtsQueryScope *scope;
++  int varno, attno, level, returning, typmod;
++  Oid type, collation;
++} PtsLeafKey;
++typedef struct
++{
++  PtsLeafKey key;
++  int index;
++} PtsLeaf;
++typedef struct
++{
++  PtsLeaf slots[256];
++  int count;
++  StringInfoData nodes;
++} PtsDictionary;
++static PtsDictionary *dictionary = NULL;
+
+ static void append_expr_node(StringInfo out, const PtsQueryScope *scope, const Node *expr, int depth);
+ static void append_query_summary(StringInfo out, const Query *query,
+@@ -1458,8 +1478,44 @@
+   }
+ }
+
++static void append_expanded_node(StringInfo, const PtsQueryScope *, const Node *, int);
++
+ static void
+ append_expr_node(StringInfo out, const PtsQueryScope *scope, const Node *expr, int depth)
++{
++  if (dictionary && expr && depth > 0 && IsA(expr, Var) &&
++      ((const Var *) expr)->varnullingrels == NULL)
++  {
++    const Var *v = (const Var *) expr;
++    PtsLeafKey key;
++    PtsLeaf *slot;
++    unsigned int pos = ((unsigned int) v->varattno + 37U * v->varno) & 255U;
++    memset(&key, 0, sizeof(key));
++    key.scope = scope;
++    key.varno = v->varno;
++    key.attno = v->varattno;
++    key.level = v->varlevelsup;
++    key.returning = v->varreturningtype;
++    key.type = v->vartype;
++    key.typmod = v->vartypmod;
++    key.collation = v->varcollid;
++    slot = &dictionary->slots[pos];
++    if (slot->index == 0 || memcmp(&key, &slot->key, sizeof(key)) != 0)
++    {
++      if (dictionary->count)
++        appendStringInfoChar(&dictionary->nodes, ',');
++      slot->key = key;
++      slot->index = ++dictionary->count;
++      append_expanded_node(&dictionary->nodes, scope, expr, depth);
++    }
++    appendStringInfo(out, "{\"$\":%d}", slot->index - 1);
++    return;
++  }
++  append_expanded_node(out, scope, expr, depth);
++}
++
++static void
++append_expanded_node(StringInfo out, const PtsQueryScope *scope, const Node *expr, int depth)
+ {
+   if (expr == NULL)
+   {
+@@ -4716,7 +4772,22 @@
+
+     CHECK_FOR_INTERRUPTS();
+     parent = MemoryContextSwitchTo(scratch);
+-    result = analyze_statement(DatumGetTextPP(values[i]), PTS_COMPILE);
++    if (dictionary)
++    {
++      StringInfoData frame;
++      dictionary = palloc0(sizeof(PtsDictionary));
++      initStringInfo(&dictionary->nodes);
++      result = analyze_statement(DatumGetTextPP(values[i]), PTS_COMPILE);
++      initStringInfo(&frame);
++      appendStringInfoString(&frame, "[[");
++      appendBinaryStringInfo(&frame, dictionary->nodes.data, dictionary->nodes.len);
++      appendStringInfoString(&frame, "],");
++      appendBinaryStringInfo(&frame, VARDATA_ANY(result), VARSIZE_ANY_EXHDR(result));
++      appendStringInfoChar(&frame, ']');
++      result = cstring_to_text_with_len(frame.data, frame.len);
++    }
++    else
++      result = analyze_statement(DatumGetTextPP(values[i]), PTS_COMPILE);
+     MemoryContextSwitchTo(parent);
+     values[i] = PointerGetDatum(PG_DETOAST_DATUM_COPY(PointerGetDatum(result)));
+     MemoryContextReset(scratch);
+@@ -4724,3 +4795,21 @@
+   MemoryContextDelete(scratch);
+   PG_RETURN_ARRAYTYPE_P(construct_array(values, count, TEXTOID, -1, false, TYPALIGN_INT));
+ }
++
++Datum
++pts_indexed_batch(PG_FUNCTION_ARGS)
++{
++  PtsDictionary *old = dictionary;
++  volatile Datum result;
++  dictionary = palloc0(sizeof(PtsDictionary));
++  PG_TRY();
++  {
++    result = postgres_typed_sql_analyze_batch(fcinfo);
++  }
++  PG_FINALLY();
++  {
++    dictionary = old;
++  }
++  PG_END_TRY();
++  return result;
++}

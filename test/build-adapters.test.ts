@@ -161,7 +161,7 @@ test('prepared bundlers share immutable runtime modules and reject changed conte
   const transformed = await vite.transform.call({ addWatchFile: (file) => watched.push(file) }, sql, f.source)
   assert.match(transformed?.code ?? '', /displayName/u)
   assert.ok(watched.includes(receipt.file))
-  const bundle = async () =>
+  const bundle = async (input: Parameters<typeof esbuildPlugin>[0] = options) =>
     build({
       entryPoints: [f.source],
       bundle: true,
@@ -169,9 +169,34 @@ test('prepared bundlers share immutable runtime modules and reject changed conte
       format: 'esm',
       packages: 'external',
       logLevel: 'silent',
-      plugins: [esbuildPlugin(options)],
+      plugins: [esbuildPlugin(input)],
     })
   assert.match((await bundle()).outputFiles[0]?.text ?? '', /displayName/u)
   await writeFile(f.source, sql + ' ')
   await assert.rejects(bundle(), /does not match/u)
+  await rm(f.config)
+  await rm(f.schema)
+  const immutable = {
+    rootDir: f.root,
+    file: 'modules.pts',
+    sha256: receipt.sha256,
+    configIdentity: prepared.configIdentity,
+  }
+  await assert.rejects(bundle({ immutable }), /does not match/u)
+  await writeFile(f.source, sql)
+  assert.match((await bundle({ immutable })).outputFiles[0]?.text ?? '', /displayName/u)
+  const standalone = postgresTypedSql({ immutable })
+  t.after(() => standalone.closeBundle())
+  const files: string[] = []
+  const output = await standalone.transform.call({ addWatchFile: (file) => files.push(file) }, sql, f.source)
+  assert.deepEqual(files, [receipt.file])
+  assert.equal(output?.code, transformed?.code)
+  const loaderFile = new URL('../src/turbopack-loader.cjs', import.meta.url)
+  const script = `
+    const loader=require(${JSON.stringify(loaderFile.pathname)})
+    loader.call({resourcePath:${JSON.stringify(f.source)},getOptions:()=>(${JSON.stringify({ immutable })}),
+      addDependency(file){if(file!==${JSON.stringify(receipt.file)})throw Error(file)},
+      async:()=> (e,value)=>{if(e)throw e;process.stdout.write(value)}},${JSON.stringify(sql)})
+  `
+  assert.match((await execFileAsync(process.execPath, ['-e', script])).stdout, /displayName/u)
 })

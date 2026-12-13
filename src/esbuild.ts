@@ -7,7 +7,7 @@ import { QueryProjectError } from './query-project.js'
 
 export function postgresTypedSql(input: BuildOptions): Plugin {
   const options = resolveBuildOptions(input)
-  const configPath = options.immutable?.file ?? options.config!
+  const configPath = options.immutable ? options.immutable.file : options.config
   return {
     name: 'postgres-typed-sql',
     setup(build) {
