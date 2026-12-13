@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { fork } from 'node:child_process'
 import { once } from 'node:events'
-import { watch } from 'node:fs'
+import { workerMarker } from './worker-test-support.js'
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -383,24 +383,17 @@ test('disconnecting during configuration evaluation retires the startup worker',
     config,
     "import {writeFile} from 'node:fs/promises'; await writeFile(new URL('./started', import.meta.url), 'started'); await new Promise(() => {}); export default {}"
   )
-  const watcher = watch(root)
-  const started = new Promise<void>((accept) =>
-    watcher.on('change', (_event, filename) => {
-      if (filename === 'started') accept()
-    })
-  )
   const worker = fork(new URL('../src/query-worker.js', import.meta.url), [config], {
     stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     execArgv: [],
   })
   const exited = once(worker, 'exit')
   try {
-    await started
+    await workerMarker(root, 'started')
     worker.disconnect()
     const [code] = await exited
     assert.equal(code, 0)
   } finally {
-    watcher.close()
     worker.kill('SIGKILL')
     await rm(root, { recursive: true, force: true })
   }
@@ -452,12 +445,6 @@ test('canceling startup terminates an uncooperative configuration worker', { tim
     config,
     "import {writeFile,rename} from 'node:fs/promises'; process.removeAllListeners('disconnect'); process.on('SIGTERM',()=>{}); setInterval(()=>{},1000); await writeFile(new URL('./pid.tmp',import.meta.url),String(process.pid)); await rename(new URL('./pid.tmp',import.meta.url),new URL('./started',import.meta.url)); await new Promise(()=>{}); export default {}"
   )
-  const watcher = watch(root)
-  const started = new Promise<void>((accept) =>
-    watcher.on('change', (_event, filename) => {
-      if (filename === 'started') accept()
-    })
-  )
   const controller = new AbortController()
   const dependency = join(root, 'settings.json')
   await writeFile(dependency, '{}')
@@ -469,15 +456,13 @@ test('canceling startup terminates an uncooperative configuration worker', { tim
     return true
   })
   try {
-    await started
-    const pid = Number(await readFile(join(root, 'started'), 'utf8'))
+    const pid = Number(await workerMarker(root, 'started'))
     assert.ok(Number.isSafeInteger(pid) && pid > 0)
     controller.abort()
     await canceled
     assert.throws(() => process.kill(pid, 0), /ESRCH/u)
   } finally {
     controller.abort()
-    watcher.close()
     await rm(root, { recursive: true, force: true })
   }
 })

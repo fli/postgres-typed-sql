@@ -3,16 +3,7 @@ import { setTimeout } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { gunzip } from 'node:zlib'
 
-import { PGlite } from './vendor/pglite/index.js'
-import { btree_gin } from './vendor/pglite/contrib/btree_gin.js'
-import { btree_gist } from './vendor/pglite/contrib/btree_gist.js'
-import { citext } from './vendor/pglite/contrib/citext.js'
-import { hstore } from './vendor/pglite/contrib/hstore.js'
-import { pg_stat_statements } from './vendor/pglite/contrib/pg_stat_statements.js'
-import { pg_trgm } from './vendor/pglite/contrib/pg_trgm.js'
-import { pgcrypto } from './vendor/pglite/contrib/pgcrypto.js'
-import { uuid_ossp } from './vendor/pglite/contrib/uuid_ossp.js'
-
+import { loadEmbedded } from './load-embedded.js'
 import { createNativeDatabase } from './native-engine.js'
 import { bindTypedSqlPostgresAnalyzer } from './analyzer-ir.js'
 import type { PostgresQueryable } from './database.js'
@@ -52,28 +43,6 @@ export interface AnalysisDatabase extends PostgresQueryable {
   close(): Promise<void>
 }
 
-const analyzerExtension = {
-  name: 'postgres_typed_sql_analyzer',
-  async setup(_pg: unknown, emscriptenOpts: unknown) {
-    return {
-      emscriptenOpts,
-      bundlePath: new URL('./vendor/postgres_typed_sql_analyzer.tar.gz', import.meta.url),
-    }
-  },
-}
-
-const extensionRegistry = {
-  analyzer: analyzerExtension,
-  btree_gin,
-  btree_gist,
-  citext,
-  hstore,
-  pg_stat_statements,
-  pg_trgm,
-  pgcrypto,
-  uuid_ossp,
-}
-
 export function executableSchema(contents: string, path: string): string {
   const unsupportedMetaCommands: string[] = []
   const lines = contents.split(/\r?\n/u).filter((line) => {
@@ -110,7 +79,16 @@ async function loadPGliteAsset<T>(url: URL, decode: (bytes: Buffer) => T | Promi
   }
 }
 
-export async function loadPGliteAssets(): Promise<{
+let cachedAssets: ReturnType<typeof compileAssets> | undefined
+export function loadPGliteAssets() {
+  // A WebAssembly.Module and a Blob are immutable. Do not share a live database.
+  return (cachedAssets ??= compileAssets().catch((error: unknown) => {
+    cachedAssets = undefined
+    throw error
+  }))
+}
+
+async function compileAssets(): Promise<{
   fsBundle: { arrayBuffer(): Promise<ArrayBuffer> }
   pgliteWasmModule: object
 }> {
@@ -172,9 +150,10 @@ async function initializeDatabase(
   archive: Uint8Array,
   restore: number
 ): Promise<AnalysisDatabase> {
-  const [loadDataDir, assets] = await Promise.all([
+  const [loadDataDir, assets, { PGlite, extensionRegistry }] = await Promise.all([
     restore ? new Blob([archive], { type: 'application/x-tar' }) : preloadDataDir(archive),
     loadPGliteAssets(),
+    loadEmbedded(),
   ])
   const pg = new PGlite({
     ...assets,

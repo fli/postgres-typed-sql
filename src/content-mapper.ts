@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto'
 import { openQueryProject, QueryProjectError, type QueryProject } from './query-project.js'
 import { readPrepared } from './prepared-project.js'
 import type { PreparedProject } from './project-facts.js'
+import { requestPreparation } from './compiler-server.js'
 import { sqlMappings, diagnosticRange } from './mapper-spans.js'
 
 interface MapperOutput {
@@ -13,9 +14,13 @@ interface MapperOutput {
   sourceMappings?: boolean
   prepared?: PreparedProject
   preparedPath?: string
+  liveFallback?: boolean
+  latestOnly?: boolean
 }
 
 interface ProjectGeneration {
+  readonly pending: Map<string, { content: string; promise: Promise<string>; superseded?: boolean }>
+  readonly spans: Map<string, ReturnType<typeof sqlMappings>>
   readonly output: MapperOutput
   readonly controller: AbortController
   readonly project: Promise<QueryProject>
@@ -55,6 +60,8 @@ async function dispatch(method: string, params: Record<string, unknown>): Promis
     const output: MapperOutput = {}
     const generation: ProjectGeneration = {
       output,
+      pending: new Map(),
+      spans: new Map(),
       controller,
       project: (async () => {
         await previousClosed
@@ -78,10 +85,25 @@ async function dispatch(method: string, params: Record<string, unknown>): Promis
           throw new Error('sourceMappings must be a boolean.')
         output.sourceMappings =
           options.sourceMappings === undefined ? options.prepared === undefined : options.sourceMappings
+        let artifact = options.prepared
+        if (options.latestOnly !== undefined && typeof options.latestOnly !== 'boolean')
+          throw new Error('latestOnly must be a boolean.')
+        output.latestOnly = options.latestOnly === true
+        if (options.compiler !== undefined) {
+          if (artifact !== undefined) throw new Error('Use one of compiler and prepared.')
+          const compiler = object(options.compiler)
+          const dir = dirname(configFileName)
+          artifact = await requestPreparation(
+            resolve(dir, string(compiler.socket)),
+            configPath,
+            resolve(dir, string(compiler.output))
+          )
+          output.liveFallback = true
+        }
         const project = await openQueryProject(configPath, { signal: controller.signal, configDependencies })
-        if (options.prepared !== undefined) {
+        if (artifact !== undefined) {
           try {
-            const prepared = object(options.prepared)
+            const prepared = object(artifact)
             output.preparedPath = resolve(dirname(configFileName), string(prepared.file))
             output.prepared = await readPrepared(project, {
               file: output.preparedPath,
@@ -94,7 +116,7 @@ async function dispatch(method: string, params: Record<string, unknown>): Promis
             )
           } finally {
             // Once admitted, the immutable artifact owns every transform.
-            await project.close()
+            if (!output.prepared || !output.liveFallback) await project.close()
           }
         }
         return project
@@ -135,15 +157,49 @@ async function dispatch(method: string, params: Record<string, unknown>): Promis
       const generation = projects.get(handle)
       if (!generation) throw new Error('SQL project configuration is unavailable.')
       const project = await generation.project
-      const compiler = generation.output.prepared ?? project
-      const text = generation.output.declarations
-        ? await compiler.declarations(sourcePath, content)
-        : await compiler.compile(sourcePath, content)
+      const { output, pending, spans } = generation
+      const transform = async () => {
+        if (output.prepared) {
+          try {
+            return output.declarations
+              ? output.prepared.declarations(sourcePath, content)
+              : output.prepared.compile(sourcePath, content)
+          } catch (error) {
+            if (!output.liveFallback) throw error
+          }
+        }
+        return output.declarations ? project.declarations(sourcePath, content) : project.compile(sourcePath, content)
+      }
+      let active = pending.get(sourcePath)
+      if (!active || active.content !== content) {
+        if (active) active.superseded = true
+        active = { content, promise: transform() }
+        pending.set(sourcePath, active)
+      }
+      let text: string
+      try {
+        text = await active.promise
+        if (output.latestOnly && active.superseded) throw new Error('SQL transform superseded.')
+      } finally {
+        if (pending.get(sourcePath) === active) pending.delete(sourcePath)
+      }
+      let mappings
+      if (output.sourceMappings) {
+        const key = createHash('sha256')
+          .update(JSON.stringify([content, text]))
+          .digest('hex')
+        mappings = spans.get(key)
+        if (!mappings) {
+          mappings = sqlMappings(content, text)
+          if (spans.size >= 256) spans.delete(spans.keys().next().value ?? '')
+          spans.set(key, mappings)
+        }
+      }
       if (projects.get(handle) !== generation) throw new Error('SQL project configuration changed during analysis.')
       return {
         text,
         extension: '.mts',
-        ...(generation.output.sourceMappings ? { mappings: sqlMappings(content, text) } : {}),
+        ...(mappings ? { mappings } : {}),
       }
     } catch (error) {
       return {
@@ -162,12 +218,31 @@ async function dispatch(method: string, params: Record<string, unknown>): Promis
   throw new Error(`Unsupported mapper method ${method}.`)
 }
 
+const cancellations = new Map<number | string, AbortController>()
 function respond(request: unknown): void {
   const envelope = object(request)
   const id = envelope.id
   if (typeof id !== 'number' && typeof id !== 'string' && id !== undefined) throw new Error('Invalid JSON-RPC id.')
   const method = string(envelope.method)
-  const task = dispatch(method, object(envelope.params ?? {}))
+  const params = object(envelope.params ?? {})
+  if (method === '$/cancelRequest') {
+    if (typeof params.id === 'number' || typeof params.id === 'string') cancellations.get(params.id)?.abort()
+    return
+  }
+  const controller = new AbortController()
+  if (id !== undefined && method === 'transform') cancellations.set(id, controller)
+  const task = Promise.resolve()
+    .then(() => {
+      controller.signal.throwIfAborted()
+      return dispatch(method, params)
+    })
+    .then((result) => {
+      controller.signal.throwIfAborted()
+      return result
+    })
+    .finally(() => {
+      if (id !== undefined && cancellations.get(id) === controller) cancellations.delete(id)
+    })
   void task.then(
     (result) => {
       if (id !== undefined) write({ jsonrpc: '2.0', id, result })
@@ -177,7 +252,10 @@ function respond(request: unknown): void {
         write({
           jsonrpc: '2.0',
           id,
-          error: { code: -32603, message: error instanceof Error ? error.message : String(error) },
+          error: {
+            code: controller.signal.aborted ? -32800 : -32603,
+            message: error instanceof Error ? error.message : String(error),
+          },
         })
     }
   )

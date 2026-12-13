@@ -111,3 +111,102 @@ impl Reader {
         String::from_utf8(self.data[range].to_vec()).map_err(|_| invalid())
     }
 }
+
+// Run one task on the libuv pool, with bounded work sharing for many files.
+// A read error sends the caller back through the portable diagnostic path.
+#[napi]
+pub fn hash_sources(paths: Vec<String>) -> napi::bindgen_prelude::AsyncTask<HashSources> {
+    napi::bindgen_prelude::AsyncTask::new(HashSources(paths))
+}
+
+pub struct HashSources(Vec<String>);
+
+#[napi]
+impl napi::Task for HashSources {
+    type Output = Vec<String>;
+    type JsValue = Vec<String>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        if self.0.is_empty() {
+            return Ok(Vec::new());
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+            .min(self.0.len().div_ceil(64));
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = self
+                .0
+                .chunks(self.0.len().div_ceil(workers))
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|path| {
+                                let bytes = std::fs::read(path).map_err(|_| invalid())?;
+                                std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+                                const DIGITS: &[u8] = b"0123456789abcdef";
+                                let mut hex = String::with_capacity(64);
+                                for &b in Sha256::digest(&bytes).iter() {
+                                    hex.push(DIGITS[(b >> 4) as usize] as char);
+                                    hex.push(DIGITS[(b & 15) as usize] as char);
+                                }
+                                Ok(hex)
+                            })
+                            .collect::<Result<Vec<String>>>()
+                    })
+                })
+                .collect();
+            let mut hashes = Vec::with_capacity(self.0.len());
+            for job in jobs {
+                hashes.extend(job.join().map_err(|_| invalid())??);
+            }
+            Ok(hashes)
+        })
+    }
+
+    fn resolve(&mut self, _env: napi::Env, hashes: Self::Output) -> Result<Self::JsValue> {
+        Ok(hashes)
+    }
+}
+
+#[napi]
+pub fn inventory(roots: Vec<String>, ignored: Vec<String>) -> Result<Vec<String>> {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    fn walk(
+        root: &Path,
+        ignored: &[String],
+        seen: &mut HashSet<PathBuf>,
+        files: &mut Vec<String>,
+    ) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(root)? {
+            let item = entry?;
+            let kind = item.file_type()?;
+            let name = item
+                .file_name()
+                .into_string()
+                .map_err(|_| std::io::ErrorKind::InvalidData)?;
+            let path = item.path();
+            if kind.is_dir() && !name.starts_with('.') && !ignored.contains(&name) {
+                walk(&path, ignored, seen, files)?;
+            } else if kind.is_file()
+                && name.ends_with(".typed.sql")
+                && seen.insert(path.canonicalize()?)
+            {
+                files.push(
+                    path.into_os_string()
+                        .into_string()
+                        .map_err(|_| std::io::ErrorKind::InvalidData)?,
+                );
+            }
+        }
+        Ok(())
+    }
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    for root in roots {
+        walk(Path::new(&root), &ignored, &mut seen, &mut files).map_err(|_| invalid())?;
+    }
+    Ok(files)
+}

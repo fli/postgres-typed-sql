@@ -13,14 +13,18 @@ import {
 } from './config.js'
 import { trackConfigImports } from './config-loader-sync.js'
 import { cacheSlot, digest, portablePath } from './artifact-io.js'
+import { blockImage } from './schema-blocks.js'
 import { statementCache } from './analysis-cache.js'
+import { nativeReader } from './project-files.js'
 import { nativeInputs } from './native-engine.js'
 import { createAnalysisDatabase, postgresVersionNum } from './engine.js'
 import {
+  analyzeIndependentSources,
   analyzeTypedSqlSource,
   compileTypedSqlSource,
   analyzeTypedSqlSources,
   findTypedSqlFiles,
+  ignoredDiscoveryDirectories,
   type QuerySourceAnalyzerContext,
 } from './generator.js'
 import { buildCatalogTypes } from './catalog-generator.js'
@@ -209,14 +213,16 @@ async function main(): Promise<void> {
         prefix = key([prefix, local(path), digest(sql)])
         // Bound the number of retained checkpoints for long migration sequences.
         if (index !== schemas.length - 1 && (index + 1) % Math.ceil(schemas.length / 4) !== 0) return
-        return cacheSlot(
+        const slot = cacheSlot(
           store.directory,
-          key([schemaCompiler, local(config.schemaFiles[0] ?? root), index]),
+          key([schemaCompiler, local(config.schemaFiles[0] ?? root), index, store.schema]),
           prefix,
           'schema'
         )
+        return store.schema === 'blocks' ? blockImage(store.directory, slot) : slot
       })
     : undefined
+  const work = { databaseStarts: 0, databaseQueries: 0, catalogBuilds: 0, inventoryScans: 0, analyzedStatements: 0 }
   let prior: { id: number; statements: Map<string, QueryAnalysis> } | undefined
   async function getSession() {
     if (!session) {
@@ -231,6 +237,12 @@ async function main(): Promise<void> {
           return content
         },
       })
+      work.databaseStarts++
+      const query = database.query.bind(database)
+      database.query = (sql, params) => {
+        work.databaseQueries++
+        return query(sql, params)
+      }
       session = {
         database,
         config,
@@ -255,7 +267,7 @@ async function main(): Promise<void> {
       id: number
       previousSnapshotId?: number
       paths: string[]
-      operation: 'changes' | 'compile' | 'declarations' | 'analyze' | 'project' | 'inventory' | 'catalog'
+      operation: 'prewarm' | 'changes' | 'compile' | 'declarations' | 'analyze' | 'project' | 'inventory' | 'catalog'
       sourcePath: string
       content: string
     }) => {
@@ -264,22 +276,42 @@ async function main(): Promise<void> {
           syncHooks?.assertNoLateImports()
           if (!syncHooks && message.operation !== 'compile' && message.operation !== 'declarations')
             throw new Error('Project analysis requires Node.js 22.15 or newer to track configuration imports safely.')
-          const inventory = async () => (await findTypedSqlFiles(config, ['.typed.sql'])).toSorted()
+          const inventory = async () => {
+            work.inventoryScans++
+            const scan = nativeReader()?.inventory
+            if (scan && process.platform !== 'win32') {
+              try {
+                return scan(config.include, [...ignoredDiscoveryDirectories]).sort()
+              } catch {
+                /* Use the ordered portable diagnostics. */
+              }
+            }
+            return (await findTypedSqlFiles(config, ['.typed.sql'])).toSorted()
+          }
           let result: unknown
           let hit: boolean | undefined
-          if (message.operation === 'inventory') {
+          if (message.operation === 'prewarm') {
+            const warm = await getSession()
+            if (cache && config.jsonbFunctionContracts.length && !warm.sharedProjections?.contracts)
+              await analyzeIndependentSources(warm, [])
+            result = null
+          } else if (message.operation === 'inventory') {
             result = await inventory()
           } else if (message.operation === 'catalog') {
             const saved = await catalogSlot?.read()
             if (saved) result = saved.toString('utf8')
             else {
+              work.catalogBuilds++
               const text = await buildCatalogTypes((await getSession()).database, config)
               syncHooks?.assertNoLateImports()
               await catalogSlot?.write(Buffer.from(text))
               result = text
             }
           } else if (message.operation === 'changes' && cache) {
-            const { statements, reused } = await cache.project(message.paths, getSession, true)
+            const { statements, reused, commit } = await cache.project(message.paths, getSession, true)
+            syncHooks?.assertNoLateImports()
+            await commit()
+            work.analyzedStatements += statements.length - reused
             result = { statements, reused }
           } else if (message.operation === 'project') {
             const paths = await inventory()
@@ -294,6 +326,7 @@ async function main(): Promise<void> {
                 throw new Error(`SQL input changed during analysis: ${statement.source}`)
             })
             syncHooks?.assertNoLateImports()
+            work.analyzedStatements += statements.length - (cached?.reused ?? 0)
             await cached?.commit()
             const previous = prior && message.previousSnapshotId === prior.id ? prior.statements : undefined
             const payload = previous
@@ -328,8 +361,9 @@ async function main(): Promise<void> {
           } else {
             const declarations = message.operation === 'declarations'
             if (cache) {
-              const saved = await cache.lookup(message.sourcePath, message.content)
+              const saved = await cache.lookup(message.sourcePath, message.content, getSession)
               hit = !!saved
+              if (!saved) work.analyzedStatements++
               const query =
                 saved ?? (await analyzeTypedSqlSource({ ...message, ...(await getSession()), declarations: true }))
               syncHooks?.assertNoLateImports()
@@ -340,7 +374,14 @@ async function main(): Promise<void> {
             } else result = await compileTypedSqlSource({ ...message, ...(await getSession()) }, declarations)
           }
           syncHooks?.assertNoLateImports()
+          if (!cache && ['compile', 'analyze', 'declarations'].includes(message.operation)) work.analyzedStatements++
+          const usage = process.resourceUsage()
           process.send?.({
+            work: {
+              ...work,
+              workerCpuMs: (usage.userCPUTime + usage.systemCPUTime) / 1000,
+              workerPeakRssKiB: usage.maxRSS,
+            },
             id: message.id,
             databaseOpened: !!session,
             ...(hit !== undefined
@@ -363,6 +404,13 @@ async function main(): Promise<void> {
   process.send?.({
     configIdentity,
     cacheDirectory: config.cache?.directory,
+    resolvedConfig: config.cache ? config : undefined,
+    projectMetadata: {
+      version: projectAnalysisVersion,
+      producer: { name: 'postgres-typed-sql', version: packageInfo.version },
+      postgresVersionNum,
+      extensions: config.extensions,
+    },
     watchedFiles,
     rootDir: config.rootDir,
     include: config.include,

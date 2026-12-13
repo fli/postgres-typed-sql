@@ -1,6 +1,6 @@
 {
   "name": "postgres-typed-sql",
-  "version": "0.1.0-beta.35",
+  "version": "0.1.0-beta.36",
   "description": "PostgreSQL-native typed SQL generation for TypeScript",
   "type": "module",
   "license": "MIT",
@@ -58,6 +58,11 @@
       "types": "./dist/esbuild.d.ts",
       "import": "./dist/esbuild.js",
       "default": "./dist/esbuild.js"
+    },
+    "./reader": {
+      "types": "./dist/reader.d.ts",
+      "import": "./dist/reader.js",
+      "default": "./dist/reader.js"
     },
     "./project": {
       "types": "./dist/project.d.ts",
