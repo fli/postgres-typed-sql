@@ -3,12 +3,13 @@ import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { digest, portablePath, publish, type CacheSlot } from './artifact-io.js'
 import { nativeReader, sourceHashes, inventoryAt, type ScanBoundary, type Reader } from './project-files.js'
-import type { ProjectAnalysis, PreparedProject, PreparedFile, QueryAnalysis } from './project-facts.js'
+import type { ProjectAnalysis, PreparedProject, PreparedFile, PreparedOutput, QueryAnalysis } from './project-facts.js'
 import type { QueryProject } from './query-project.js'
 
 type Entry = [path: string, hash: string, runtimeBytes: number, declarationBytes: number]
 interface Header {
-  version: 2
+  version: 2 | 3
+  output?: Exclude<PreparedOutput, 'both'>
   configIdentity: string
   files: Entry[]
 }
@@ -17,11 +18,16 @@ export type PreparedSnapshot = ReturnType<typeof decode>
 
 export async function createPrepared(
   analysis: Pick<ProjectAnalysis, 'configIdentity' | 'rootDir' | 'statements'>,
-  slot?: CacheSlot
+  slot?: CacheSlot,
+  output: PreparedOutput = 'both'
 ): Promise<PreparedSnapshot> {
   const chunks: Buffer[] = []
-  const files = analysis.statements.map((s) => appendEntry(analysis.rootDir, s, chunks))
-  const header: Header = { version: 2, configIdentity: analysis.configIdentity, files }
+  const files = analysis.statements.map((s) => appendEntry(analysis.rootDir, s, chunks, output))
+  const header: Header = {
+    ...(output === 'both' ? { version: 2 as const } : { version: 3 as const, output }),
+    configIdentity: analysis.configIdentity,
+    files,
+  }
   const bytes = Buffer.concat([Buffer.from(JSON.stringify(header) + '\n'), ...chunks])
   const snapshot = decode(bytes, analysis.configIdentity, analysis.rootDir)
   await slot?.write(bytes)
@@ -29,11 +35,17 @@ export async function createPrepared(
 }
 
 function openReader(bytes: Buffer, identity: string, header: Header): Reader {
-  const binding = nativeReader()
+  if (
+    header.version === 3
+      ? header.output !== 'runtime' && header.output !== 'declarations'
+      : header.version !== 2 || header.output !== undefined
+  )
+    throw new Error('Invalid prepared SQL header.')
+  const binding = header.version === 2 && nativeReader()
   if (binding) return new binding.Reader(bytes, identity)
   const end = bytes.indexOf(10)
   if (end < 0) throw new Error('Invalid prepared SQL header.')
-  if (header.version !== 2 || header.configIdentity !== identity || !Array.isArray(header.files))
+  if (header.configIdentity !== identity || !Array.isArray(header.files))
     throw new Error('Prepared SQL project identity changed.')
   const entries = [] as { hash: string; start: number; middle: number; end: number }[]
   let offset = end + 1
@@ -43,9 +55,9 @@ function openReader(bytes: Buffer, identity: string, header: Header): Reader {
       typeof hash !== 'string' ||
       !/^[a-f0-9]{64}$/u.test(hash) ||
       !Number.isSafeInteger(runtime) ||
-      runtime <= 0 ||
+      (header.output === 'declarations' ? runtime !== 0 : runtime <= 0) ||
       !Number.isSafeInteger(types) ||
-      types <= 0
+      (header.output === 'runtime' ? types !== 0 : types <= 0)
     )
       throw new Error('Invalid prepared SQL index.')
     const start = offset
@@ -64,6 +76,8 @@ function openReader(bytes: Buffer, identity: string, header: Header): Reader {
     verify: lookup,
     read(index, content, declarations) {
       const { start, middle, end } = lookup(index, content)
+      if (declarations ? middle === end : start === middle)
+        throw new Error('Requested output is absent from this SQL artifact.')
       return declarations ? bytes.toString('utf8', middle, end) : bytes.toString('utf8', start, middle)
     },
   }
@@ -135,12 +149,16 @@ async function validatePrepared(project: QueryProject, bytes: Buffer) {
   return snapshot
 }
 
-function appendEntry(root: string, s: QueryAnalysis, chunks: Buffer[]): Entry {
-  const runtime = storedModules.get(s) ?? Buffer.from(s.moduleText)
-  const types = storedDeclarations.get(s) ?? (s.declarationText && Buffer.from(s.declarationText))
-  if (!types) throw new Error('SQL analysis has no declarations.')
-  chunks.push(runtime, types)
-  return [portablePath(root, s.source), s.sourceSha256, runtime.length, types.length]
+function appendEntry(root: string, s: QueryAnalysis, chunks: Buffer[], output: PreparedOutput = 'both'): Entry {
+  const runtime = output === 'declarations' ? undefined : (storedModules.get(s) ?? Buffer.from(s.moduleText))
+  const types =
+    output === 'runtime'
+      ? undefined
+      : (storedDeclarations.get(s) ?? (s.declarationText && Buffer.from(s.declarationText)))
+  if (output !== 'runtime' && !types) throw new Error('SQL analysis has no declarations.')
+  if (runtime) chunks.push(runtime)
+  if (types) chunks.push(types)
+  return [portablePath(root, s.source), s.sourceSha256, runtime?.length ?? 0, types?.length ?? 0]
 }
 
 // Refresh only a private cache, never a caller-supplied immutable artifact.
@@ -157,6 +175,7 @@ export async function refreshPrepared(
   } catch {
     return
   }
+  if (existing.header.version !== 2) return
   const { bytes } = existing
   const paths = await inventoryAt(project, 'start')
   const changed = new Set<string>()

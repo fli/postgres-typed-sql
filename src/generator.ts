@@ -1923,21 +1923,22 @@ async function generateCached(
   collect: boolean,
   check?: boolean,
   existing?: QueryProject,
-  expected?: import('./revisions.js').AnalysisRevision
+  expected?: import('./revisions.js').AnalysisRevision,
+  compiled?: { analysis: import('./project-facts.js').ProjectAnalysis; catalog: string }
 ): Promise<GenerateTypedSqlResult> {
   const project = existing ?? (await openGenerationProject(config))
   try {
     const manifest =
       config.cache && cacheSlot(config.cache.directory, project.configIdentity, project.configIdentity, 'outputs')
-    if (manifest && !collect) {
+    if (manifest && !collect && !compiled) {
       const saved = await manifest.read()
       if (saved) {
         const hit = await matchOutputs(saved, config, project, expected)
         if (hit) return hit
       }
     }
-    const catalog = await project.catalog()
-    const snapshot = await project.analyzeProject()
+    const catalog = compiled?.catalog ?? (await project.catalog())
+    const snapshot = compiled?.analysis ?? (await project.analyzeProject())
     if (
       expected &&
       (snapshot.statements.length !== expected.sources.length ||
@@ -2030,12 +2031,13 @@ export async function generateSession(
   config: ResolvedPostgresTypedSqlConfig,
   delta: readonly QueryAnalysis[] | undefined,
   expected: import('./revisions.js').AnalysisRevision,
-  check?: boolean
+  check?: boolean,
+  compiled?: { analysis: import('./project-facts.js').ProjectAnalysis; catalog: string }
 ) {
   if (generationInProgress) throw new Error('Concurrent generation in one process is not supported.')
   generationInProgress = true
   try {
-    if (!delta) return (await generateCached(config, false, check, project, expected)).writtenFiles
+    if (!delta) return (await generateCached(config, false, check, project, expected, compiled)).writtenFiles
     // The preceding successful full transaction established the inventory and
     // unique output destinations. Structural changes require a full transaction.
     if (!delta.length) return []

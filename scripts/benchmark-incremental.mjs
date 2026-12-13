@@ -48,7 +48,12 @@ try {
     cores: cpus().length,
     nativeReader: !!process.env.POSTGRES_TYPED_SQL_READER,
   })
-  await writeFile(config, "export default {schema:'schema.sql',cache:{deterministic:true,schema:true}}")
+  const workers = Number(process.env.WORKERS ?? 1)
+  assert([1, 2, 3, 4].includes(workers))
+  await writeFile(
+    config,
+    `export default {schema:'schema.sql',cache:{deterministic:true,schema:true,workers:${workers}}}`
+  )
   await writeFile(join(root, 'schema.sql'), 'create table widget(id bigint primary key, name text not null)')
   for (let i = 0; i < count; i++) await writeFile(join(root, 'lookup' + i + '.typed.sql'), sql)
   const open = async (cold) => {
@@ -89,8 +94,8 @@ try {
     const verified = await run('check', 3, () => session.generate({ check: true }))
     assert.deepEqual(verified, [])
     const established = session.metrics
-    const edit = async (i) => {
-      const content = sql + '\n-- edit ' + i
+    const edit = (query) => async (i) => {
+      const content = query(i)
       await writeFile(path, content)
       const next = await session.update({ changed: [path] })
       assert.equal(session.lastReuse.misses, 1)
@@ -98,8 +103,19 @@ try {
       assert.throws(() => next.declarations(path, sql))
       assert.equal((await session.generate()).length, 1)
     }
-    await run('edit-and-write', samples, edit)
-    assert.equal(session.metrics.analyzedStatements, samples)
+    const variants = {
+      comment: (i) => sql + '\n-- edit ' + i,
+      column: (i) => `select id, name, id as extra${i} from widget where id=:id`,
+      join: (i) => `select a.id, b.name as related${i} from widget a left join widget b on a.id=b.id where a.id=:id`,
+      parameter: (i) => `select id, name from widget where id=:key${i}`,
+      nested: (i) =>
+        `select a.id,(select b.name from widget b where b.id=a.id) as nested${i} from widget a where a.id=:id`,
+    }
+    for (const [name, query] of Object.entries(variants)) await run('edit-' + name, samples, edit(query))
+    assert.equal(
+      session.metrics.analyzedStatements - established.analyzedStatements,
+      samples * Object.keys(variants).length
+    )
     assert.equal(session.metrics.catalogBuilds, established.catalogBuilds)
     assert.equal(session.metrics.inventoryScans, established.inventoryScans)
     assert.equal((await session.generate()).length, 0)

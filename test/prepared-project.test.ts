@@ -6,7 +6,14 @@ import test, { type TestContext } from 'node:test'
 
 import { generateTypedSql } from '../src/generator.js'
 import { resolveConfig } from '../src/config.js'
-import { openQueryProject, openPreparedProject } from '../src/project.js'
+import {
+  compileProject,
+  openImmutableProject,
+  openBuildSession,
+  SqlBuildProject,
+  openQueryProject,
+  openPreparedProject,
+} from '../src/project.js'
 import { diagnosticRange, sqlMappings } from '../src/mapper-spans.js'
 
 async function fixture(t: TestContext) {
@@ -28,6 +35,61 @@ async function fixture(t: TestContext) {
   t.after(() => rm(root, { force: true, recursive: true }))
   return { root, schema, config, source, other, sql, directory, artifact }
 }
+
+test('one compilation supplies checked generation and immutable consumers without reopening inputs', async (t) => {
+  const f = await fixture(t)
+  const result = await compileProject(f.config, {
+    outputs: {
+      analysis: true,
+      catalog: true,
+      prepared: true,
+      runtime: true,
+      declarations: true,
+      provenance: true,
+      generate: true,
+    },
+  })
+  assert.equal(result.metrics.databaseStarts, 1)
+  assert.equal(result.metrics.analyzedStatements, 2)
+  assert.equal(result.metrics.catalogBuilds, 1)
+  assert.equal(result.provenance?.inputs, result.analysis?.inputs)
+  assert.equal(result.writtenFiles?.length, 3)
+  assert.ok(result.catalog)
+  const runtime = result.runtime!(f.source, f.sql)
+  const types = result.declarations!(f.source, f.sql)
+  assert.equal(await readFile(f.source.replace(/\.typed\.sql$/u, '.typed-sql.ts'), 'utf8'), runtime)
+  const full = await result.prepared!.write(f.artifact)
+  const check = await compileProject(f.config, { outputs: { generate: 'check', prepared: 'declarations' } })
+  assert.equal(check.revision, result.revision)
+  assert.deepEqual(check.writtenFiles, [])
+  assert.equal(check.metrics.databaseStarts, 0)
+  const receipt = await check.prepared!.write(f.artifact + '.types')
+  const thin = await compileProject(f.config, { outputs: { prepared: 'runtime' } })
+  const runtimeFile = await thin.prepared!.write(f.artifact + '.runtime')
+  for (const partial of [receipt, runtimeFile])
+    assert.ok((await stat(partial.file)).size < (await stat(full.file)).size)
+  await rm(f.config)
+  await rm(f.schema)
+  await rm(f.other)
+  const declarations = await openImmutableProject(f.root, { ...receipt, configIdentity: result.configIdentity })
+  assert.equal(declarations.declarations(f.source, f.sql), types)
+  assert.throws(() => declarations.compile(f.source, f.sql), /absent/u)
+  assert.throws(() => thin.prepared!.declarations(f.source, f.sql), /absent/u)
+  const immutable = {
+    ...runtimeFile,
+    rootDir: f.root,
+    configIdentity: result.configIdentity,
+    file: 'cached.pts.runtime',
+  }
+  const project = new SqlBuildProject({ immutable })
+  t.after(() => project.close())
+  assert.equal(await project.compile(f.source, f.sql), runtime)
+  assert.deepEqual(project.watchedFiles, [runtimeFile.file])
+  await assert.rejects(project.compile(f.source, f.sql + ' '), /does not match/u)
+  await assert.rejects(openBuildSession({ immutable: { ...immutable, sha256: '0'.repeat(64) } }), /digest mismatch/u)
+  await assert.rejects(openBuildSession({ immutable: { ...immutable, configIdentity: '0'.repeat(64) } }), /identity/u)
+  await assert.rejects(openBuildSession({ immutable, config: f.config } as never), /cannot be combined/u)
+})
 
 test('cache options require explicit deterministic analysis', () => {
   for (const cache of [

@@ -4,7 +4,7 @@ import { digest, portablePath, publish } from './artifact-io.js'
 import { encodeLeaf, decodeLeaf } from './analysis-index.js'
 import { createPrepared } from './prepared-project.js'
 import { mapInBatches } from './verify-inputs.js'
-import type { PreparedFile, QueryAnalysis } from './project-facts.js'
+import type { PreparedFile, PreparedOutput, QueryAnalysis } from './project-facts.js'
 
 export interface AnalysisRevision {
   readonly revision: string
@@ -15,7 +15,7 @@ export interface AnalysisRevision {
   compile(absolutePath: string, content: string): string
   declarations(absolutePath: string, content: string): string
   /** Export a portable pack, including the complete inventory. */
-  write(file: string): Promise<PreparedFile>
+  write(file: string, output?: PreparedOutput): Promise<PreparedFile>
   /** Publish immutable nodes first, then the root. Retain the digest separately. */
   archive(directory: string, options?: { appendOnly?: boolean }): Promise<string>
 }
@@ -115,12 +115,16 @@ export function revise(
       if (!value) throw new Error('Missing SQL declarations.')
       return value
     },
-    async write(file: string) {
-      const { prepared } = await createPrepared({
-        configIdentity: identity,
-        rootDir: root,
-        statements: snapshot.sources.map((source) => lookup(source)),
-      })
+    async write(file: string, output?: PreparedOutput) {
+      const { prepared } = await createPrepared(
+        {
+          configIdentity: identity,
+          rootDir: root,
+          statements: snapshot.sources.map((source) => lookup(source)),
+        },
+        undefined,
+        output
+      )
       return prepared.write(file)
     },
     async archive(directory: string, options?: { appendOnly?: boolean }) {

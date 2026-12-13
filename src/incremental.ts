@@ -7,6 +7,8 @@ import {
   type ProjectMetrics,
   type ProjectSignal,
 } from './query-project.js'
+import { digest } from './artifact-io.js'
+import type { QueryAnalysis } from './project-facts.js'
 import { sourceHashes } from './project-files.js'
 import { revise, type AnalysisRevision } from './revisions.js'
 
@@ -25,6 +27,8 @@ export interface IncrementalProject {
   /** Independent validation, including after uncertain or dropped events. */
   refresh(): Promise<AnalysisRevision>
   generate(options?: { check?: boolean }): Promise<readonly string[]>
+  /** Analyze an unsaved buffer without changing the published revision. */
+  transform(path: string, content: string, revision?: string): Promise<QueryAnalysis>
   prewarm(): Promise<void>
   close(): Promise<void>
 }
@@ -121,13 +125,13 @@ export async function openIncrementalProject(configPath: string, options: Option
       throw error
     }
   }
-  function enqueue<T>(run: () => Promise<T>) {
+  function enqueue<T>(run: () => Promise<T>, invalidate = true) {
     if (closed) return Promise.reject(new Error('Incremental project is closed.'))
     const task = queue.then(run)
     queue = task.then(
       () => undefined,
       () => {
-        uncertain = true
+        if (invalidate) uncertain = true
       }
     )
     return task
@@ -159,7 +163,9 @@ export async function openIncrementalProject(configPath: string, options: Option
         throw new Error('Changed SQL path is outside the project inventory.')
       if (hints?.removed?.some((p) => inventory.has(p))) throw new Error('Removed SQL path still exists.')
     }
-    const fresh = changed.length ? await currentServices().changes(changed) : []
+    // With a complete change list the caller owns configuration invalidation.
+    // Strict and watcher-only requests still verify every input at both boundaries.
+    const fresh = changed.length ? await currentServices().changes(changed, hints !== undefined && !options.watch) : []
     const hashes = await sourceHashes(changed)
     if (fresh.length !== changed.length || fresh.some((q) => q.sourceSha256 !== hashes.get(q.source)))
       throw new Error('SQL changed during incremental analysis.')
@@ -202,6 +208,17 @@ export async function openIncrementalProject(configPath: string, options: Option
       return enqueue(() => sync(copy))
     },
     refresh: () => enqueue(reload),
+    transform(path, content, revision) {
+      return enqueue(async () => {
+        const snapshot = tree.snapshot
+        if (revision !== undefined && revision !== snapshot.revision) throw new Error('SQL revision changed.')
+        const saved = snapshot.analysis(path)
+        if (digest(content) === saved.sourceSha256) return saved
+        const query = await project.analyze(path, content)
+        // Never publish or mutate a saved revision while serving overlays.
+        return query
+      }, false)
+    },
     prewarm: () => enqueue(() => project.prewarm()),
     generate(params = {}) {
       return enqueue(async () => {

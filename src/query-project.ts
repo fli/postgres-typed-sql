@@ -81,7 +81,7 @@ export interface QueryProject {
 export const incrementalServices = new WeakMap<
   QueryProject,
   {
-    changes(paths: readonly string[]): Promise<QueryAnalysis[]>
+    changes(paths: readonly string[], authoritative?: boolean): Promise<QueryAnalysis[]>
     config: ResolvedPostgresTypedSqlConfig
   }
 >()
@@ -292,10 +292,10 @@ async function startProject(
             | { sourcePath: string; content: string }
             | { previousSnapshotId?: number }
             | { paths: readonly string[] },
-          boundary?: ScanBoundary
+          boundary?: ScanBoundary | 'authoritative'
         ): Promise<unknown> => {
           if (closed) throw new Error('SQL analysis project is closed.')
-          if (boundary !== 'end') await verify()
+          if (boundary !== 'end' && boundary !== 'authoritative') await verify()
           if (closed) throw new Error('SQL analysis project is closed.')
           metrics.workerRequests++
           const id = nextId++
@@ -308,7 +308,7 @@ async function startProject(
               }
             })
           })
-          if (boundary !== 'start') await verify()
+          if (boundary !== 'start' && boundary !== 'authoritative') await verify()
           if (closed) throw new Error('SQL analysis project is closed.')
           return value
         }
@@ -583,8 +583,12 @@ async function startProject(
           deepFreeze(resolved)
           incrementalServices.set(project, {
             config: resolved,
-            async changes(paths) {
-              const { statements, reused } = (await request('changes', { paths })) as {
+            async changes(paths, authoritative) {
+              const { statements, reused } = (await request(
+                'changes',
+                { paths },
+                authoritative ? 'authoritative' : undefined
+              )) as {
                 statements: QueryAnalysis[]
                 reused: number
               }
