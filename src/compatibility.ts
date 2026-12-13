@@ -23,6 +23,8 @@ const bootstrap = new Set([
   'native-engine.js',
   'supported-extensions.js',
   'schema-blocks.js',
+  'schema-image.js',
+  'schema-update.js',
 ])
 const renderers = new Set(['runtime-render.js', 'declaration-render.js', 'catalog-generator.js'])
 

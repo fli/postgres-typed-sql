@@ -87,11 +87,27 @@ and zero database starts.
 The revision experiment adds six varied queries to the requested number of ordinary
 lookups. It tests transitive JSONB projections, batched edits, moves and removals,
 a truncated journal, additional tables and columns, changed enums and domains, overload
-resolution, leading comments and restoring earlier revisions. After each scenario it
+resolution, a new user cast, leading comments and restoring earlier revisions. It uses
+`cache.schema: 'incremental'` with restartable schema inputs. After each scenario it
 moves the cache aside, builds the same inputs again and compares all analysis fields,
 the generated catalog and the revision digest. The reported compilation time includes
 opening and closing a fresh worker. It excludes the clean reference build and comparison.
 The separate batch measurement includes the rename and removal on disk.
+
+## Large query edits
+
+```sh
+node scripts/experiments/benchmark-query-edits.mjs 7 180
+```
+
+The arguments select the number of samples and the number of correlated scalar
+subqueries in a generated report. The script times saving the edited file, updating
+the project and committing the generated module. It reports parameter renames, page
+size changes and predicate edits separately. The first two must perform zero new
+statement analyses. Each changed predicate requires a new analysis. After each group,
+the script compares the final statement, including runtime and declaration text, with
+a separate worker starting from an empty cache. Database startup and that reference
+comparison are outside the edit timings.
 
 ## Profile a real project
 

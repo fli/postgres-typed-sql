@@ -1634,14 +1634,20 @@ async function resolveSource(input: QuerySource): Promise<ResolvedTypedSql> {
 
 // Batching may change the order of catalog reads. Only deterministic projects
 // promise that analyzing one statement cannot affect any other statement.
+// The output of the parameter compiler is the input PostgreSQL actually sees.
+// Reuse it only together with the directives checked by the generator.
+export function compileStatementInput(config: ResolvedPostgresTypedSqlConfig, sourcePath: string, content: string) {
+  return compileTypedSql(parseTypedSqlConfig({ sourcePath, content, config }), config.naming.parameterProperties)
+}
+
 export async function analyzeIndependentSources(
   context: QuerySourceAnalyzerContext,
-  sources: readonly { sourcePath: string; content: string }[],
+  sources: readonly { sourcePath: string; content: string; compiled?: CompiledTypedSql }[],
   observe?: (index: number, cost: number) => void
 ): Promise<QueryAnalysis[]> {
   const { config, database, sharedProjections, projectionContents } = context
-  const compiled = sources.map((source) =>
-    compileTypedSql(parseTypedSqlConfig({ ...source, config }), config.naming.parameterProperties)
+  const compiled = sources.map(
+    (source) => source.compiled ?? compileStatementInput(config, source.sourcePath, source.content)
   )
   const projections = sharedProjections?.contracts
     ? []

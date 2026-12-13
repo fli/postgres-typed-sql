@@ -3,6 +3,7 @@ import { setTimeout } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { gunzip } from 'node:zlib'
 
+import { captureSchema, schemaFilesystem } from './schema-image.js'
 import { loadEmbedded } from './load-embedded.js'
 import { createNativeDatabase } from './native-engine.js'
 import { bindTypedSqlPostgresAnalyzer } from './analyzer-ir.js'
@@ -34,7 +35,10 @@ export interface CreateAnalysisDatabaseOptions {
   readonly readOnlyCheckpoints?: boolean
   /** Optional local, restartable database image. The caller binds it to all inputs. */
   readonly schemaCache?: readonly (
-    | { read(): Promise<Uint8Array | undefined>; write(data: Uint8Array): Promise<void> }
+    | {
+        read(): Promise<Uint8Array | { image: Uint8Array; tail: string } | undefined>
+        write(data: Uint8Array): Promise<void>
+      }
     | undefined
   )[]
 }
@@ -132,34 +136,61 @@ export async function createAnalysisDatabase(options: CreateAnalysisDatabaseOpti
   if (options.native) {
     return createNativeDatabase(options, options.native)
   }
-  if (options.schemaCache) {
-    for (let count = options.schemaFiles.length; count > 0; count--) {
-      const image = await options.schemaCache[count - 1]?.read()
-      if (!image) continue
-      try {
-        return await initializeDatabase(options, image, count)
-      } catch {
-        // An unusable image falls back to a shorter prefix or clean bootstrap.
-      }
+  // Compile immutable assets while the image is being read and verified.
+  async function checkpoint(count: number) {
+    for (; count > 0; count--) {
+      const saved = await options.schemaCache?.[count - 1]?.read()
+      if (saved) return { count, ...(saved instanceof Uint8Array ? { image: saved, tail: undefined } : saved) }
+    }
+    const archive = await readFile(new URL('./vendor/pgdata.tar.gz', import.meta.url))
+    return { count: 0, archive, loadDataDir: await preloadDataDir(archive) }
+  }
+  const [assets, embedded, initial] = await Promise.all([
+    loadPGliteAssets(),
+    loadEmbedded(),
+    checkpoint(options.schemaCache ? options.schemaFiles.length : 0),
+  ])
+  let source = initial
+  while ('image' in source) {
+    try {
+      return await initializeDatabase(
+        options,
+        assets,
+        embedded,
+        { fs: schemaFilesystem(source.image) },
+        source.count,
+        source.tail
+      )
+    } catch {
+      // An unusable image falls back to a shorter prefix or clean bootstrap.
+      source = await checkpoint(source.count - 1)
     }
   }
-  return initializeDatabase(options, await readFile(new URL('./vendor/pgdata.tar.gz', import.meta.url)), 0)
+  return initializeDatabase(
+    options,
+    assets,
+    embedded,
+    {
+      loadDataDir: source.loadDataDir ?? new Blob([source.archive], { type: 'application/gzip' }),
+    },
+    0
+  )
 }
 
 async function initializeDatabase(
   options: CreateAnalysisDatabaseOptions,
-  archive: Uint8Array,
-  restore: number
+  assets: Awaited<ReturnType<typeof loadPGliteAssets>>,
+  { PGlite, extensionRegistry }: Awaited<ReturnType<typeof loadEmbedded>>,
+  data:
+    | { fs: ReturnType<typeof schemaFilesystem> }
+    | { loadDataDir: NonNullable<Awaited<ReturnType<typeof preloadDataDir>>> | Blob },
+  restore: number,
+  tail?: string
 ): Promise<AnalysisDatabase> {
-  const [loadDataDir, assets, { PGlite, extensionRegistry }] = await Promise.all([
-    restore ? new Blob([archive], { type: 'application/x-tar' }) : preloadDataDir(archive),
-    loadPGliteAssets(),
-    loadEmbedded(),
-  ])
   const pg = new PGlite({
     ...assets,
     extensions: extensionRegistry,
-    loadDataDir: loadDataDir ?? new Blob([archive], { type: 'application/gzip' }),
+    ...data,
   })
   try {
     await pg.waitReady
@@ -175,17 +206,23 @@ async function initializeDatabase(
       }
     }
     for (const [index, schemaFile] of options.schemaFiles.entries()) {
-      if (index < restore) continue
-      const contents = options.readSchemaFile
-        ? await options.readSchemaFile(schemaFile)
-        : await readFile(schemaFile, 'utf8')
+      const resume = tail !== undefined && index === restore - 1
+      if (index < restore && !resume) continue
+      const contents = resume
+        ? tail
+        : options.readSchemaFile
+          ? await options.readSchemaFile(schemaFile)
+          : await readFile(schemaFile, 'utf8')
       await pg.exec(executableSchema(contents, schemaFile))
       await pg.exec('reset all')
       const slot = options.schemaCache?.[index]
       if (slot && !options.readOnlyCheckpoints) {
         await pg.exec('checkpoint')
-        const dump = await pg.dumpDataDir('none')
-        await slot.write(Buffer.from(await dump.arrayBuffer()))
+        try {
+          await slot.write(captureSchema(pg.Module.FS))
+        } catch {
+          // Unsupported filesystem entries or a full cache cannot prevent compilation.
+        }
       }
     }
     const versionResult = await pg.query<{ server_version_num: number }>(

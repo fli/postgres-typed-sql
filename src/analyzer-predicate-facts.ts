@@ -89,7 +89,9 @@ export function mergePredicateFacts(left: PredicateFacts, right: PredicateFacts)
   }
   const merged = new Map(left)
   for (const [query, rightKeys] of right) {
-    merged.set(query, normalizePredicateKeys(new Set([...(merged.get(query) ?? []), ...rightKeys])))
+    const keys = new Set(merged.get(query))
+    for (const key of rightKeys) keys.add(key)
+    merged.set(query, normalizePredicateKeys(keys))
   }
   return merged
 }
@@ -120,23 +122,28 @@ function literalAndExcludedVarFacts(
 
 function normalizePredicateKeys(keys: Set<PredicateFactKey>): ReadonlySet<PredicateFactKey> {
   const groups: Set<string>[] = []
+  const variables = new Set<string>()
   for (const key of keys) {
-    if (!key.startsWith('var_equal:')) continue
+    if (!key.startsWith('var_equal:')) {
+      const variable = literalFactVarKey(key)
+      if (variable !== null) variables.add(variable)
+      continue
+    }
     const pair = JSON.parse(key.slice('var_equal:'.length)) as string[]
     const overlapping = groups.filter((group) => pair.some((member) => group.has(member)))
     const combined = new Set([...pair, ...overlapping.flatMap((group) => [...group])])
     for (const group of overlapping) groups.splice(groups.indexOf(group), 1)
     groups.push(combined)
   }
-  const variables = new Set([...keys].map(literalFactVarKey).filter((key): key is string => key !== null))
   for (const group of groups) {
     const labels = [...group].flatMap((variable) => literalVarFacts(keys, variable))
     const excluded = [...group].flatMap((variable) => excludedVarFacts(keys, variable))
+    const nonNull = [...group].some((member) => keys.has(nonNullVarFactKey(member)))
     for (const variable of group) {
       variables.add(variable)
       for (const candidates of labels) keys.add(literalVarFactKey(variable, candidates))
       if (excluded.length > 0) keys.add(excludedVarFactKey(variable, excluded))
-      if ([...group].some((member) => keys.has(nonNullVarFactKey(member)))) keys.add(nonNullVarFactKey(variable))
+      if (nonNull) keys.add(nonNullVarFactKey(variable))
       for (const other of group) if (variable !== other) keys.add(equalVarsFactKey(variable, other))
     }
   }

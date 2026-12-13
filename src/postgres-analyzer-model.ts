@@ -44,6 +44,8 @@ export interface PgAnalyzerQuery {
   readonly limitCount?: PgAnalyzerExpr | null
   readonly limitOffset?: PgAnalyzerExpr | null
   readonly limitWithTies?: boolean
+  readonly limitLocation?: number
+  readonly offsetLocation?: number
   readonly returningList?: readonly PgAnalyzerTarget[]
   readonly resultRelation?: number
   readonly rtable?: readonly PgAnalyzerRte[]

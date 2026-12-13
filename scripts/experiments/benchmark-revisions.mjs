@@ -51,7 +51,7 @@ try {
   await writeFile(
     config,
     `export default {
-    schema:'schema.sql', extensions:['pg_trgm'], cache:{deterministic:true,directory:'cache'},
+    schema:'schema.sql', extensions:['pg_trgm'], cache:{deterministic:true,directory:'cache',schema:'incremental'},
     jsonbFunctionContracts:[
       {schema:'public',name:'inner_data',argumentTypes:[],returns:{projection:'inner.typed.sql'}},
       {schema:'public',name:'outer_data',argumentTypes:[],returns:{projection:'middle.typed.sql'}}
@@ -104,15 +104,20 @@ try {
   await compare('damaged-journal', 0)
   await writeFile(query, simple)
   assert.equal(await compare('restore-query', 0), initial)
+  const extra = base + '\ncreate table public.unreferenced_items(id integer);'
   for (const [name, sql, misses] of [
-    ['append-table', base + '\ncreate table public.unreferenced_items(id integer);', 0],
-    ['add-column', base + 'alter table widget add column name text;', 6],
-    ['change-enum', base.replace("'happy','sad'", "'happy','sad','curious'")],
-    ['change-domain', base.replace('as integer;', 'as bigint;')],
+    ['append-table', extra, 0],
+    ['append-two-more', extra + '\ncreate table public.labels(id int); create table public.invoices(id int);', 0],
+    ['add-column', base + 'alter table widget add column name text;', 1],
+    // Adding an enum label also shifts object identifiers for three functions.
+    ['change-enum', base.replace("'happy','sad'", "'happy','sad','curious'"), 4],
+    ['change-domain', base.replace('as integer;', 'as bigint;'), 1],
     [
       'new-overload',
       base + 'create function public.describe_widget(integer) returns text language sql as $$select $1::text$$;',
+      1,
     ],
+    ['new-cast', base + 'create cast (mood as text) with inout as assignment;', 1],
     ['schema-comment', '-- dump\n' + base, 0],
   ]) {
     await writeFile(schema, sql)

@@ -175,9 +175,11 @@ test('extension and projection schemas reuse a safe append and invalidate change
   const overload = await run(
     base + " create function public.read_json(integer) returns text language sql as $$select 'x'::text$$;"
   )
-  assert.equal(overload.misses, 2)
+  // The scalar read has no path to the function. Its JSONB caller still reanalyzes.
+  assert.equal(overload.misses, 1)
+  assert.deepEqual(overload.statements, first.statements)
   const column = await run(base + ' alter table widget add column title text;')
-  assert.equal(column.misses, 1)
+  assert.equal(column.misses, 0)
   assert.deepEqual(column.statements, first.statements)
 })
 
