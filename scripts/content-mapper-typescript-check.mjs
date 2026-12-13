@@ -5,10 +5,10 @@ import { spawn } from 'node:child_process'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { typescriptVersion } from 'tsrs'
 
-export async function verifyMapperLanguageServer({ root, typescriptPackage }) {
+export async function verifyMapperLanguageServer({ root, workspace, tsrs }) {
   await mkdir(root, { recursive: true })
-  const getExePath = (await import(pathToFileURL(resolve(typescriptPackage, 'lib/getExePath.js')).href)).default
   const uri = (file) => pathToFileURL(resolve(root, file)).href
   const sql = 'select id from widget where id = :id'
   const caller = `import run from './find.typed.sql'
@@ -32,7 +32,7 @@ void value
   )
   await writeFile(resolve(root, 'find.typed.sql'), sql)
   await writeFile(resolve(root, 'caller.mts'), caller)
-  const child = spawn(getExePath(), ['--lsp', '--stdio'], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] })
+  const child = spawn(process.execPath, [tsrs, '--lsp', '--stdio'], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] })
   let buffer = Buffer.alloc(0)
   let nextId = 0
   let stderr = ''
@@ -82,11 +82,12 @@ void value
   try {
     const initialized = await request('initialize', {
       processId: process.pid,
-      rootUri: pathToFileURL(root).href,
+      // The trusted workspace includes the consumer's installed mapper in node_modules.
+      rootUri: pathToFileURL(workspace).href,
       capabilities: { textDocument: { diagnostic: { dynamicRegistration: true } }, workspace: { configuration: true } },
       initializationOptions: { runExternalCode: true, disablePushDiagnostics: true },
     })
-    assert.equal(initialized.serverInfo.version, '7.1.0-beta')
+    assert.equal(initialized.serverInfo.version, typescriptVersion)
     notify('initialized', {})
     notify('textDocument/didOpen', {
       textDocument: { uri: uri('find.typed.sql'), languageId: 'sql', version: 1, text: sql },
@@ -125,7 +126,7 @@ void value
   }
 }
 
-export async function verifyMapperWatch({ root, typescriptPackage }) {
+export async function verifyMapperWatch({ root, tsrs }) {
   const settings = resolve(root, 'settings')
   await mkdir(settings, { recursive: true })
   const schema = (primary) => `create table widget (id integer ${primary ? 'primary key' : ''}, display_name text);`
@@ -175,10 +176,9 @@ if (result) void result.displayName
       ],
     })
   )
-  const getExePath = (await import(pathToFileURL(resolve(typescriptPackage, 'lib/getExePath.js')).href)).default
   const child = spawn(
-    getExePath(),
-    ['--watch', '--preserveWatchOutput', '--runExternalCode', '--pretty', 'false', '-p', 'tsconfig.json'],
+    process.execPath,
+    [tsrs, '--watch', '--preserveWatchOutput', '--runExternalCode', '--pretty', 'false', '-p', 'tsconfig.json'],
     { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] }
   )
   let output = ''

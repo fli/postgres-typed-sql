@@ -50,7 +50,8 @@ import { resolveJsonbContracts } from './jsonb-contracts.js'
 import { isJsonPlanSupported } from './json-values.js'
 import type { PgJsonPlan } from './value-types.js'
 import { compileNamedParameters, parseTypedSqlSource } from './sql-source.js'
-import type { QueryAnalysis, QueryDescriptor } from './project-facts.js'
+import { openGenerationProject } from './query-project.js'
+import type { QueryAnalysis, QueryDescriptor, ProjectReuse } from './project-facts.js'
 import type { TypedSqlResultKind } from './runtime.js'
 import {
   assertTypeScriptBindingIdentifier,
@@ -62,6 +63,7 @@ import {
   type TypeScriptBinding,
 } from './typescript-names.js'
 
+export const analysisBatchSize = 64
 let generationInProgress = false
 const typedSqlSourceSuffix = '.typed.sql'
 const typedSqlOutputSuffix = '.typed-sql.ts'
@@ -138,6 +140,7 @@ type TypedSqlCommand = 'delete' | 'insert' | 'merge' | 'select' | 'unknown' | 'u
 type TypedSqlAccess = 'read' | 'write'
 
 interface ResolvedTypedSql {
+  readonly projections: readonly string[]
   readonly access: TypedSqlAccess
   readonly accessEvidence: TypedSqlAccessEvidence
   readonly parameterAnalysis: readonly TypedSqlParameterAnalysis[]
@@ -857,17 +860,39 @@ function queryDescriptor(config: ResolvedTypedSql): QueryDescriptor {
   }
 }
 
+function renderTypes(config: ResolvedTypedSql): string {
+  const base = pascalCaseIdentifier(config.name)
+  return [
+    ...config.generatedTypeDeclarations,
+    renderInterface(`${base}Params`, config.parameters),
+    renderInterface(`${base}Row`, config.columns),
+  ].join('\n\n')
+}
+
+function renderDeclarations(config: ResolvedTypedSql, generator: ResolvedPostgresTypedSqlConfig): string {
+  const base = pascalCaseIdentifier(config.name)
+  const args = [`${base}Params`, `${base}Row`, quoteString(config.access), quoteString(config.resultKind)].join(', ')
+  const runtime = quoteString(generator.imports.runtime)
+  const scalars = config.scalarTypeImports.length
+    ? `import type { ${config.scalarTypeImports.join(', ')} } from ${quoteString(generator.imports.scalars)}\n\n`
+    : ''
+  // Derive the types from the configured factories so runtime facades work too.
+  return `${scalars}import type { createTypedSqlStatement, createTypedSqlExecutor } from ${runtime}
+
+${renderTypes(config)}
+
+export declare const ${config.name}: ReturnType<typeof createTypedSqlStatement<${args}>>
+declare const ${config.name}Executor: ReturnType<typeof createTypedSqlExecutor<${args}>>
+export default ${config.name}Executor
+`
+}
+
 function renderStatement(config: ResolvedTypedSql): string {
   const descriptor = queryDescriptor(config)
   const paramsName = `${pascalCaseIdentifier(config.name)}Params`
   const rowName = `${pascalCaseIdentifier(config.name)}Row`
   const parameterNames = descriptor.parameterNames.map(quoteString).join(', ')
-  const generatedTypeDeclarations =
-    config.generatedTypeDeclarations.length > 0 ? `${config.generatedTypeDeclarations.join('\n\n')}\n\n` : ''
-
-  return `${generatedTypeDeclarations}${renderInterface(paramsName, config.parameters)}
-
-${renderInterface(rowName, config.columns)}
+  return `${renderTypes(config)}
 
 export const ${config.name} = createTypedSqlStatement<
   ${paramsName},
@@ -956,6 +981,13 @@ type ResolvedProjectionContracts = Awaited<ReturnType<typeof resolveJsonbContrac
 
 interface SharedProjectionAnalysis {
   contracts?: ResolvedProjectionContracts
+  dependencies?: Map<number, Set<string>>
+}
+
+function canBatch(config: ResolvedPostgresTypedSqlConfig, queries: readonly CompiledTypedSql[]) {
+  return (
+    !!config.cache && queries.length <= analysisBatchSize && queries.reduce((n, c) => n + c.sql.length, 0) < 512 * 1024
+  )
 }
 
 async function resolveTypedSqlProjectionContracts(
@@ -963,7 +995,8 @@ async function resolveTypedSqlProjectionContracts(
   queries: readonly TypedSqlPostgresIr[],
   client: AnalysisDatabase,
   generatorConfig: ResolvedPostgresTypedSqlConfig,
-  projections: readonly CompiledTypedSql[]
+  projections: readonly CompiledTypedSql[],
+  dependencies: Map<number, Set<string>>
 ): Promise<ResolvedProjectionContracts> {
   const analyzedByPath = new Map(configs.map((config, index) => [config.sourcePath, queries[index]]))
   const missingProjections = projections.filter((config) => !analyzedByPath.has(config.sourcePath))
@@ -975,48 +1008,54 @@ async function resolveTypedSqlProjectionContracts(
           parameterNames: config.parameters.map((parameter) => parameter.name),
           sourceFile: config.sourceFile,
           sql: config.sql,
-        }))
+        })),
+        { batch: canBatch(generatorConfig, missingProjections) }
       )
     : undefined
   for (const [index, projection] of missingProjections.entries())
     analyzedByPath.set(projection.sourcePath, projectionResult?.queries[index])
-  return resolveJsonbContracts(client, generatorConfig.jsonbFunctionContracts, (path, contract) => {
-    const query = analyzedByPath.get(resolve(generatorConfig.rootDir, path))
-    if (!query?.resultColumns.length) throw new Error(`Cannot infer JSONB contract projection ${path}.`)
-    const fields = query.resultColumns.map((column, index): TypedSqlPostgresIrJsonField => {
-      const name = column.name ?? `column_${index + 1}`
-      const nested = column.jsonbFunctionOid ? contract(column.jsonbFunctionOid) : undefined
-      const isJson = resolveTypeScriptResultTypeForPostgresType(column).type === 'PgJson'
-      const value: TypedSqlPostgresIrJsonShape = nested ??
-        column.jsonShape ?? {
-          ...column,
-          kind: 'scalar',
-          ...(!postgresJsonValueMayBeStructured(column) &&
-          resolveTypeScriptResultTypeForPostgresType(column).type !== 'PgRawValue'
-            ? { sqlScalar: true as const }
-            : {}),
+  return resolveJsonbContracts(
+    client,
+    generatorConfig.jsonbFunctionContracts,
+    (path, contract) => {
+      const query = analyzedByPath.get(resolve(generatorConfig.rootDir, path))
+      if (!query?.resultColumns.length) throw new Error(`Cannot infer JSONB contract projection ${path}.`)
+      const fields = query.resultColumns.map((column, index): TypedSqlPostgresIrJsonField => {
+        const name = column.name ?? `column_${index + 1}`
+        const nested = column.jsonbFunctionOid ? contract(column.jsonbFunctionOid) : undefined
+        const isJson = resolveTypeScriptResultTypeForPostgresType(column).type === 'PgJson'
+        const value: TypedSqlPostgresIrJsonShape = nested ??
+          column.jsonShape ?? {
+            ...column,
+            kind: 'scalar',
+            ...(!postgresJsonValueMayBeStructured(column) &&
+            resolveTypeScriptResultTypeForPostgresType(column).type !== 'PgRawValue'
+              ? { sqlScalar: true as const }
+              : {}),
+          }
+        return {
+          name,
+          propertyName: propertyNameForNaming(name, generatorConfig.naming.resultColumns),
+          shape: isJson
+            ? {
+                kind: 'document',
+                value: safeJsonCodecShape(applyOpaqueJsonBarriers(value), generatorConfig.naming.structuredJsonFields),
+                nullability: column.nullability,
+              }
+            : value,
         }
-      return {
-        name,
-        propertyName: propertyNameForNaming(name, generatorConfig.naming.resultColumns),
-        shape: isJson
-          ? {
-              kind: 'document',
-              value: safeJsonCodecShape(applyOpaqueJsonBarriers(value), generatorConfig.naming.structuredJsonFields),
-              nullability: column.nullability,
-            }
-          : value,
-      }
-    })
-    return safeJsonCodecShape(
-      applyOpaqueJsonBarriers({
-        kind: 'object',
-        fields,
-        nullability: { kind: 'nonNull', basis: 'jsonb_contract_projection' },
-      }),
-      generatorConfig.naming.structuredJsonFields
-    )
-  })
+      })
+      return safeJsonCodecShape(
+        applyOpaqueJsonBarriers({
+          kind: 'object',
+          fields,
+          nullability: { kind: 'nonNull', basis: 'jsonb_contract_projection' },
+        }),
+        generatorConfig.naming.structuredJsonFields
+      )
+    },
+    dependencies
+  )
 }
 
 async function resolveTypedSqlWithAnalyzer(
@@ -1033,13 +1072,25 @@ async function resolveTypedSqlWithAnalyzer(
       parameterNames: config.parameters.map((parameter) => parameter.name),
       sourceFile: config.sourceFile,
       sql: config.sql,
-    }))
+    })),
+    { batch: canBatch(generatorConfig, configs) }
   )
 
+  const dependencies = sharedProjections?.dependencies ?? new Map<number, Set<string>>()
   const contracts =
     sharedProjections?.contracts ??
-    (await resolveTypedSqlProjectionContracts(configs, result.queries, client, generatorConfig, projections))
-  if (sharedProjections) sharedProjections.contracts = contracts
+    (await resolveTypedSqlProjectionContracts(
+      configs,
+      result.queries,
+      client,
+      generatorConfig,
+      projections,
+      dependencies
+    ))
+  if (sharedProjections) {
+    sharedProjections.contracts = contracts
+    sharedProjections.dependencies = dependencies
+  }
   const resolvedQueries: ResolvedTypedSql[] = []
   if (result.queries.length !== configs.length) {
     throw new Error('PostgreSQL analyzer returned an incomplete statement result.')
@@ -1227,6 +1278,13 @@ async function resolveTypedSqlWithAnalyzer(
     }
 
     resolvedQueries.push({
+      projections: [
+        ...new Set(
+          ir.resultColumns.flatMap((column) =>
+            column.jsonbFunctionOid ? [...(dependencies.get(column.jsonbFunctionOid) ?? [])] : []
+          )
+        ),
+      ],
       columns,
       access: config.access ?? inferredAccess,
       accessEvidence: publicAccessEvidence(ir.accessEvidence),
@@ -1254,7 +1312,7 @@ async function resolveTypedSqlWithAnalyzer(
 }
 
 async function findStaleGeneratedFiles(
-  configs: readonly ResolvedTypedSql[],
+  configs: readonly { outputPath: string }[],
   generatorConfig: ResolvedPostgresTypedSqlConfig
 ): Promise<readonly string[]> {
   const expectedOutputPaths = new Set(
@@ -1507,6 +1565,7 @@ async function commitGeneratedOutputs(
 }
 
 export interface GenerateTypedSqlResult {
+  readonly reuse?: ProjectReuse
   readonly generatedFiles: readonly string[]
   readonly removedFiles: number
   readonly statementCount: number
@@ -1545,6 +1604,7 @@ export async function generateTypedSql(
   try {
     const collectAnalysis = options.analysis === true
     const resolvedConfig = resolveConfig(config)
+    if (resolvedConfig.cache) return await generateCached(resolvedConfig, collectAnalysis)
     // Do not retain caller-owned arrays across asynchronous work.
     const include = [...resolvedConfig.include]
     const extensions = [...resolvedConfig.extensions]
@@ -1556,6 +1616,7 @@ export async function generateTypedSql(
       compileTypedSql(config, resolvedConfig.naming.parameterProperties)
     )
     database = await createAnalysisDatabase({
+      native: resolvedConfig.native,
       extensions,
       schemaFiles: resolvedConfig.schemaFiles,
       ...(collectAnalysis
@@ -1678,9 +1739,21 @@ export async function analyzeTypedSqlSources(
   return statements
 }
 
+type QuerySource = QuerySourceAnalyzerContext & { readonly sourcePath: string; readonly content: string }
+
 export async function analyzeTypedSqlSource(
-  input: QuerySourceAnalyzerContext & { readonly sourcePath: string; readonly content: string }
+  input: QuerySource & { readonly declarations?: boolean }
 ): Promise<QueryAnalysis> {
+  const statement = await resolveSource(input)
+  return queryAnalysis(statement, sha256(input.content), input.config, input.declarations)
+}
+
+export async function compileTypedSqlSource(input: QuerySource, declarations: boolean): Promise<string> {
+  const statement = await resolveSource(input)
+  return declarations ? renderDeclarations(statement, input.config) : renderTypedSql(statement, input.config)
+}
+
+async function resolveSource(input: QuerySource): Promise<ResolvedTypedSql> {
   const parsed = parseTypedSqlConfig(input)
   const compiled = compileTypedSql(parsed, input.config.naming.parameterProperties)
   const savedProjection = input.projectionContents?.get(input.sourcePath)
@@ -1700,14 +1773,119 @@ export async function analyzeTypedSqlSource(
     sharedProjections
   )
   if (!statement) throw new Error('PostgreSQL analyzer returned no statement.')
-  return {
-    source: input.sourcePath,
-    sourceSha256: sha256(input.content),
+  return statement
+}
+
+// Batching may change the order of catalog reads. Only deterministic projects
+// promise that analyzing one statement cannot affect any other statement.
+export async function analyzeIndependentSources(
+  context: QuerySourceAnalyzerContext,
+  sources: readonly { sourcePath: string; content: string }[]
+): Promise<QueryAnalysis[]> {
+  const { config, database, sharedProjections, projectionContents } = context
+  const compiled = sources.map((source) =>
+    compileTypedSql(parseTypedSqlConfig({ ...source, config }), config.naming.parameterProperties)
+  )
+  const projections = sharedProjections?.contracts
+    ? []
+    : (await readProjectionConfigs(config, [], projectionContents)).map((entry) =>
+        compileTypedSql(entry, config.naming.parameterProperties)
+      )
+  const resolved = await resolveTypedSqlWithAnalyzer(compiled, database, config, projections, sharedProjections)
+  return resolved.map((statement, index) => {
+    const source = sources[index]
+    if (!source || source.sourcePath !== statement.sourcePath) throw new Error('Mismatched SQL batch response.')
+    return queryAnalysis(statement, sha256(source.content), config, true)
+  })
+}
+
+export const statementProjections = new WeakMap<QueryAnalysis, readonly string[]>()
+
+function queryAnalysis(
+  statement: ResolvedTypedSql,
+  sourceSha256: string,
+  config: ResolvedPostgresTypedSqlConfig,
+  declarations = false
+): QueryAnalysis {
+  const analysis: QueryAnalysis = {
+    source: statement.sourcePath,
+    sourceSha256,
     exports: { statement: statement.name, executor: 'default', types: statement.typeExports },
     sqlSha256: sha256(statement.sql),
     descriptor: queryDescriptor(statement),
     accessEvidence: statement.accessEvidence,
     parameters: statement.parameterAnalysis,
-    moduleText: renderTypedSql(statement, input.config),
+    moduleText: renderTypedSql(statement, config),
+    ...(declarations ? { declarationText: renderDeclarations(statement, config) } : {}),
+  }
+  statementProjections.set(analysis, statement.projections)
+  return analysis
+}
+
+// Use the project worker for deterministic builds, including catalog and
+// input verification. Both generation paths commit through the same transaction.
+async function generateCached(
+  config: ResolvedPostgresTypedSqlConfig,
+  collect: boolean
+): Promise<GenerateTypedSqlResult> {
+  const project = await openGenerationProject(config)
+  try {
+    const catalog = await project.catalog()
+    const snapshot = await project.analyzeProject()
+    const ordered = snapshot.statements.toSorted((a, b) =>
+      relativePath(config, a.source).localeCompare(relativePath(config, b.source))
+    )
+    const modules = ordered.map((s) => ({ contents: s.moduleText, outputPath: generatedOutputPath(s.source) }))
+    const outputs = [{ contents: catalog, outputPath: config.typesOutput }, ...modules]
+    const stale = await findStaleGeneratedFiles(modules, config)
+    const hashes = new Map(snapshot.inputs.map((i) => [i.path, i.sha256]))
+    const hashFor = (path: string) => {
+      const hash = hashes.get(path)
+      if (!hash) throw new Error('Missing generation input: ' + path)
+      return hash
+    }
+    const paths = new Set([
+      ...ordered.map((s) => s.source),
+      ...jsonbContractProjectionPaths(config.jsonbFunctionContracts).map((p) => resolve(config.rootDir, p)),
+    ])
+    const inputs: TypedSqlAnalysisInput[] = [
+      ...config.schemaFiles.map((path) => ({ path, role: 'schema' as const, sha256: hashFor(path) })),
+      ...Array.from(paths, (path) => ({ path, role: 'sql' as const, sha256: hashFor(path) })),
+    ]
+    const identities = new Set(await Promise.all(inputs.map((i) => filesystemPathIdentity(i.path))))
+    for (const path of [...outputs.map((o) => o.outputPath), ...stale]) {
+      if (identities.has(await filesystemPathIdentity(path)))
+        throw new Error(`Generated output ${path} overlaps an analysis input.`)
+    }
+    const analysis: TypedSqlGenerationAnalysis = {
+      version: generationAnalysisVersion,
+      producer: snapshot.producer,
+      postgresVersionNum: snapshot.postgresVersionNum,
+      rootDir: config.rootDir,
+      include: snapshot.include,
+      extensions: snapshot.extensions,
+      inputs,
+      statements: ordered.map((s) => ({
+        source: s.source,
+        module: generatedOutputPath(s.source),
+        export: s.exports.statement,
+        sql: s.descriptor.text,
+        sqlSha256: s.sqlSha256,
+        access: s.descriptor.access,
+        accessEvidence: s.accessEvidence,
+        parameters: s.parameters,
+      })),
+    }
+    await project.verify(snapshot)
+    await commitGeneratedOutputs(outputs, stale)
+    return {
+      generatedFiles: modules.map((m) => m.outputPath),
+      removedFiles: stale.length,
+      statementCount: ordered.length,
+      reuse: project.lastReuse,
+      ...(collect ? { analysis } : {}),
+    }
+  } finally {
+    await project.close()
   }
 }

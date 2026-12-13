@@ -14,5 +14,6 @@ export class PGlite {
     readonly fields: readonly { readonly dataTypeID: number; readonly name: string }[]
     readonly rows: Row[]
   }>
+  dumpDataDir(compression: 'none'): Promise<Blob>
   close(): Promise<void>
 }

@@ -73,6 +73,221 @@ or close. Each call still reads every file and verifies paths, source hashes, an
 `compile()` and `analyze()` still analyze the supplied SQL. This option defaults to `false`
 and works independently of both reuse options above.
 
+## Reuse analysis across builds
+
+For deterministic projects, use Node.js 22.15 or newer and opt in through the SQL config.
+
+```js
+import { defineConfig } from 'postgres-typed-sql'
+
+export default defineConfig({
+  schema: './schema.sql',
+  include: ['./src'],
+  cache: { deterministic: true },
+})
+```
+
+Only enable this if the same inputs always produce the same result across fresh databases.
+SQL analysis and projections must be independent, side-effect free and insensitive to order.
+Catalog contents, search paths and settings affecting analysis must remain stable. Schema
+construction must also be repeatable. Avoid sequence-dependent checks, time-dependent defaults
+that affect analysis and untracked inputs. Declare additional input files through
+`configDependencies` when calling `openQueryProject`. Leave the cache off if these guarantees
+do not hold. Existing session-only reuse options do not enable persistence.
+
+The CLI, `generateTypedSql()`, the project API and direct imports can all reuse saved analysis.
+Project sessions also reuse the generated catalog. A direct import saves its result only when
+the text matches the file on disk. Unsaved editor buffers still get live analysis.
+
+Populating the cache adds work to the first generation. Keep persistence off for one-off
+generation jobs that discard all saved state. For repeated runs, measure the first build and
+subsequent builds separately. Schema images trade additional initial work and disk space for
+faster startup after an edit.
+
+The default cache is `node_modules/.cache/postgres-typed-sql` under the project root. Set
+`cache.directory` to a common absolute directory to share results between trusted checkouts.
+The cache keys include compiler and engine fingerprints, resolved settings and project-relative
+source paths. File-backed projects also include the configuration module and its dependencies.
+Programmatic generation uses the supplied settings and has its own cache identity. Individual
+entries include a content hash, so reverting a query can reuse its previous result.
+
+- An ordinary query edit refreshes only the changed entries. Prepared builds copy the unchanged
+  ranges from the previous artifact without sending those statements through the worker.
+- The generator records direct and transitive JSONB projection dependencies. Changing one
+  invalidates its readers. The complete prepared artifact must be refreshed.
+- Changes to the schema invalidate the catalog. Simple lookups on independent tables can
+  survive changes to other tables in a schema consisting only of supported scalar
+  `CREATE TABLE` declarations. More complex DDL, extensions and unrecognized queries use
+  the complete schema fingerprint. The new schema must still load successfully.
+- Changes to the compiler, engine or configuration invalidate incompatible entries.
+
+Use `project.lastReuse` or the `reuse` field returned by `generateTypedSql()` to inspect
+hits, misses and whether the worker has opened PostgreSQL. Saved statements avoid starting
+PostgreSQL when all required inputs, including any requested catalog, are already available.
+
+Set `cache.schema: true` to save embedded database images. For ordered schema files the
+compiler restores the longest matching checkpoint and applies the remaining files.
+It retains up to four checkpoints per schema sequence. Only enable this option if every
+checkpoint can survive a database restart without changing analysis. Temporary tables,
+session-local settings and unlogged data can break this assumption. Images consume additional
+disk space and add work to the initial build.
+
+Use a private, trusted cache directory. Its contents can include SQL, schema data and executable
+module text. Checksums detect accidental corruption. Anyone who can write the cache can also
+replace its checksums. Deleting the cache between runs forces a fresh analysis. To remove
+recognized entries written more than 30 days ago, run the following command when builds are idle.
+
+```sh
+npx postgres-typed-sql prune --older-than-days 30
+```
+
+### Prepare and consume a build artifact
+
+```sh
+npx postgres-typed-sql prepare --output .build/queries.pts
+```
+
+The command writes a packed file and prints a JSON receipt with the absolute file path,
+SHA-256 digest, statement count and reuse statistics. The same workflow is available in code.
+
+```js
+import { openQueryProject, openPreparedProject } from 'postgres-typed-sql/project'
+
+const project = await openQueryProject('./postgres-typed-sql.config.mjs')
+let receipt
+try {
+  const prepared = await project.prepare()
+  receipt = await prepared.write('.build/queries.pts')
+} finally {
+  await project.close()
+}
+
+// A separate process can receive the receipt from its trusted build coordinator.
+const saved = await openPreparedProject('./postgres-typed-sql.config.mjs', receipt)
+const executable = saved.compile(absoluteQueryPath, sourceText)
+const declarations = saved.declarations(absoluteQueryPath, sourceText)
+```
+
+To transfer an artifact, copy the file, supply the new `file` path and keep the SHA-256
+digest from the trusted producer. Keep the same relative layout, SQL, configuration,
+declared dependencies, package, engine and Node version. Use relative paths in the SQL
+configuration for portability. Native installations and external inputs can still depend
+on machine-specific paths and binaries.
+
+Opening verifies the digest, project identity, source inventory and bytes. Each lookup
+checks the absolute path in the receiving checkout and the supplied content. A prepared
+project is immutable and needs no close call. Rebuild after inputs change. The esbuild
+and Vite plugins and the Turbopack loader accept `{ config, prepared: { file, sha256 } }`.
+The adapter resolves the file relative to the SQL config and verifies it on opening.
+Omit `prepared` to compile live buffers.
+
+### Keep a compiler running
+
+For repeated builds on Unix, start the local compiler in a terminal. Choose a short socket
+path in a private directory. Both commands must use the same config and output paths.
+
+```sh
+npx postgres-typed-sql serve --socket .build/sql.sock --output .build/queries.pts
+```
+
+Run this command from another process whenever the build needs a fresh receipt.
+
+```sh
+npx postgres-typed-sql prepare --socket .build/sql.sock --output .build/queries.pts
+```
+
+The server serializes requests and reuses the worker, loaded schema and catalog. It refreshes
+the project when tracked configuration inputs change. Stop it with Ctrl+C and restart it
+after updating the package or Node. The client receives a receipt only after the output is
+published successfully.
+
+### Optional native implementations
+
+The default package uses the JavaScript reader and embedded PostgreSQL. There are no
+installation hooks. Run either build command explicitly from the consuming project on
+the target machine. Use only trusted local binaries and build tools.
+
+**Rust reader.** With a current Rust toolchain, build the Node-API addon outside the
+installed package and point the process that opens prepared files at it.
+
+```sh
+node node_modules/postgres-typed-sql/native/build.mjs reader .build/native
+export POSTGRES_TYPED_SQL_READER="$PWD/.build/native/pts_reader.node"
+```
+
+The reader checks the pack index, verifies source hashes and returns declarations and
+runtime modules in-process. Project and receipt validation stay in JavaScript. Unset
+`POSTGRES_TYPED_SQL_READER` to return to the portable reader.
+
+**Native PostgreSQL.** On macOS or Linux, install PostgreSQL 18.3 with its server headers,
+PGXS and a C compiler, then build the analyzer from the matching package sources.
+
+```sh
+pnpm add -D pg@8
+PG_CONFIG="$(command -v pg_config)" node node_modules/postgres-typed-sql/native/build.mjs postgres .build/native
+```
+
+Set the SQL config's `native` option using the executable and library paths from this
+installation. Use the actual filename printed by the build, which can end in `.dylib`
+or `.so`.
+
+```js
+export default {
+  schema: './schema.sql',
+  native: {
+    pgConfig: '/absolute/path/to/pg_config',
+    library: './.build/native/postgres_typed_sql_analyzer.so',
+  },
+  cache: { deterministic: true },
+}
+```
+
+The backend requires a non-root Unix user. It creates a disposable cluster with a private
+Unix socket and TCP disabled. It never connects to an existing application database.
+Only run trusted SQL and configuration. Analysis can execute database code with the
+permissions of the local user. Native mode supports statement reuse, but embedded
+schema images require the embedded backend. Remove `native` to switch back.
+
+### TypeScript content mapper
+
+The package uses `tsrs` for TypeScript 7.1 content mapping. To import `*.typed.sql` directly,
+add the mapper to `tsconfig.json`. This example reads declarations from a prepared artifact.
+
+```json
+{
+  "compilerOptions": { "noEmit": true },
+  "contentMappers": [
+    {
+      "package": "postgres-typed-sql",
+      "extensions": [".typed.sql"],
+      "options": {
+        "config": "./postgres-typed-sql.config.mjs",
+        "prepared": { "file": ".build/queries.pts", "sha256": "<digest from the receipt>" }
+      }
+    }
+  ]
+}
+```
+
+Install `tsrs` as a development dependency in the consuming project. Run the following command
+only in a trusted project because the mapper executes configuration code.
+
+```sh
+pnpm exec tsrs --project tsconfig.json --runExternalCode
+```
+
+Omit `prepared` for live editing so unsaved SQL buffers can be analyzed. Paths in mapper options
+are relative to the tsconfig file. For the [tsrs language server](https://github.com/oxc-project/tsrs/blob/main/docs/LSP.md#editor-setup),
+open a trusted workspace that includes the installed mapper in `node_modules`. In a monorepo
+with hoisted dependencies this may mean opening the repository root.
+Live sessions map unambiguous parameter and result names back to the SQL text for editor
+features. Prepared builds skip this work by default. Set `sourceMappings` to `true` or
+`false` to override either default.
+
+The mapper supplies declarations when the host requests `noEmit`. Set `declarations: false`
+in its options for executable output instead. Emitting builds continue to receive the full
+module. The bundler or runtime still needs its SQL loader.
+
 ### Declare nullable inputs
 
 Parameters reject SQL NULL by default. `-- @nullable name` permits it only when analysis
@@ -281,3 +496,6 @@ Use the code for API details:
 - [Analysis report types](src/generation-analysis.ts) and [executable examples](test/consumer).
 
 For development, run `pnpm setup:worktree`, `pnpm build:engine` when the native engine needs building, and `pnpm test:all`.
+The build, type checks, and installed-package checks use the pinned `tsrs` compiler. Tests that
+inspect or transpile generated code also use the TypeScript JavaScript API. Neither compiler is
+a runtime dependency.

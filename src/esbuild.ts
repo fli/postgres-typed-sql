@@ -2,14 +2,15 @@ import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import type { Plugin } from 'esbuild'
 
-import { openQueryProject, QueryProjectError, type QueryProject, type QueryProjectOptions } from './query-project.js'
+import { openBuildSession, type BuildSession } from './build-project.js'
+import { QueryProjectError, type QueryProjectOptions } from './query-project.js'
 
 export function postgresTypedSql(options: QueryProjectOptions): Plugin {
   const configPath = resolve(options.config)
   return {
     name: 'postgres-typed-sql',
     setup(build) {
-      let project: QueryProject | undefined
+      let project: BuildSession | undefined
       let initializationError: unknown
       let startup: AbortController | undefined
       build.onStart(async () => {
@@ -19,10 +20,7 @@ export function postgresTypedSql(options: QueryProjectOptions): Plugin {
         initializationError = undefined
         startup = new AbortController()
         try {
-          project = await openQueryProject(configPath, {
-            signal: startup.signal,
-            configDependencies: options.configDependencies,
-          })
+          project = await openBuildSession({ ...options, config: configPath }, startup.signal)
         } catch (error) {
           initializationError = error
         }

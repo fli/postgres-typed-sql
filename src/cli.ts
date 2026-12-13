@@ -1,17 +1,23 @@
 #!/usr/bin/env node
 
 import { existsSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 
-import type { PostgresTypedSqlConfig } from './config.js'
+import { pruneCache } from './artifact-io.js'
+import { resolveConfig, type PostgresTypedSqlConfig } from './config.js'
+import { publishProject, requestPreparation, serveProject } from './compiler-server.js'
+import { openQueryProject } from './query-project.js'
 import { generateTypedSql } from './generator.js'
 
 const usage = `Postgres Typed SQL
 
 Usage:
   postgres-typed-sql generate [options]
+  postgres-typed-sql prune --older-than-days <days> [--config <file>] [--root <directory>]
+  postgres-typed-sql prepare --output <file> [--socket <path>] [--config <file>] [--root <directory>]
+  postgres-typed-sql serve --output <file> --socket <path> [--config <file>] [--root <directory>]
 
 Options:
   --config <file>       JavaScript configuration module
@@ -20,6 +26,8 @@ Options:
   --include <directory> Directory to scan; repeat as needed
   --extension <name>    Supported PostgreSQL extension; repeat as needed
   --types-output <file> Generated catalog types path
+  --output <file>        Prepared artifact path
+  --socket <path>       Persistent compiler Unix socket
   --help                Show this help
 `
 
@@ -49,7 +57,7 @@ async function main(): Promise<void> {
     process.stdout.write(usage)
     return
   }
-  if (command !== 'generate') {
+  if (command !== 'generate' && command !== 'prepare' && command !== 'serve' && command !== 'prune') {
     throw new Error(`Unknown command ${JSON.stringify(command)}.\n\n${usage}`)
   }
 
@@ -58,6 +66,10 @@ async function main(): Promise<void> {
     allowPositionals: false,
     options: {
       config: { type: 'string' },
+      ...(command === 'prune' ? { 'older-than-days': { type: 'string' as const } } : {}),
+      ...(command === 'serve' || command === 'prepare'
+        ? { socket: { type: 'string' as const }, output: { type: 'string' as const } }
+        : {}),
       extension: { multiple: true, type: 'string' },
       help: { short: 'h', type: 'boolean' },
       include: { multiple: true, type: 'string' },
@@ -78,6 +90,41 @@ async function main(): Promise<void> {
   if (!configPath) {
     throw new Error('No configuration file was found. Create postgres-typed-sql.config.mjs or pass --config.')
   }
+  if (command === 'prune') {
+    const config = await loadConfig(configPath)
+    const { cache } = resolveConfig({
+      ...config,
+      rootDir: parsed.values.root ? rootDir : resolve(dirname(configPath), config.rootDir ?? '.'),
+    })
+    if (!cache) throw new Error('prune requires a configured SQL cache.')
+    const days = Number(parsed.values['older-than-days'])
+    process.stdout.write(JSON.stringify(await pruneCache(cache.directory, days)) + '\n')
+    return
+  }
+  if (command !== 'generate') {
+    const { output, socket } = parsed.values
+    if (
+      typeof output !== 'string' ||
+      !output ||
+      Object.keys(parsed.values).some((k) => !['root', 'config', 'output', 'socket'].includes(k))
+    )
+      throw new Error(`${command} requires --output and accepts only --socket, --root and --config overrides.`)
+    const file = resolve(rootDir, output)
+    if (typeof socket === 'string' && socket) {
+      const address = resolve(rootDir, socket)
+      if (command === 'serve') return serveProject(address, configPath, file)
+      process.stdout.write(JSON.stringify(await requestPreparation(address, configPath, file)) + '\n')
+      return
+    }
+    if (command === 'serve') throw new Error('serve requires --socket.')
+    const project = await openQueryProject(configPath)
+    try {
+      process.stdout.write(JSON.stringify(await publishProject(project, file)) + '\n')
+    } finally {
+      await project.close()
+    }
+    return
+  }
   const fileConfig = await loadConfig(configPath)
   const schema = parsed.values.schema ?? fileConfig.schema
   if (!schema) {
@@ -88,7 +135,8 @@ async function main(): Promise<void> {
     ...fileConfig,
     extensions: (parsed.values.extension as PostgresTypedSqlConfig['extensions'] | undefined) ?? fileConfig.extensions,
     include: parsed.values.include ?? fileConfig.include,
-    rootDir,
+    rootDir:
+      fileConfig.cache && !parsed.values.root ? resolve(dirname(configPath), fileConfig.rootDir ?? '.') : rootDir,
     schema,
     typesOutput: parsed.values['types-output'] ?? fileConfig.typesOutput,
   })

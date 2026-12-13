@@ -5,6 +5,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { openQueryProject } from '../src/project.js'
 
 function mapper() {
   const process = spawn(globalThis.process.execPath, [new URL('../src/content-mapper.js', import.meta.url).pathname], {
@@ -181,3 +182,71 @@ await new Promise(()=>{}); export default {}`
     }
   })
 }
+
+test('noEmit exposes declarations with SQL ranges and live error recovery', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'sql-mapper-declarations-'))
+  const client = mapper()
+  t.after(async () => {
+    await client.close()
+    await rm(root, { recursive: true, force: true })
+  })
+  await writeFile(join(root, 'postgres-typed-sql.config.mjs'), "export default {schema:'schema.sql'}")
+  await writeFile(join(root, 'schema.sql'), 'create table widget(id integer primary key)')
+  const projectHandle = 'types'
+  const base = { projectHandle, configFileName: join(root, 'tsconfig.json') }
+  const invalid = await client.request('openProject', {
+    ...base,
+    compilerOptions: { noEmit: false },
+    options: { declarations: true },
+  })
+  assert.match(JSON.stringify(invalid), /requires noEmit/u)
+  await client.request('openProject', { ...base, compilerOptions: { noEmit: true } })
+  const transform = (content: string) =>
+    client.request('transform', { projectHandle, fileName: join(root, 'get.typed.sql'), content })
+  const error = result(await transform('select missing from widget'))
+  assert.deepEqual((error.diagnostics?.[0] as { start: number })?.start, 7)
+  const sql = 'select id as widget_id from widget where id=:widget_id'
+  const out = result(await transform(sql)) as { text: string; mappings: number[][] }
+  assert.match(out.text, /export declare const get/u)
+  assert.doesNotMatch(out.text, /rowBounds:/u)
+  assert.ok(out.mappings.some((span) => span[2] === sql.lastIndexOf('widget_id')))
+})
+
+test('prepared mapper watches the artifact, rejects stale buffers and reopens in emit mode', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'sql-mapper-prepared-'))
+  const client = mapper()
+  t.after(async () => {
+    await client.close()
+    await rm(root, { recursive: true, force: true })
+  })
+  const config = join(root, 'postgres-typed-sql.config.mjs')
+  const fileName = join(root, 'widget.typed.sql')
+  const content = 'select id from widget where id=:id'
+  await writeFile(config, "export default {schema:'schema.sql',cache:{deterministic:true}}")
+  await writeFile(join(root, 'schema.sql'), 'create table widget(id integer primary key)')
+  await writeFile(fileName, content)
+  const project = await openQueryProject(config)
+  const prepared = await project.prepare().finally(() => project.close())
+  const receipt = await prepared.write(join(root, 'prepared.pts'))
+  const projectHandle = 'prepared'
+  const open = (noEmit: boolean, sha256 = receipt.sha256) =>
+    client.request('openProject', {
+      projectHandle,
+      configFileName: join(root, 'tsconfig.json'),
+      compilerOptions: { noEmit },
+      options: { prepared: { file: 'prepared.pts', sha256 } },
+    })
+  const transform = async (text = content) =>
+    result(await client.request('transform', { projectHandle, fileName, content: text }))
+  const failed = await open(true, '0'.repeat(64))
+  assert.ok(failed && typeof failed === 'object' && 'watchedFiles' in failed && Array.isArray(failed.watchedFiles))
+  assert.ok(failed.watchedFiles.includes(receipt.file))
+  assert.match(JSON.stringify(failed), /digest mismatch/u)
+  await open(true)
+  const types = await transform()
+  assert.equal(types.text, prepared.declarations(fileName, content))
+  assert.ok(!('mappings' in types))
+  assert.match(JSON.stringify((await transform('select 1 as other')).diagnostics), /does not match/u)
+  await open(false)
+  assert.equal((await transform()).text, prepared.compile(fileName, content))
+})

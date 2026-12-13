@@ -3,7 +3,18 @@ import { open, readFile } from 'node:fs/promises'
 import { fork, type ChildProcess } from 'node:child_process'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
-import type { ProjectAnalysis, ProjectInput, QueryAnalysis, WorkerProjectReply } from './project-facts.js'
+import type {
+  PreparedFile,
+  PreparedProject,
+  ProjectAnalysis,
+  ProjectInput,
+  ProjectReuse,
+  QueryAnalysis,
+  WorkerProjectReply,
+} from './project-facts.js'
+import type { ResolvedPostgresTypedSqlConfig } from './config.js'
+import { cacheSlot } from './artifact-io.js'
+import { readPrepared, refreshPrepared, createPrepared, type PreparedSnapshot } from './prepared-project.js'
 import { verifyInBatches } from './verify-inputs.js'
 
 export class QueryProjectError extends Error {
@@ -15,6 +26,8 @@ export class QueryProjectError extends Error {
 }
 
 export interface QueryProjectOptions {
+  /** Optional immutable input for build adapters. File is relative to the SQL config. */
+  readonly prepared?: PreparedFile
   readonly config: string
   /** Extra configuration input files, relative to the SQL configuration module's directory. */
   readonly configDependencies?: readonly string[]
@@ -26,6 +39,9 @@ export interface QueryProject {
   readonly rootDir: string
   readonly include: readonly string[]
   compile(sourcePath: string, content: string): Promise<string>
+  declarations(sourcePath: string, content: string): Promise<string>
+  prepare(): Promise<PreparedProject>
+  readonly lastReuse?: ProjectReuse
   analyze(sourcePath: string, content: string): Promise<QueryAnalysis>
   analyzeProject(): Promise<ProjectAnalysis>
   catalog(): Promise<string>
@@ -34,9 +50,13 @@ export interface QueryProject {
   close(): Promise<void>
 }
 
-const verifiedByProject = new WeakMap<QueryProject, ReadonlyMap<string, Buffer>>()
+const verifiedByProject = new WeakMap<Pick<QueryProject, 'watchedFiles'>, ReadonlyMap<string, Buffer>>()
 
-export function matchesVerifiedInput(project: QueryProject, hash: string, bytes: Buffer): boolean | undefined {
+export function matchesVerifiedInput(
+  project: Pick<QueryProject, 'watchedFiles'>,
+  hash: string,
+  bytes: Uint8Array
+): boolean | undefined {
   return verifiedByProject.get(project)?.get(hash)?.equals(bytes)
 }
 
@@ -44,15 +64,33 @@ export async function openQueryProject(
   configPath: string,
   options: Pick<QueryProjectOptions, 'configDependencies'> & { readonly signal?: AbortSignal } = {}
 ): Promise<QueryProject> {
+  return startProject(configPath, options)
+}
+
+/** Generation already has a resolved config. Pass it to an isolated worker over IPC. */
+export function openGenerationProject(config: ResolvedPostgresTypedSqlConfig) {
+  return startProject(resolve(config.rootDir, 'postgres-typed-sql.config.mjs'), {}, config)
+}
+
+async function startProject(
+  configPath: string,
+  options: Pick<QueryProjectOptions, 'configDependencies'> & { readonly signal?: AbortSignal },
+  inline?: ResolvedPostgresTypedSqlConfig
+): Promise<QueryProject> {
   const { signal } = options
   const config = resolve(configPath)
   const dependencies = (options.configDependencies ?? []).map((path) => resolve(dirname(config), path))
   const knownInputs = [config, ...dependencies]
   if (signal?.aborted) throw new QueryProjectError('SQL analysis project opening was canceled.', knownInputs)
-  const child = fork(new URL('./query-worker.js', import.meta.url), [config, JSON.stringify(dependencies)], {
-    stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
-    execArgv: [],
-  })
+  const child = fork(
+    new URL('./query-worker.js', import.meta.url),
+    [config, JSON.stringify(dependencies), inline ? 'inline' : 'module'],
+    {
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+      execArgv: [],
+    }
+  )
+  if (inline) child.send(inline)
   let stderr = ''
   child.stderr?.on('data', (chunk: Buffer) => {
     stderr = (stderr + chunk.toString()).slice(-8192)
@@ -60,12 +98,16 @@ export async function openQueryProject(
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>()
   const verifiedBytes = new Map<string, Buffer>()
   let remainingBytes = 32 * 1024 * 1024
+  let preparedSnapshot: PreparedSnapshot | undefined
   let nextId = 0
   let closed = false
   const markClosed = () => {
     closed = true
     verifiedBytes.clear()
+    preparedSnapshot = undefined
   }
+  let databaseOpened = false
+  let lastReuse: ProjectReuse | undefined
   let ready = false
   let closePromise: Promise<void> | undefined
   let openingFailure: Error | undefined
@@ -103,6 +145,8 @@ export async function openQueryProject(
         const request = pending.get(message.id)
         if (!request) return
         pending.delete(message.id)
+        if ('databaseOpened' in message) databaseOpened = message.databaseOpened === true
+        if ('reuse' in message && message.reuse) lastReuse = message.reuse as ProjectReuse
         if ('result' in message) request.resolve(message.result)
         else
           request.reject(
@@ -183,10 +227,17 @@ export async function openQueryProject(
             ? message.projectionPaths.filter((path: unknown): path is string => typeof path === 'string')
             : []
         const identity = message.configIdentity
+        const modules =
+          'cacheDirectory' in message && typeof message.cacheDirectory === 'string'
+            ? cacheSlot(message.cacheDirectory, identity, identity, 'modules')
+            : undefined
         let lastSnapshot: { id: number; analysis: WeakRef<ProjectAnalysis> } | undefined
         const request = async (
           operation: string,
-          input?: { sourcePath: string; content: string } | { previousSnapshotId?: number }
+          input?:
+            | { sourcePath: string; content: string }
+            | { previousSnapshotId?: number }
+            | { paths: readonly string[] }
         ): Promise<unknown> => {
           if (closed) throw new Error('SQL analysis project is closed.')
           await verify()
@@ -251,11 +302,44 @@ export async function openQueryProject(
           await verify()
         }
         ready = true
-        accept({
+        const project: QueryProject = {
           configIdentity: message.configIdentity,
           watchedFiles: message.watchedFiles,
           rootDir,
           include,
+          get lastReuse() {
+            return lastReuse
+          },
+          async prepare() {
+            if (!modules) throw new Error('Preparing a SQL artifact requires cache.deterministic: true.')
+            // Keep one immutable index in this session. Every refresh still checks
+            // the live inventory, configuration and the bytes of every SQL input.
+            const packed = preparedSnapshot ?? (await modules.read())
+            if (packed) {
+              const hit = await refreshPrepared(
+                project,
+                packed,
+                modules,
+                async (paths) =>
+                  (await request('changes', { paths })) as { statements: QueryAnalysis[]; reused: number }
+              )
+              if (hit) {
+                preparedSnapshot = hit.snapshot
+                lastReuse = {
+                  hits: hit.snapshot.prepared.sources.length - hit.misses,
+                  misses: hit.misses,
+                  databaseOpened,
+                }
+                return hit.snapshot.prepared
+              }
+            }
+            preparedSnapshot = await createPrepared(await project.analyzeProject(), modules)
+            return preparedSnapshot.prepared
+          },
+          async declarations(sourcePath, content) {
+            if (!isAbsolute(sourcePath)) throw new Error('SQL source path must be absolute.')
+            return (await request('declarations', { sourcePath, content })) as string
+          },
           async compile(sourcePath, content) {
             if (!isAbsolute(sourcePath)) throw new Error('SQL source path must be absolute.')
             return (await request('compile', { sourcePath, content })) as string
@@ -276,7 +360,7 @@ export async function openQueryProject(
               previousSnapshotId: previous && lastSnapshot?.id,
             })) as WorkerProjectReply
             deepFreeze(reply)
-            const { snapshotId, statements: payload, ...snapshot } = reply
+            const { snapshotId, reuse, statements: payload, ...snapshot } = reply
             const frozenStatementsBySource =
               previous && new Map(previous.statements.map((statement) => [statement.source, statement]))
             const statements = payload.map((statementOrSource) => {
@@ -305,6 +389,7 @@ export async function openQueryProject(
             await verifySnapshot(analysis)
             if (snapshotId !== undefined && (!lastSnapshot || snapshotId > lastSnapshot.id))
               lastSnapshot = { id: snapshotId, analysis: new WeakRef(analysis) }
+            lastReuse = reuse
             return analysis
           },
           verify: verifySnapshot,
@@ -315,7 +400,8 @@ export async function openQueryProject(
             })
             return closePromise
           },
-        })
+        }
+        accept(project)
       } else if ('error' in message && typeof message.error === 'string') {
         const paths =
           'watchedFiles' in message && Array.isArray(message.watchedFiles)
@@ -401,4 +487,17 @@ function parseInputs(value: unknown): [string, string][] | undefined {
     result.push([entry[0], entry[1]])
   }
   return result
+}
+
+/** Validate a trusted, immutable artifact in a fresh session without opening PostgreSQL. */
+export async function openPreparedProject(
+  configPath: string,
+  options: PreparedFile & Pick<QueryProjectOptions, 'configDependencies'>
+): Promise<PreparedProject> {
+  const project = await openQueryProject(configPath, options)
+  try {
+    return await readPrepared(project, options)
+  } finally {
+    await project.close()
+  }
 }

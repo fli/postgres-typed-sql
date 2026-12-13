@@ -4,3 +4,4 @@ dist-test/
 node_modules/
 pnpm-lock.yaml
 source/
+native/reader/target/

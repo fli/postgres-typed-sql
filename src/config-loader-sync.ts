@@ -25,6 +25,9 @@ export function trackConfigImports():
         violation ??= `SQL configuration attempted a late import: ${specifier}`
         throw new Error(violation)
       }
+      // The snapshot is closed. Imports originating in the config graph
+      // still fail above. Optional engine dependencies load independently.
+      if (sealed) return nextResolve(specifier, context)
       let candidatePath: string | undefined
       if (
         specifier.startsWith('./') ||
@@ -64,6 +67,7 @@ export function trackConfigImports():
       }
     },
     load(url, context, nextLoad) {
+      if (sealed && !modules.has(url)) return nextLoad(url, context)
       const result = nextLoad(url, context)
       if (result.format === 'commonjs') throw new Error('SQL configuration dependencies must use ESM modules.')
       if (url.startsWith('file:') && result.source !== null && result.source !== undefined) {

@@ -4,8 +4,19 @@ import { dirname, isAbsolute, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 
 import { openQueryProject, QueryProjectError, type QueryProject } from './query-project.js'
+import { readPrepared } from './prepared-project.js'
+import type { PreparedProject } from './project-facts.js'
+import { sqlMappings, diagnosticRange } from './mapper-spans.js'
+
+interface MapperOutput {
+  declarations?: boolean
+  sourceMappings?: boolean
+  prepared?: PreparedProject
+  preparedPath?: string
+}
 
 interface ProjectGeneration {
+  readonly output: MapperOutput
   readonly controller: AbortController
   readonly project: Promise<QueryProject>
 }
@@ -41,7 +52,9 @@ async function dispatch(method: string, params: Record<string, unknown>): Promis
     const previousClosed = retireProject(previous)
     let configPath: string | undefined
     const controller = new AbortController()
-    const generation = {
+    const output: MapperOutput = {}
+    const generation: ProjectGeneration = {
+      output,
       controller,
       project: (async () => {
         await previousClosed
@@ -56,7 +69,35 @@ async function dispatch(method: string, params: Record<string, unknown>): Promis
           !configDependencies.every((path: unknown) => typeof path === 'string')
         )
           throw new Error('configDependencies must be an array of file paths.')
-        return openQueryProject(configPath, { signal: controller.signal, configDependencies })
+        const noEmit = params.compilerOptions !== undefined && object(params.compilerOptions).noEmit === true
+        if (options.declarations !== undefined && typeof options.declarations !== 'boolean')
+          throw new Error('declarations must be a boolean.')
+        if (options.declarations && !noEmit) throw new Error('Declaration-only SQL requires noEmit.')
+        output.declarations = noEmit && options.declarations !== false
+        if (options.sourceMappings !== undefined && typeof options.sourceMappings !== 'boolean')
+          throw new Error('sourceMappings must be a boolean.')
+        output.sourceMappings =
+          options.sourceMappings === undefined ? options.prepared === undefined : options.sourceMappings
+        const project = await openQueryProject(configPath, { signal: controller.signal, configDependencies })
+        if (options.prepared !== undefined) {
+          try {
+            const prepared = object(options.prepared)
+            output.preparedPath = resolve(dirname(configFileName), string(prepared.file))
+            output.prepared = await readPrepared(project, {
+              file: output.preparedPath,
+              sha256: string(prepared.sha256),
+            })
+          } catch (error) {
+            throw new QueryProjectError(
+              error instanceof Error ? error.message : String(error),
+              output.preparedPath ? [...project.watchedFiles, output.preparedPath] : project.watchedFiles
+            )
+          } finally {
+            // Once admitted, the immutable artifact owns every transform.
+            await project.close()
+          }
+        }
+        return project
       })(),
     }
     projects.set(handle, generation)
@@ -66,13 +107,23 @@ async function dispatch(method: string, params: Record<string, unknown>): Promis
         await project.close()
         throw new Error('Project configuration changed.')
       }
-      return { configIdentity: project.configIdentity, watchedFiles: project.watchedFiles }
+      const watchedFiles = generation.output.preparedPath
+        ? [...project.watchedFiles, generation.output.preparedPath]
+        : project.watchedFiles
+      const configIdentity = createHash('sha256')
+        .update(JSON.stringify([project.configIdentity, generation.output.declarations, params.options]))
+        .digest('hex')
+      return { configIdentity, watchedFiles }
     } catch (error) {
       return {
         configIdentity: createHash('sha256').update(String(error)).digest('hex'),
         watchedFiles: error instanceof QueryProjectError ? error.watchedFiles : configPath ? [configPath] : [],
         optionDiagnostics: [
-          { path: ['config'], code: 1, messageText: error instanceof Error ? error.message : String(error) },
+          {
+            path: [output.preparedPath ? 'prepared' : 'config'],
+            code: 1,
+            messageText: error instanceof Error ? error.message : String(error),
+          },
         ],
       }
     }
@@ -84,15 +135,26 @@ async function dispatch(method: string, params: Record<string, unknown>): Promis
       const generation = projects.get(handle)
       if (!generation) throw new Error('SQL project configuration is unavailable.')
       const project = await generation.project
-      const text = await project.compile(sourcePath, content)
+      const compiler = generation.output.prepared ?? project
+      const text = generation.output.declarations
+        ? await compiler.declarations(sourcePath, content)
+        : await compiler.compile(sourcePath, content)
       if (projects.get(handle) !== generation) throw new Error('SQL project configuration changed during analysis.')
-      return { text, extension: '.mts' }
+      return {
+        text,
+        extension: '.mts',
+        ...(generation.output.sourceMappings ? { mappings: sqlMappings(content, text) } : {}),
+      }
     } catch (error) {
       return {
         text: 'export {}',
         extension: '.mts',
         diagnostics: [
-          { start: 0, length: 0, code: 1, messageText: error instanceof Error ? error.message : String(error) },
+          {
+            ...diagnosticRange(typeof params.content === 'string' ? params.content : '', String(error)),
+            code: 1,
+            messageText: error instanceof Error ? error.message : String(error),
+          },
         ],
       }
     }

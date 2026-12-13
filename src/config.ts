@@ -47,7 +47,23 @@ export type JsonbFunctionContract = {
     }
 )
 
+export interface NativePostgresOptions {
+  /** Path to a local PostgreSQL 18.3 pg_config executable. */
+  readonly pgConfig: string
+  /** Absolute or project-relative path to the matching compiled analyzer. */
+  readonly library: string
+}
+
 export interface PostgresTypedSqlConfig {
+  /** Launch an isolated local PostgreSQL backend instead of the embedded engine. */
+  readonly native?: NativePostgresOptions
+  /** Explicitly opt into trusted local reuse across independent, deterministic analysis sessions. */
+  readonly cache?: {
+    readonly deterministic: true
+    readonly directory?: string
+    /** Only for schemas whose complete state survives a database restart. */
+    readonly schema?: boolean
+  }
   /** Runtime-checked JSONB results for direct calls to specific PostgreSQL function overloads. */
   readonly jsonbFunctionContracts?: readonly JsonbFunctionContract[]
   /** Reuse catalog query results in a project session whose catalog and catalog name resolution are stable. */
@@ -79,6 +95,8 @@ export interface ResolvedPostgresTypedSqlNamingConfig {
 }
 
 export interface ResolvedPostgresTypedSqlConfig {
+  readonly native?: NativePostgresOptions
+  readonly cache?: { readonly directory: string; readonly schema: boolean }
   readonly assumeRepeatableProjectionAnalysis?: true
   readonly assumeRepeatableStatementAnalysis?: true
   readonly assumeStableAnalysisCatalog?: true
@@ -117,6 +135,18 @@ export function resolveConfig(config: PostgresTypedSqlConfig): ResolvedPostgresT
   if (Object.hasOwn(config, 'codecProfile')) {
     throw new Error('codecProfile is no longer supported. Map the built-in lossless values in application code.')
   }
+  const cache = config.cache
+  if (
+    cache !== undefined &&
+    (!cache ||
+      cache.deterministic !== true ||
+      (cache.directory !== undefined && (typeof cache.directory !== 'string' || !cache.directory.trim())) ||
+      (cache.schema !== undefined && typeof cache.schema !== 'boolean'))
+  ) {
+    throw new Error(
+      'cache requires deterministic: true, an optional directory path and an optional boolean schema flag.'
+    )
+  }
   const assumeRepeatableProjectionAnalysis = config.assumeRepeatableProjectionAnalysis
   if (assumeRepeatableProjectionAnalysis !== undefined && typeof assumeRepeatableProjectionAnalysis !== 'boolean') {
     throw new Error('assumeRepeatableProjectionAnalysis must be a boolean.')
@@ -137,6 +167,18 @@ export function resolveConfig(config: PostgresTypedSqlConfig): ResolvedPostgresT
   if (!schema || schema.length === 0) {
     throw new Error('The schema option must name at least one SQL file.')
   }
+  const native = config.native
+  if (native !== undefined) {
+    if (
+      !native ||
+      typeof native.pgConfig !== 'string' ||
+      !native.pgConfig.trim() ||
+      typeof native.library !== 'string' ||
+      !native.library.trim()
+    )
+      throw new Error('native requires pgConfig and library paths.')
+    if (cache?.schema) throw new Error('Schema images require the embedded engine.')
+  }
   const parameterProperties = config.naming?.parameterProperties ?? 'camelCase'
   if (parameterProperties !== 'preserve' && parameterProperties !== 'camelCase') {
     throw new Error(`Unsupported parameter-property naming ${JSON.stringify(parameterProperties)}.`)
@@ -151,6 +193,17 @@ export function resolveConfig(config: PostgresTypedSqlConfig): ResolvedPostgresT
   }
 
   return {
+    ...(native
+      ? { native: { pgConfig: fromRoot(rootDir, native.pgConfig), library: fromRoot(rootDir, native.library) } }
+      : {}),
+    ...(cache
+      ? {
+          cache: {
+            directory: fromRoot(rootDir, cache.directory ?? 'node_modules/.cache/postgres-typed-sql'),
+            schema: cache.schema === true,
+          },
+        }
+      : {}),
     ...(assumeRepeatableProjectionAnalysis ? { assumeRepeatableProjectionAnalysis: true } : {}),
     ...(assumeRepeatableStatementAnalysis ? { assumeRepeatableStatementAnalysis: true } : {}),
     ...(assumeStableAnalysisCatalog ? { assumeStableAnalysisCatalog: true } : {}),

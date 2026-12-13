@@ -185,6 +185,11 @@ export async function bindTypedSqlPostgresAnalyzer(client: PostgresQueryable): P
   // statement. Keep that bootstrap statement separate from analyzer work.
   await client.query('select 1')
   await client.query(`
+    create function ${ANALYZER_SQL_FUNCTION}_batch(text[]) returns text[]
+    as '$libdir/postgres_typed_sql_analyzer', 'postgres_typed_sql_analyze_batch'
+    language c strict
+  `)
+  await client.query(`
     create function pg_temp.postgres_typed_sql_column_check_not_null(oid, integer) returns boolean
     as '$libdir/postgres_typed_sql_analyzer', 'postgres_typed_sql_column_check_not_null'
     language c strict
@@ -4782,6 +4787,13 @@ async function attemptAnalyzeCompiledConfig(
     return { cause, kind: 'failure' }
   }
 
+  return validateAttempt(config, analysis)
+}
+
+function validateAttempt(
+  config: TypedSqlPostgresIrCompiledConfig,
+  analysis: PgAnalyzerResult | undefined
+): AnalyzedCompiledConfigAttempt {
   validateAnalyzerSchema(analysis)
   if (analysis.rawStatementCount !== 1) {
     return {
@@ -4856,14 +4868,33 @@ function formatTypedSqlAnalysisFailures(failures: readonly Error[]): string {
 
 export async function buildTypedSqlPostgresIrFromCompiledConfigs(
   client: PostgresQueryable,
-  configs: readonly TypedSqlPostgresIrCompiledConfig[]
+  configs: readonly TypedSqlPostgresIrCompiledConfig[],
+  options: { batch?: boolean } = {}
 ): Promise<TypedSqlPostgresIrBuildResult> {
+  let batch: readonly { analysis: string }[] | undefined
+  if (options.batch && configs.length > 1) {
+    // C isolates each statement's parameters and resets its memory context.
+    try {
+      const rows = (
+        await client.query<{ analysis: string }>(
+          `select analysis from unnest(${ANALYZER_SQL_FUNCTION}_batch(array[${configs.map((c) => dollarQuotedSqlText(c.sql)).join(',')}]::text[])) with ordinality as inputs(analysis,n) order by n`
+        )
+      ).rows
+      if (rows.length !== configs.length) throw new Error('Incomplete SQL analysis batch.')
+      batch = rows
+    } catch (error) {
+      // Replay only after a successful health probe to recover per-file errors.
+      await assertNativeAnalyzerHealthy(client, error)
+    }
+  }
   const analyses: AnalyzedCompiledConfig[] = []
   const failures: Error[] = []
-  for (const config of configs) {
+  for (const [index, config] of configs.entries()) {
     let attempt: AnalyzedCompiledConfigAttempt
     try {
-      attempt = await attemptAnalyzeCompiledConfig(client, config)
+      attempt = batch
+        ? validateAttempt(config, parseNativeAnalysis(batch[index]?.analysis))
+        : await attemptAnalyzeCompiledConfig(client, config)
     } catch (cause) {
       throw contextualizedAnalysisFailure(config, cause)
     }

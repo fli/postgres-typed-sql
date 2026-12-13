@@ -13,6 +13,7 @@ import { pg_trgm } from './vendor/pglite/contrib/pg_trgm.js'
 import { pgcrypto } from './vendor/pglite/contrib/pgcrypto.js'
 import { uuid_ossp } from './vendor/pglite/contrib/uuid_ossp.js'
 
+import { createNativeDatabase } from './native-engine.js'
 import { bindTypedSqlPostgresAnalyzer } from './analyzer-ir.js'
 import type { PostgresQueryable } from './database.js'
 import { supportedExtensions } from './supported-extensions.js'
@@ -27,6 +28,7 @@ const gunzipOptions = {
 }
 
 export const postgresVersion = '18.3' as const
+export const postgresVersionNum = 180003
 
 export { supportedExtensions }
 
@@ -34,9 +36,15 @@ export type SupportedExtension = (typeof supportedExtensions)[number]
 
 export interface CreateAnalysisDatabaseOptions {
   readonly extensions?: readonly SupportedExtension[]
+  readonly native?: import('./config.js').NativePostgresOptions
   /** Internal hook to capture the same bytes used to construct the analysis schema. */
   readonly readSchemaFile?: (path: string) => Promise<string>
   readonly schemaFiles: readonly string[]
+  /** Optional local, restartable database image. The caller binds it to all inputs. */
+  readonly schemaCache?: readonly (
+    | { read(): Promise<Uint8Array | undefined>; write(data: Uint8Array): Promise<void> }
+    | undefined
+  )[]
 }
 
 export interface AnalysisDatabase extends PostgresQueryable {
@@ -66,7 +74,7 @@ const extensionRegistry = {
   uuid_ossp,
 }
 
-function executableSchema(contents: string, path: string): string {
+export function executableSchema(contents: string, path: string): string {
   const unsupportedMetaCommands: string[] = []
   const lines = contents.split(/\r?\n/u).filter((line) => {
     if (/^\\(?:un)?restrict(?:\s|$)/u.test(line)) {
@@ -115,12 +123,15 @@ export async function loadPGliteAssets(): Promise<{
   return { fsBundle: data.value, pgliteWasmModule: wasm.value }
 }
 
-async function preloadDataDir(archive: Buffer) {
+async function preloadDataDir(archive: Uint8Array) {
   if (typeof CompressionStream !== 'function' || typeof DecompressionStream !== 'function') return
 
   try {
     const bytes = await gunzipAsync(archive, { ...gunzipOptions, maxOutputLength: 64 * 1024 * 1024 })
-    const tar = bytes.buffer.byteLength === bytes.byteLength ? bytes.buffer : Uint8Array.from(bytes).buffer
+    const tar =
+      bytes.buffer instanceof ArrayBuffer && bytes.buffer.byteLength === bytes.byteLength
+        ? bytes.buffer
+        : Uint8Array.from(bytes).buffer
     return {
       type: 'application/x-tar',
       async arrayBuffer() {
@@ -139,8 +150,32 @@ export async function createAnalysisDatabase(options: CreateAnalysisDatabaseOpti
     throw new Error('At least one schema file is required.')
   }
 
-  const archive = await readFile(new URL('./vendor/pgdata.tar.gz', import.meta.url))
-  const [loadDataDir, assets] = await Promise.all([preloadDataDir(archive), loadPGliteAssets()])
+  if (options.native) {
+    return createNativeDatabase(options, options.native)
+  }
+  if (options.schemaCache) {
+    for (let count = options.schemaFiles.length; count > 0; count--) {
+      const image = await options.schemaCache[count - 1]?.read()
+      if (!image) continue
+      try {
+        return await initializeDatabase(options, image, count)
+      } catch {
+        // An unusable image falls back to a shorter prefix or clean bootstrap.
+      }
+    }
+  }
+  return initializeDatabase(options, await readFile(new URL('./vendor/pgdata.tar.gz', import.meta.url)), 0)
+}
+
+async function initializeDatabase(
+  options: CreateAnalysisDatabaseOptions,
+  archive: Uint8Array,
+  restore: number
+): Promise<AnalysisDatabase> {
+  const [loadDataDir, assets] = await Promise.all([
+    restore ? new Blob([archive], { type: 'application/x-tar' }) : preloadDataDir(archive),
+    loadPGliteAssets(),
+  ])
   const pg = new PGlite({
     ...assets,
     extensions: extensionRegistry,
@@ -149,29 +184,38 @@ export async function createAnalysisDatabase(options: CreateAnalysisDatabaseOpti
   try {
     await pg.waitReady
 
-    for (const extension of options.extensions ?? []) {
-      if (!supportedExtensions.includes(extension)) {
-        throw new Error(`Unsupported PostgreSQL extension: ${extension}`)
-      }
-      if (extension !== 'plpgsql') {
-        await pg.exec(`create extension if not exists ${quotedIdentifier(extension)}`)
+    if (!restore) {
+      for (const extension of options.extensions ?? []) {
+        if (!supportedExtensions.includes(extension)) {
+          throw new Error(`Unsupported PostgreSQL extension: ${extension}`)
+        }
+        if (extension !== 'plpgsql') {
+          await pg.exec(`create extension if not exists ${quotedIdentifier(extension)}`)
+        }
       }
     }
-
-    for (const schemaFile of options.schemaFiles) {
+    for (const [index, schemaFile] of options.schemaFiles.entries()) {
+      if (index < restore) continue
       const contents = options.readSchemaFile
         ? await options.readSchemaFile(schemaFile)
         : await readFile(schemaFile, 'utf8')
       await pg.exec(executableSchema(contents, schemaFile))
       await pg.exec('reset all')
+      const slot = options.schemaCache?.[index]
+      if (slot) {
+        await pg.exec('checkpoint')
+        const dump = await pg.dumpDataDir('none')
+        await slot.write(Buffer.from(await dump.arrayBuffer()))
+      }
     }
-
     const versionResult = await pg.query<{ server_version_num: number }>(
       "select current_setting('server_version_num')::integer as server_version_num"
     )
     const serverVersion = Number(versionResult.rows[0]?.server_version_num)
-    if (serverVersion !== 180003) {
-      throw new Error(`Expected embedded PostgreSQL 18.3 (180003), received ${serverVersion}.`)
+    if (serverVersion !== postgresVersionNum) {
+      throw new Error(
+        `Expected embedded PostgreSQL ${postgresVersion} (${postgresVersionNum}), received ${serverVersion}.`
+      )
     }
 
     await bindTypedSqlPostgresAnalyzer(pg)
