@@ -4,7 +4,9 @@ import assert from 'node:assert/strict'
 import { mkdtemp, realpath, writeFile, rm, readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir, cpus } from 'node:os'
-import { performance } from 'node:perf_hooks'
+import { performance, PerformanceObserver } from 'node:perf_hooks'
+import { getHeapStatistics } from 'node:v8'
+import { setImmediate } from 'node:timers/promises'
 import { openImmutableProject } from '../dist/reader.js'
 import { openIncrementalProject, openQueryProject, openAnalysisSnapshot, openPreparedProject } from '../dist/project.js'
 
@@ -18,6 +20,10 @@ const sql = 'select id, name from widget where id=:id'
 const report = (row) => process.stdout.write(JSON.stringify(row) + '\n')
 async function run(name, n, fn) {
   const times = []
+  const gc = []
+  const observer = new PerformanceObserver((list) => gc.push(...list.getEntries()))
+  observer.observe({ entryTypes: ['gc'] })
+  const allocation = getHeapStatistics().total_allocated_bytes
   const cpu = process.cpuUsage()
   let last
   for (let i = 0; i < n; i++) {
@@ -27,6 +33,10 @@ async function run(name, n, fn) {
   }
   times.sort((a, b) => a - b)
   const usage = process.cpuUsage(cpu)
+  const allocated = getHeapStatistics().total_allocated_bytes - allocation
+  await setImmediate()
+  gc.push(...observer.takeRecords())
+  observer.disconnect()
   const quantile = (p) => +times[Math.ceil(n * p) - 1].toFixed(3)
   report({
     name,
@@ -35,6 +45,8 @@ async function run(name, n, fn) {
     p50: quantile(0.5),
     p95: quantile(0.95),
     p99: quantile(0.99),
+    controllerAllocatedBytes: Number.isFinite(allocated) ? allocated : undefined,
+    controllerGcMs: +gc.reduce((n, entry) => n + entry.duration, 0).toFixed(3),
     controllerCpuMs: (usage.user + usage.system) / 1000,
     controllerMaxRssKiB: process.resourceUsage().maxRSS,
   })
@@ -116,6 +128,8 @@ try {
       session.metrics.analyzedStatements - established.analyzedStatements,
       samples * Object.keys(variants).length
     )
+    assert.equal(session.metrics.configurationReads, established.configurationReads)
+    assert.equal(session.metrics.databaseStarts, established.databaseStarts)
     assert.equal(session.metrics.catalogBuilds, established.catalogBuilds)
     assert.equal(session.metrics.inventoryScans, established.inventoryScans)
     assert.equal((await session.generate()).length, 0)

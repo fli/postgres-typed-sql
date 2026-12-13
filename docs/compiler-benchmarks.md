@@ -61,6 +61,8 @@ The first argument is the query count and the second is the sample count. The sc
 creates and removes a temporary deterministic project. Repeat with 5000, 10000 or 50000
 queries on a machine with enough disk space and memory. The JSON lines report elapsed
 milliseconds, p50, p95 and p99, cache sizes, controller CPU time and high-water memory.
+They also report observed controller garbage collection duration and, where V8 exposes
+it, allocated bytes. These counters exclude the isolated database workers.
 Worker metrics include database work, inventory scans, configuration reads, worker CPU
 and the sum of worker memory high-water marks. This sum is an upper bound on simultaneous
 worker peaks. It excludes separate native PostgreSQL processes.
@@ -118,8 +120,9 @@ outside the timers. These experiments build temporary extensions.
 The storage experiment accepts a trusted complete pack, its root, expected digest,
 configuration identity and optional absolute Rust reader path. It creates a private
 SQLite database with the same runtime and declaration text. Each sample reads and hashes
-the artifact, opens a reader, verifies a source and fetches one declaration. SQLite can
-seek to its row directly, while the pack readers validate the full path index. This
+the artifact, opens a reader, verifies a source and fetches one declaration. The `sqlite`
+case seeks directly to its row. The `sqliteIndex` case also checks the complete inventory,
+source hash syntax and payload lengths, matching the work of the pack readers. This
 measures consumer startup. It does not compare transaction or concurrent writer throughput.
 The script requires a Node version with `node:sqlite`. The package itself has no SQLite
 dependency.
