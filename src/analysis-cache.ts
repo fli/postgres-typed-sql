@@ -38,7 +38,9 @@ export function statementCache(inputs: Inputs) {
   const simple = schemaFacts(inputs)
   const catalog = !simple && !inputs.config.native ? catalogSignature(inputs) : undefined
   const facts = simple ?? catalog
-  const memory = new Map<string, QueryAnalysis>()
+  // Retain one overwritten projection variant for revision switches. This
+  // uses the bytes already read on a miss, with no extra lookup on cold builds.
+  const memory = new Map<string, QueryAnalysis | { displaced: SavedStatement }>()
   const validation = cacheSlot(directory, identity, identity, 'validated')
   let validated: boolean | undefined
   async function valid() {
@@ -60,24 +62,36 @@ export function statementCache(inputs: Inputs) {
   async function read(source: string, content: string) {
     const sha = digest(content)
     const existing = memory.get(source)
-    if (existing?.sourceSha256 === sha) return existing
+    if (existing && 'sourceSha256' in existing && existing.sourceSha256 === sha) return existing
     let bytes = await slot(source, sha, content).read()
+    const sameSlot = !!bytes
     const predecessor = catalog?.schemaFor(content)
     if (!bytes && predecessor && predecessor !== schema) bytes = await slot(source, sha, content, predecessor).read()
     if (!bytes) return
     try {
-      const saved: SavedStatement = JSON.parse(bytes.toString('utf8'))
-      const { statement, dependencies } = saved
-      if (
-        saved.source !== portablePath(root, source) ||
-        saved.sha !== sha ||
-        typeof statement?.sql !== 'string' ||
-        !Array.isArray(dependencies)
-      )
-        return
-      for (const [path, hash] of dependencies) {
-        const text = projections.get(resolve(root, path))
-        if (text === undefined || digest(text) !== hash) return
+      const saved: SavedStatement & { previous?: SavedStatement } = JSON.parse(bytes.toString('utf8'))
+      const path = portablePath(root, source)
+      const validRecord = (row: SavedStatement) =>
+        row.source === path &&
+        row.sha === sha &&
+        typeof row.statement?.sql === 'string' &&
+        Array.isArray(row.dependencies)
+      const matches = (row: SavedStatement) =>
+        row.dependencies.every(([file, hash]) => {
+          const text = projections.get(resolve(root, file))
+          return text !== undefined && digest(text) === hash
+        })
+      if (!validRecord(saved)) return
+      let statement = saved.statement
+      if (!matches(saved)) {
+        const { previous } = saved
+        if (!previous || !validRecord(previous) || !matches(previous)) {
+          // Never promote records from a different schema into this slot.
+          if (sameSlot)
+            memory.set(source, { displaced: { source: path, sha, statement, dependencies: saved.dependencies } })
+          return
+        }
+        statement = previous.statement
       }
       const result = queryAnalysis(
         {
@@ -108,11 +122,13 @@ export function statementCache(inputs: Inputs) {
     }
     const { sourcePath } = resolved
     const statement = { ...resolved, sourceFile: undefined, sourcePath: undefined, outputPath: undefined }
-    const saved: SavedStatement = {
+    const old = memory.get(sourcePath)
+    const saved = {
       source: portablePath(root, sourcePath),
       sha: query.sourceSha256,
       statement,
       dependencies,
+      previous: old && 'displaced' in old && old.displaced.sha === query.sourceSha256 ? old.displaced : undefined,
     }
     await slot(query.source, query.sourceSha256, content).write(Buffer.from(JSON.stringify(saved)))
     memory.set(query.source, query)

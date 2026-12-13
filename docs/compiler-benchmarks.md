@@ -55,6 +55,7 @@ can vary across installations.
 node scripts/benchmark-incremental.mjs 1000 30
 WORKERS=4 node scripts/benchmark-incremental.mjs 1000 30
 sh scripts/experiments/benchmark-linux.sh
+node scripts/experiments/benchmark-revisions.mjs 100
 ```
 
 The first argument is the query count and the second is the sample count. The script
@@ -79,6 +80,18 @@ outputs. Immutable pack admission requires an already verified revision. Keep th
 separate. The script also fails if a warm analysis opens a database, a no-op wakes a worker,
 or an ordinary edit reprocesses unrelated queries, rescans the project or rebuilds the catalog.
 With fewer than 100 samples the p99 can simply be the slowest observation.
+Use at least 13 samples to exceed the 64-batch journal limit. Two independent restarts
+check the latest edited statement against the live result and require zero new analyses
+and zero database starts.
+
+The revision experiment adds six varied queries to the requested number of ordinary
+lookups. It tests transitive JSONB projections, batched edits, moves and removals,
+a truncated journal, additional tables and columns, changed enums and domains, overload
+resolution, leading comments and restoring earlier revisions. After each scenario it
+moves the cache aside, builds the same inputs again and compares all analysis fields,
+the generated catalog and the revision digest. The reported compilation time includes
+opening and closing a fresh worker. It excludes the clean reference build and comparison.
+The separate batch measurement includes the rename and removal on disk.
 
 ## Profile a real project
 

@@ -369,6 +369,19 @@ test('a nested projection edit invalidates transitive readers and preserves unre
   assert.equal(b.reuse?.misses, 3)
   assert.notEqual(a.types, b.types)
   assert.match(b.types, /renamed/u)
+  // A schema comment changes the full project identity, forcing statement
+  // lookups. Both direct and transitive readers must match their own inputs.
+  const ddl = await readFile(schema, 'utf8')
+  await writeFile(other, 'select 42 as value')
+  await writeFile(schema, '-- revision A\n' + ddl)
+  const restored = await run()
+  assert.deepEqual(restored.reuse, { hits: 4, misses: 0, databaseOpened: true })
+  assert.equal(restored.types, a.types)
+  await writeFile(other, 'select 42 as renamed')
+  await writeFile(schema, '-- revision B\n' + ddl)
+  const returned = await run()
+  assert.equal(returned.reuse?.misses, 0)
+  assert.equal(returned.types, b.types)
 })
 
 test('a native batch keeps parameter scopes separate and attributes a rejected source to its own file', async (t) => {

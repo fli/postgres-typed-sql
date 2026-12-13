@@ -133,6 +133,26 @@ try {
     assert.equal(session.metrics.catalogBuilds, established.catalogBuilds)
     assert.equal(session.metrics.inventoryScans, established.inventoryScans)
     assert.equal((await session.generate()).length, 0)
+    // The latest change can predate or exceed the journal limit. A restored
+    // project must resolve the same bytes without new SQL inference either way.
+    const current = session.current.analysis(path)
+    const restart = async () => {
+      const fresh = await openQueryProject(config)
+      try {
+        const result = await fresh.analyzeProject()
+        assert.equal(result.statements.length, count)
+        assert.deepEqual(
+          result.statements.find((q) => q.source === path),
+          current
+        )
+        assert.equal(fresh.metrics.databaseStarts, 0)
+        assert.equal(fresh.metrics.analyzedStatements, 0)
+        return fresh.metrics
+      } finally {
+        await fresh.close()
+      }
+    }
+    report(await run('restart-after-edits', 2, restart))
     await writeFile(path, sql)
     assert.equal((await session.update({ changed: [path] })).revision, before.revision)
     const archive = join(root, 'objects')

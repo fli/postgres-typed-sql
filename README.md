@@ -114,7 +114,10 @@ entries include a content hash, so reverting a query can reuse its previous resu
 - An ordinary query edit refreshes only the changed entries. Prepared builds copy the unchanged
   ranges from the previous artifact without sending those statements through the worker.
 - The generator records direct and transitive JSONB projection dependencies. Changing one
-  invalidates its readers. The complete prepared artifact must be refreshed.
+  invalidates its readers. For a given statement and schema, the cache can keep the
+  current result and one prior projection variant. Returning to an earlier version
+  still requires matching every recorded dependency. Refresh the complete prepared
+  artifact after a projection change.
 - Changes to the schema invalidate the catalog. For simple scalar tables, simple indexes and
   `ADD COLUMN`, the compiler reads PostgreSQL's column and index metadata. A simple
   `SELECT id FROM widget` can survive adding an unrelated column. `SELECT *` depends on
