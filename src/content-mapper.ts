@@ -4,8 +4,10 @@ import { dirname, isAbsolute, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 
 import { openQueryProject, QueryProjectError, type QueryProject } from './query-project.js'
+import { immutableSession } from './build-project.js'
 import { readPrepared } from './prepared-project.js'
 import type { PreparedProject } from './project-facts.js'
+import { requestCompilation } from './compiler-client.js'
 import { requestPreparation } from './compiler-server.js'
 import { sqlMappings, diagnosticRange } from './mapper-spans.js'
 
@@ -23,7 +25,9 @@ interface ProjectGeneration {
   readonly spans: Map<string, ReturnType<typeof sqlMappings>>
   readonly output: MapperOutput
   readonly controller: AbortController
-  readonly project: Promise<QueryProject>
+  readonly project: Promise<
+    Pick<QueryProject, 'watchedFiles' | 'configIdentity' | 'compile' | 'declarations' | 'close'>
+  >
 }
 
 const projects = new Map<string, ProjectGeneration>()
@@ -84,20 +88,66 @@ async function dispatch(method: string, params: Record<string, unknown>): Promis
         if (options.sourceMappings !== undefined && typeof options.sourceMappings !== 'boolean')
           throw new Error('sourceMappings must be a boolean.')
         output.sourceMappings =
-          options.sourceMappings === undefined ? options.prepared === undefined : options.sourceMappings
+          options.sourceMappings === undefined
+            ? options.prepared === undefined && options.immutable === undefined
+            : options.sourceMappings
         let artifact = options.prepared
         if (options.latestOnly !== undefined && typeof options.latestOnly !== 'boolean')
           throw new Error('latestOnly must be a boolean.')
         output.latestOnly = options.latestOnly === true
+        if (options.immutable !== undefined) {
+          if (
+            options.compiler !== undefined ||
+            artifact !== undefined ||
+            options.config !== undefined ||
+            options.configDependencies !== undefined
+          )
+            throw new Error('An immutable SQL receipt cannot be combined with live or prepared options.')
+          const receipt = object(options.immutable)
+          const rootDir = resolve(dirname(configFileName), string(receipt.rootDir))
+          return immutableSession({
+            rootDir,
+            file: resolve(rootDir, string(receipt.file)),
+            configIdentity: string(receipt.configIdentity),
+            sha256: string(receipt.sha256),
+          })
+        }
         if (options.compiler !== undefined) {
           if (artifact !== undefined) throw new Error('Use one of compiler and prepared.')
           const compiler = object(options.compiler)
           const dir = dirname(configFileName)
-          artifact = await requestPreparation(
-            resolve(dir, string(compiler.socket)),
-            configPath,
-            resolve(dir, string(compiler.output))
-          )
+          const socket = resolve(dir, string(compiler.socket))
+          const destination = resolve(dir, string(compiler.output))
+          const path = configPath
+          if (!configDependencies.length) {
+            try {
+              const info = await requestCompilation(socket, path, destination, { operation: 'info' }, controller.signal)
+              const query = async (file: string, content: string, mode: 'runtime' | 'declarations') => {
+                const result = await requestCompilation(
+                  socket,
+                  path,
+                  destination,
+                  { operation: 'query', path: file, content, output: mode, configIdentity: info.configIdentity },
+                  controller.signal
+                )
+                if (result.text === undefined) throw new Error('Missing SQL compiler transform.')
+                return result.text
+              }
+              return {
+                watchedFiles: [...info.watchedFiles, destination],
+                configIdentity: info.configIdentity,
+                compile: (file: string, content: string) => query(file, content, 'runtime'),
+                declarations: (file: string, content: string) => query(file, content, 'declarations'),
+                async close() {
+                  controller.abort()
+                },
+              }
+            } catch (error) {
+              if (!(error instanceof Error) || error.message !== 'Direct requests require a watch compiler.')
+                throw error
+            }
+          }
+          artifact = await requestPreparation(socket, path, destination)
           output.liveFallback = true
         }
         const project = await openQueryProject(configPath, { signal: controller.signal, configDependencies })
@@ -142,7 +192,13 @@ async function dispatch(method: string, params: Record<string, unknown>): Promis
         watchedFiles: error instanceof QueryProjectError ? error.watchedFiles : configPath ? [configPath] : [],
         optionDiagnostics: [
           {
-            path: [output.preparedPath ? 'prepared' : 'config'],
+            path: [
+              output.preparedPath
+                ? 'prepared'
+                : (params.options as { immutable?: unknown })?.immutable
+                  ? 'immutable'
+                  : 'config',
+            ],
             code: 1,
             messageText: error instanceof Error ? error.message : String(error),
           },

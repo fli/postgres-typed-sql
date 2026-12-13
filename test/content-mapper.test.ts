@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { setTimeout as delay } from 'node:timers/promises'
+import { createHash } from 'node:crypto'
+import { requestCompilation, openAnalysisSnapshot } from '../src/project.js'
 import { requestPreparation } from '../src/compiler-server.js'
 import { openImmutableProject } from '../src/reader.js'
 import { workerMarker } from './worker-test-support.js'
@@ -255,6 +256,23 @@ test('prepared mapper watches the artifact, rejects stale buffers and reopens in
   assert.match(JSON.stringify((await transform('select 1 as other')).diagnostics), /does not match/u)
   await open(false)
   assert.equal((await transform()).text, prepared.compile(fileName, content))
+  await rm(config)
+  const opened = await client.request('openProject', {
+    projectHandle,
+    configFileName: join(root, 'tsconfig.json'),
+    compilerOptions: { noEmit: true },
+    options: {
+      immutable: {
+        rootDir: '.',
+        file: 'prepared.pts',
+        sha256: receipt.sha256,
+        configIdentity: prepared.configIdentity,
+      },
+    },
+  })
+  assert.deepEqual((opened as { watchedFiles: string[] }).watchedFiles, [receipt.file])
+  assert.equal((await transform()).text, types.text)
+  assert.match(JSON.stringify((await transform(content + ' ')).diagnostics), /does not match/u)
 })
 
 test(
@@ -341,12 +359,50 @@ test(
     assert.match(next.text, /edited/u)
     assert.deepEqual(next, twin)
     assert.equal(await readFile(fileName, 'utf8'), content)
+    const direct = (req: Parameters<typeof requestCompilation>[3], signal?: AbortSignal) =>
+      requestCompilation(socket, config, output, req, signal)
+    const original = await direct({ operation: 'archive' })
+    assert.ok(original.archive)
+    const frozen = await openAnalysisSnapshot(original.archive, original.revision, root)
+    assert.equal((await frozen.analysis(fileName)).moduleText, saved.compile(fileName, content))
+    const controller = new AbortController()
+    const pending = direct({ operation: 'wait', revision: original.revision }, controller.signal)
+    controller.abort()
+    await assert.rejects(pending, /cancel/u)
+    const subscription = direct({ operation: 'wait', revision: original.revision })
+    const before = await readFile(output)
+    const edited = await direct({
+      operation: 'query',
+      path: fileName,
+      output: 'analysis',
+      content: edit,
+      revision: original.revision,
+    })
+    assert.equal(edited.analysis?.declarationText, next.text)
+    assert.equal(edited.revision, original.revision)
+    await assert.rejects(
+      direct({ operation: 'query', path: join(root, 'unknown.typed.sql'), output: 'analysis' }),
+      /does not match/u
+    )
     await writeFile(fileName, edit)
-    let fresh = await request()
-    for (let i = 0; i < 70 && fresh.revision === initial.revision; i++) {
-      await delay(50)
-      fresh = await request()
-    }
+    const changed = [{ path: fileName, sha256: createHash('sha256').update(edit).digest('hex') }]
+    const updated = await direct({ operation: 'archive', changed })
+    assert.notEqual(updated.revision, initial.revision)
+    assert.equal((await subscription).revision, updated.revision)
+    assert.deepEqual(await readFile(output), before)
+    assert.ok(updated.archive)
+    const archived = await openAnalysisSnapshot(updated.archive, updated.revision, root)
+    assert.equal((await archived.analysis(fileName)).declarationText, next.text)
+    assert.equal((await frozen.analysis(fileName)).declarationText, saved.declarations(fileName, content))
+    await assert.rejects(
+      direct({ operation: 'query', path: fileName, revision: initial.revision, output: 'analysis' }),
+      /revision changed/u
+    )
+    await assert.rejects(
+      direct({ operation: 'update', changed: [{ path: fileName, sha256: '1'.repeat(64) }] }),
+      /digest mismatch/u
+    )
+    const fresh = await request()
     assert.notEqual(fresh.revision, initial.revision)
     assert.equal((await openImmutableProject(root, fresh)).declarations(fileName, edit), next.text)
   }

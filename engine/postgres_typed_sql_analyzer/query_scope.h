@@ -8,6 +8,7 @@ typedef struct PtsQueryScope
 {
   const Query *query;
   const struct PtsQueryScope *parent;
+  bool compact;
 } PtsQueryScope;
 
 typedef bool (*PtsExecutionReachableQueryVisitor)(

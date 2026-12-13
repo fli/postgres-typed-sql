@@ -1,4 +1,4 @@
-import { availableParallelism } from 'node:os'
+import { analysisSchedule } from './analysis-scheduler.js'
 import { createHash } from 'node:crypto'
 import { open, readFile } from 'node:fs/promises'
 import { fork, type ChildProcess } from 'node:child_process'
@@ -14,7 +14,7 @@ import type {
   WorkerProjectReply,
 } from './project-facts.js'
 import type { ResolvedPostgresTypedSqlConfig } from './config.js'
-import { deepFreeze, readIndex, writeIndex } from './analysis-index.js'
+import { analysisIndex, appendIndex, deepFreeze, readIndex, writeIndex } from './analysis-index.js'
 import { sourceHashes, inventoryReaders, type ScanBoundary } from './project-files.js'
 import { cacheSlot } from './artifact-io.js'
 import { readPrepared, refreshPrepared, createPrepared, type PreparedSnapshot } from './prepared-project.js'
@@ -81,7 +81,13 @@ export interface QueryProject {
 export const incrementalServices = new WeakMap<
   QueryProject,
   {
-    changes(paths: readonly string[]): Promise<QueryAnalysis[]>
+    changes(
+      paths: readonly string[],
+      authoritative?: boolean,
+      observe?: (path: string, cost: number) => void
+    ): Promise<QueryAnalysis[]>
+    persist(changes: readonly QueryAnalysis[], removed: readonly string[]): Promise<void>
+    overlay(sourcePath: string, content: string): Promise<QueryAnalysis>
     config: ResolvedPostgresTypedSqlConfig
   }
 >()
@@ -111,7 +117,8 @@ export function openGenerationProject(config: ResolvedPostgresTypedSqlConfig) {
 async function startProject(
   configPath: string,
   options: Pick<QueryProjectOptions, 'configDependencies'> & { readonly signal?: ProjectSignal },
-  inline?: ResolvedPostgresTypedSqlConfig
+  inline?: ResolvedPostgresTypedSqlConfig,
+  helper = false
 ): Promise<QueryProject> {
   const { signal } = options
   const config = resolve(configPath)
@@ -120,7 +127,7 @@ async function startProject(
   if (signal?.aborted) throw new QueryProjectError('SQL analysis project opening was canceled.', knownInputs)
   const child = fork(
     new URL('./query-worker.js', import.meta.url),
-    [config, JSON.stringify(dependencies), inline ? 'inline' : 'module'],
+    [config, JSON.stringify(dependencies), inline ? 'inline' : 'module', helper ? 'helper' : 'primary'],
     {
       stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
       execArgv: [],
@@ -283,7 +290,7 @@ async function startProject(
             : undefined
         const index =
           'cacheDirectory' in message && typeof message.cacheDirectory === 'string'
-            ? cacheSlot(message.cacheDirectory, identity, identity, 'facts')
+            ? analysisIndex(message.cacheDirectory, identity)
             : undefined
         let lastSnapshot: { id: number; analysis: WeakRef<ProjectAnalysis> } | undefined
         const request = async (
@@ -291,11 +298,11 @@ async function startProject(
           input?:
             | { sourcePath: string; content: string }
             | { previousSnapshotId?: number }
-            | { paths: readonly string[] },
-          boundary?: ScanBoundary
+            | { paths: readonly string[]; measure?: boolean },
+          boundary?: ScanBoundary | 'authoritative'
         ): Promise<unknown> => {
           if (closed) throw new Error('SQL analysis project is closed.')
-          if (boundary !== 'end') await verify()
+          if (boundary !== 'end' && boundary !== 'authoritative') await verify()
           if (closed) throw new Error('SQL analysis project is closed.')
           metrics.workerRequests++
           const id = nextId++
@@ -308,7 +315,7 @@ async function startProject(
               }
             })
           })
-          if (boundary !== 'start') await verify()
+          if (boundary !== 'start' && boundary !== 'authoritative') await verify()
           if (closed) throw new Error('SQL analysis project is closed.')
           return value
         }
@@ -365,29 +372,43 @@ async function startProject(
                 'version' | 'producer' | 'postgresVersionNum' | 'extensions'
               >)
             : undefined
+        if (metadata) deepFreeze(metadata)
         // Only fan out cold requests. Each helper owns an independent session,
         // and the parent verifies the combined ordered snapshot before export.
         async function parallelCold(): Promise<WorkerProjectReply | undefined> {
           const cache = incrementalServices.get(project)?.config.cache
           if (!metadata || !cache?.workers || cache.workers === 1) return
-          const concurrency =
-            cache.workers === 'auto'
-              ? Math.min(availableParallelism(), 4, Math.floor((process.availableMemory() / 1024 ** 3 - 1) / 2))
-              : cache.workers
-          if (concurrency < 2 || (await cacheSlot(cache.directory, identity, identity, 'validated').read())) return
+          if (await cacheSlot(cache.directory, identity, identity, 'validated').read()) return
           const paths = await project.sources()
-          const size = Math.min(concurrency, Math.floor(paths.length / 128))
-          if (size < 2) return
-          const length = Math.ceil(paths.length / size)
-          const partitions = await Promise.allSettled(
-            Array.from({ length: size }, async (_, i) => {
-              const peer = i === 0 ? project : await startProject(config, options, inline)
+          if (paths.length < 256) return
+          const schedule = await analysisSchedule(cache.directory, rootDir, paths, cache.workers)
+          if (schedule.size < 2) return
+          const records = new Map<string, QueryAnalysis>()
+          let hits = 0,
+            opened = false,
+            cursor = 0,
+            failed = false
+          const peers = await Promise.allSettled(
+            Array.from({ length: schedule.size }, async (_, i) => {
+              const peer = i === 0 ? project : await startProject(config, options, inline, true)
               try {
                 const api = incrementalServices.get(peer)
                 if (!api || peer.configIdentity !== identity)
                   throw new Error('Configuration differed across SQL workers.')
-                const statements = await api.changes(paths.slice(i * length, (i + 1) * length))
-                return { statements, reuse: peer.lastReuse }
+                while (!failed) {
+                  const group = schedule.groups[cursor++]
+                  if (!group) break
+                  let result
+                  try {
+                    result = await api.changes(group, true, schedule.observe)
+                  } catch {
+                    failed = true
+                    break
+                  }
+                  for (const query of result) records.set(query.source, query)
+                  hits += peer.lastReuse?.hits ?? 0
+                  opened ||= peer.lastReuse?.databaseOpened === true
+                }
               } finally {
                 if (i !== 0) {
                   const observed = peer.metrics
@@ -397,15 +418,15 @@ async function startProject(
               }
             })
           )
-          const statements: QueryAnalysis[] = []
-          let hits = 0,
-            opened = false
-          for (const batch of partitions) {
-            if (batch.status === 'rejected') throw batch.reason
-            statements.push(...batch.value.statements)
-            hits += batch.value.reuse?.hits ?? 0
-            opened ||= batch.value.reuse?.databaseOpened === true
-          }
+          for (const peer of peers) if (peer.status === 'rejected') throw peer.reason
+          // Replay on the primary in canonical order for stable file diagnostics.
+          if (failed) return
+          const statements = paths.map((path) => {
+            const statement = records.get(path)
+            if (!statement) throw new Error('Missing scheduled SQL source: ' + path)
+            return statement
+          })
+          await schedule.save()
           return {
             ...metadata,
             rootDir,
@@ -511,6 +532,7 @@ async function startProject(
                   deepFreeze(inputs)
                   const hit = Object.freeze({
                     ...cached,
+                    ...metadata,
                     configIdentity: identity,
                     inputs,
                     statements: Object.freeze(statements),
@@ -521,7 +543,22 @@ async function startProject(
                   } else if (JSON.stringify(paths) !== JSON.stringify(await inventory('end'))) {
                     throw new Error('SQL inventory changed. Refresh the project analysis.')
                   }
-                  if (changed.length || paths.length !== cached.statements.length) await writeIndex(index, hit)
+                  if (changed.length || paths.length !== cached.statements.length || index.frames >= 64) {
+                    const removed = cached.statements.filter((q) => !hashes.has(q.source)).map((q) => q.source)
+                    if (
+                      !(await appendIndex(
+                        index,
+                        rootDir,
+                        changed.map((path) => {
+                          const statement = byPath.get(path)
+                          if (!statement) throw new Error('Missing SQL analysis: ' + path)
+                          return statement
+                        }),
+                        removed
+                      ))
+                    )
+                      await writeIndex(index, hit)
+                  }
                   metrics.analysisIndexHits++
                   lastReuse = { hits: paths.length - misses, misses, databaseOpened }
                   return hit
@@ -583,11 +620,23 @@ async function startProject(
           deepFreeze(resolved)
           incrementalServices.set(project, {
             config: resolved,
-            async changes(paths) {
-              const { statements, reused } = (await request('changes', { paths })) as {
+            async overlay(sourcePath, content) {
+              return (await request('overlay', { sourcePath, content }, 'authoritative')) as QueryAnalysis
+            },
+            async persist(changes, removed) {
+              if (index) await appendIndex(index, rootDir, changes, removed)
+            },
+            async changes(paths, authoritative, observe) {
+              const { statements, reused, costs } = (await request(
+                'changes',
+                { paths, measure: !!observe },
+                authoritative ? 'authoritative' : undefined
+              )) as {
                 statements: QueryAnalysis[]
                 reused: number
+                costs?: [string, number][]
               }
+              if (costs && observe) for (const [source, cost] of costs) observe(source, cost)
               deepFreeze(statements)
               lastReuse = { hits: reused, misses: statements.length - reused, databaseOpened }
               return statements

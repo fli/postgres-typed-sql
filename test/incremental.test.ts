@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import test, { type TestContext } from 'node:test'
 import { openIncrementalProject, openAnalysisSnapshot, openPreparedProject, openQueryProject } from '../src/project.js'
+import { planAnalysis, workerLimit } from '../src/analysis-scheduler.js'
+import { compatibility } from '../src/compatibility.js'
 import { generateTypedSql } from '../src/generator.js'
 
 async function sample(t: TestContext) {
@@ -89,6 +91,94 @@ test('inventory changes, invalid edits, config refresh and abort cannot corrupt 
   await assert.rejects(p.update({ changed: ['relative.sql'] }), /absolute/)
   controller.abort()
   await assert.rejects(p.update({}), /closed/)
+})
+
+test('compiler identity separates clients, rendering, inference and database compatibility', () => {
+  const ids = (file: string, version = 'a') => compatibility([[file, version]], [], [], undefined, 3)
+  const empty = compatibility([], [], [], undefined, 3)
+  for (const file of ['cli.js', 'esbuild.js', 'content-mapper.js', 'mapper-spans.js'])
+    assert.deepEqual(ids(file), empty)
+  for (const [file, stage] of [
+    ['declaration-render.js', 'declarations'],
+    ['runtime-render.js', 'runtime'],
+    ['catalog-generator.js', 'catalog'],
+  ] as const) {
+    const keys = ids(file)
+    assert.deepEqual({ ...keys, [stage]: empty[stage] }, empty)
+    assert.notEqual(keys[stage], empty[stage])
+  }
+  assert.notEqual(ids('engine.js').engine, empty.engine)
+  assert.notEqual(ids('analyzer-ir.js').analysis, empty.analysis)
+  assert.notEqual(ids('future.js').analysis, empty.analysis)
+  assert.equal(ids('analyzer-ir.js').engine, empty.engine)
+})
+
+test('a journal restores live edits without rewriting the base and recovers from a torn append', async (t) => {
+  const { root, config, a, b } = await sample(t)
+  const dir = join(root, 'node_modules/.cache/postgres-typed-sql')
+  const project = await openIncrementalProject(config)
+  t.after(() => project.close())
+  const file = async (kind: string) => {
+    const name = (await readdir(dir)).find((f) => f.endsWith('.' + kind))
+    assert.ok(name)
+    return join(dir, name)
+  }
+  const base = await readFile(await file('facts'))
+  const baseline = project.metrics
+  for (const [path, content] of [
+    [a, 'select 41 as n'],
+    [b, 'select 42 as n'],
+  ] as const) {
+    await writeFile(path, content)
+    await project.update({ changed: [path] })
+  }
+  assert.equal(project.metrics.configurationReads, baseline.configurationReads)
+  assert.deepEqual(await readFile(await file('facts')), base)
+  await project.close()
+  const journal = await file('journal')
+  const complete = await readFile(journal)
+  for (const corrupt of [false, true]) {
+    if (corrupt) await writeFile(journal, complete.subarray(0, complete.length - 1))
+    const p = await openQueryProject(config)
+    const snapshot = await p.analyzeProject().finally(() => p.close())
+    assert.equal(p.metrics.databaseStarts, 0)
+    assert.equal(p.metrics.analyzedStatements, 0)
+    if (!corrupt) assert.equal(p.metrics.workerRequests, 2)
+    for (const q of snapshot.statements) assert.deepEqual(q, project.current.analysis(q.source))
+  }
+})
+
+test('extension and projection schemas reuse a safe append and invalidate changed resolution and dependencies', async (t) => {
+  const { config, schema, b } = await sample(t)
+  const base =
+    "create table widget(id int); create function public.read_json() returns jsonb language sql as $$select '{}'::jsonb$$;"
+  await writeFile(
+    config,
+    `export default {schema:'schema.sql',extensions:['pg_trgm'],cache:{deterministic:true},jsonbFunctionContracts:[
+ {schema:'public',name:'read_json',argumentTypes:[],returns:{projection:'a.typed.sql'}}
+ ]}`
+  )
+  await writeFile(b, 'select public.read_json() as payload')
+  const run = async (sql: string) => {
+    await writeFile(schema, sql)
+    const p = await openQueryProject(config)
+    const facts = await p.analyzeProject().finally(() => p.close())
+    return { statements: facts.statements, misses: p.lastReuse?.misses }
+  }
+  const first = await run(base)
+  const append = await run(base + '\ncreate table public.unrelated(id int);')
+  assert.deepEqual(append.statements, first.statements)
+  assert.equal(append.misses, 0)
+  const change = await run(base.replace('id int', 'id text'))
+  assert.notDeepEqual(change.statements, first.statements)
+  assert.equal(change.misses, 2)
+  const overload = await run(
+    base + " create function public.read_json(integer) returns text language sql as $$select 'x'::text$$;"
+  )
+  assert.equal(overload.misses, 2)
+  const column = await run(base + ' alter table widget add column title text;')
+  assert.equal(column.misses, 1)
+  assert.deepEqual(column.statements, first.statements)
 })
 
 test('analysis index reads frozen facts without a database and rejects mismatched bytes', async (t) => {
@@ -247,6 +337,25 @@ test('compressed schema checkpoints recover from absent blocks and preserve SQL 
   await rm(join(directory, blocks[0]))
   await writeFile(a, sql + '  ')
   assert.deepEqual(await run(), first)
+})
+
+test('workers honor memory limits and schedule skewed and oversized batches exactly once', () => {
+  assert.equal(workerLimit(4, 100, 1000, 2048 * 1024 ** 2), 2)
+  assert.equal(workerLimit(4, 2048, 1000, 2048 * 1024 ** 2), 1)
+  assert.equal(workerLimit(4, 10, 127, 8192 * 1024 ** 2), 1)
+  const tasks = Array.from({ length: 300 }, (_, i) => ({
+    path: String(i),
+    cost: i < 4 ? 500 : 1,
+    bytes: i === 0 ? 512 * 1024 : 100,
+  }))
+  const groups = planAnalysis(tasks, 4)
+  assert.equal(groups.flat().length, 300)
+  assert.deepEqual(new Set(groups.flat()), new Set(tasks.map((t) => t.path)))
+  assert.ok(groups.every((g) => g.length <= 64 && g.filter((p) => Number(p) < 4).length <= 1))
+  assert.deepEqual(
+    groups.find((g) => g.includes('0')),
+    ['0']
+  )
 })
 
 test('cold parallel workers produce ordered facts and cache a verified complete analysis', async (t) => {

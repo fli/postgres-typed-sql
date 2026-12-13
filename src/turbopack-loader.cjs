@@ -1,4 +1,4 @@
-/** @typedef {import('./query-project.js').QueryProjectOptions} QueryProjectOptions */
+/** @typedef {import('./build-project.js').BuildOptions} QueryProjectOptions */
 /** @typedef {import('./build-project.js').SqlBuildProject} SqlBuildProject */
 /**
  * @typedef {{resourcePath: string, getOptions(): QueryProjectOptions,

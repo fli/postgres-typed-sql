@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
-import { readPrepared } from './prepared-project.js'
+import { readPrepared, openImmutableProject } from './prepared-project.js'
 import {
   matchesVerifiedInput,
   openQueryProject,
@@ -10,9 +10,58 @@ import {
   type QueryProjectOptions,
 } from './query-project.js'
 
+export type BuildOptions =
+  | (QueryProjectOptions & { readonly immutable?: never })
+  | {
+      readonly immutable: {
+        readonly rootDir: string
+        readonly file: string
+        readonly sha256: string
+        readonly configIdentity: string
+      }
+      readonly config?: never
+      readonly configDependencies?: never
+      readonly prepared?: never
+    }
+
+export function resolveBuildOptions(options: BuildOptions): BuildOptions {
+  if (options.immutable !== undefined) {
+    if (options.config !== undefined || options.prepared !== undefined || options.configDependencies !== undefined)
+      throw new Error('An immutable SQL receipt cannot be combined with live or prepared options.')
+    const rootDir = resolve(options.immutable.rootDir)
+    return { immutable: { ...options.immutable, rootDir, file: resolve(rootDir, options.immutable.file) } }
+  }
+  return { ...options, config: resolve(options.config) }
+}
+
+export async function immutableSession(receipt: NonNullable<BuildOptions['immutable']>) {
+  const watchedFiles = [receipt.file]
+  try {
+    const prepared = await openImmutableProject(receipt.rootDir, receipt)
+    return {
+      watchedFiles,
+      configIdentity: prepared.configIdentity,
+      async compile(path: string, content: string) {
+        return prepared.compile(path, content)
+      },
+      async declarations(path: string, content: string) {
+        return prepared.declarations(path, content)
+      },
+      async close() {},
+    }
+  } catch (error) {
+    throw new QueryProjectError(error instanceof Error ? error.message : String(error), watchedFiles)
+  }
+}
+
 export type BuildSession = Pick<QueryProject, 'watchedFiles' | 'compile' | 'close'>
 
-export async function openBuildSession(options: QueryProjectOptions, signal?: AbortSignal): Promise<BuildSession> {
+export async function openBuildSession(
+  input: BuildOptions,
+  signal?: import('./query-project.js').ProjectSignal
+): Promise<BuildSession> {
+  const options = resolveBuildOptions(input)
+  if (options.immutable) return immutableSession(options.immutable)
   const project = await openQueryProject(options.config, { signal, configDependencies: options.configDependencies })
   if (!options.prepared) return project
   const file = resolve(dirname(options.config), options.prepared.file)
@@ -62,15 +111,19 @@ async function scanWatchedFiles(project: BuildSession, previous?: WatchedFile[])
 }
 
 export class SqlBuildProject {
-  readonly #options: QueryProjectOptions
+  readonly #options: BuildOptions
   #active: { project: BuildSession; files: WatchedFile[] } | undefined
   #queue: Promise<void> = Promise.resolve()
   #watchedFiles: readonly string[]
   #closed = false
 
-  constructor(options: QueryProjectOptions) {
-    const config = resolve(options.config)
-    this.#options = { ...options, config }
+  constructor(input: BuildOptions) {
+    const options = (this.#options = resolveBuildOptions(input))
+    if (options.immutable) {
+      this.#watchedFiles = [options.immutable.file]
+      return
+    }
+    const config = options.config
     this.#watchedFiles = [config, ...(options.configDependencies ?? []).map((file) => resolve(dirname(config), file))]
   }
 
@@ -100,6 +153,7 @@ export class SqlBuildProject {
         if (
           this.#active &&
           !this.#options.prepared &&
+          !this.#options.immutable &&
           (await scanWatchedFiles(this.#active.project, this.#active.files)).changed
         )
           await this.#discard()
@@ -107,7 +161,10 @@ export class SqlBuildProject {
           const project = await openBuildSession(this.#options)
           this.#watchedFiles = project.watchedFiles
           try {
-            this.#active = { project, files: this.#options.prepared ? [] : (await scanWatchedFiles(project)).files }
+            this.#active = {
+              project,
+              files: this.#options.prepared || this.#options.immutable ? [] : (await scanWatchedFiles(project)).files,
+            }
           } catch (error) {
             await project.close()
             throw error

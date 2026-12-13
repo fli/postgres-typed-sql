@@ -1,6 +1,5 @@
 import { transform } from 'esbuild'
-import { SqlBuildProject } from './build-project.js'
-import type { QueryProjectOptions } from './query-project.js'
+import { SqlBuildProject, type BuildOptions } from './build-project.js'
 
 interface HotUpdate<Module> {
   readonly file: string
@@ -12,7 +11,7 @@ interface HotUpdate<Module> {
   }
 }
 
-export function postgresTypedSql(options: QueryProjectOptions) {
+export function postgresTypedSql(options: BuildOptions) {
   let project = new SqlBuildProject(options)
   const modules = new Set<string>()
   return {

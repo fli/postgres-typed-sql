@@ -28,7 +28,17 @@ export function cacheSlot(
   directory: string,
   scope: string,
   identity: string,
-  kind: 'schema' | 'queries' | 'modules' | 'catalog' | 'validated' | 'facts' | 'outputs' | 'relations' | 'block'
+  kind:
+    | 'schema'
+    | 'queries'
+    | 'modules'
+    | 'catalog'
+    | 'validated'
+    | 'facts'
+    | 'outputs'
+    | 'relations'
+    | 'block'
+    | 'costs'
 ) {
   const path = join(directory, `${digest(scope)}.${kind}`)
   const prefix = Buffer.from(`pts-1 ${identity} `)
@@ -82,7 +92,9 @@ export async function pruneCache(directory: string, olderThanDays: number) {
       }
       if (
         !entry.isFile() ||
-        !/^[0-9a-f]{64}\.(?:queries|schema|modules|catalog|validated|facts|outputs|relations|block)$/u.test(entry.name)
+        !/^[0-9a-f]{64}\.(?:queries|schema|modules|catalog|validated|facts|outputs|relations|block|journal|costs)$/u.test(
+          entry.name
+        )
       )
         continue
       const handle = await open(path, 'r').catch((error: NodeJS.ErrnoException) => {

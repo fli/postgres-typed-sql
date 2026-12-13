@@ -1,7 +1,9 @@
 import { once } from 'node:events'
 import { chmod, mkdir, lstat, readFile } from 'node:fs/promises'
 import { createConnection, createServer, type Socket } from 'node:net'
-import { dirname } from 'node:path'
+import { checkSocket, line } from './compiler-transport.js'
+import type { CompilerRequest, CompilerResponse } from './compiler-client.js'
+import { dirname, resolve, isAbsolute } from 'node:path'
 import { digest } from './artifact-io.js'
 import { openIncrementalProject, type IncrementalProject } from './incremental.js'
 import type { PreparedFile, PreparedProject } from './project-facts.js'
@@ -18,39 +20,11 @@ export async function publishProject(project: QueryProject, output: string) {
   }
 }
 
-function checkSocket(socket: string) {
-  if (process.platform === 'win32' || Buffer.byteLength(socket) > 100)
-    throw new Error('Use a local Unix socket path of at most 100 bytes.')
-}
-
-// One short line per connection. A client can request a refresh of the fixed
-// project and destination only. It cannot supply configuration or output paths.
-function line(socket: Socket): Promise<string> {
-  return new Promise((accept, reject) => {
-    let buffer = ''
-    socket.setEncoding('utf8')
-    socket.on('error', reject)
-    socket.once('close', () => reject(new Error('Compiler connection closed.')))
-    function receive(chunk: string) {
-      buffer += String(chunk)
-      if (buffer.length > 65536) {
-        socket.destroy()
-        return
-      }
-      const end = buffer.indexOf('\n')
-      if (end >= 0) {
-        socket.off('data', receive)
-        accept(buffer.slice(0, end))
-      }
-    }
-    socket.on('data', receive)
-  })
-}
 export async function requestPreparation(socket: string, config: string, output: string) {
   checkSocket(socket)
   const client = createConnection(socket)
   try {
-    const result = line(client)
+    const result = line(client, 65536)
     client.write(JSON.stringify([config, output]) + '\n')
     const response = JSON.parse(await result)
     if (response.error) throw new Error(response.error)
@@ -146,23 +120,171 @@ export async function serveProject(
       }
     })
   }
+  const watchers = new Map<Socket, { revision: string; until: number }>()
+  let tick: ReturnType<typeof setTimeout> | undefined
+  let stopping = false
+  const reply = (client: Socket, data: unknown) => {
+    watchers.delete(client)
+    if (!client.destroyed) client.end(JSON.stringify(data) + '\n')
+  }
+  const failure = (error: unknown) => ({ error: error instanceof Error ? error.message : String(error) })
+  function nextTick() {
+    if (tick || stopping || !options.watch || !live) return
+    tick = setTimeout(
+      () => {
+        tick = undefined
+        queue = queue.then(async () => {
+          if (!live || stopping) return
+          try {
+            const snapshot = await live.update()
+            for (const [client, w] of watchers) {
+              if (w.revision !== snapshot.revision || Date.now() >= w.until) reply(client, describe(live))
+            }
+          } catch (error) {
+            for (const client of watchers.keys()) reply(client, failure(error))
+          }
+          nextTick()
+        })
+      },
+      watchers.size ? 60 : 30000
+    )
+    tick.unref()
+  }
+  function describe(session: IncrementalProject): CompilerResponse {
+    const { revision, configIdentity, sources } = session.current
+    return { revision, configIdentity, statements: sources.length, watchedFiles: session.watchedFiles }
+  }
+  function normalized(path: string) {
+    if (typeof path !== 'string' || !isAbsolute(path) || resolve(path) !== path || !path.endsWith('.typed.sql'))
+      throw new Error('Expected a normalized absolute SQL path.')
+    return path
+  }
+  async function direct(client: Socket, req: CompilerRequest) {
+    if (!options.watch) throw new Error('Direct requests require a watch compiler.')
+    live ??= await openIncrementalProject(config, options)
+    const session = live
+    if (client.destroyed) return
+    if (req.operation !== 'wait' && req.revision !== undefined && req.revision !== session.current.revision)
+      throw new Error('SQL revision changed.')
+    const publishing = req.operation === 'update' || req.operation === 'archive'
+    const changed = publishing ? (req.changed ?? []) : []
+    const removed = publishing ? (req.removed ?? []) : []
+    if (!Array.isArray(changed) || !Array.isArray(removed) || changed.length + removed.length > 16384)
+      throw new Error('Invalid SQL changes.')
+    const paths = changed.map((item) => {
+      if (!/^[a-f0-9]{64}$/u.test(item.sha256)) throw new Error('Expected a SQL source digest.')
+      return normalized(item.path)
+    })
+    const deleted = removed.map(normalized)
+    if (new Set([...paths, ...deleted]).size !== paths.length + deleted.length) throw new Error('Duplicate SQL change.')
+    const snapshot =
+      req.operation === 'refresh'
+        ? await session.refresh()
+        : await session.update(publishing ? { changed: paths, removed: deleted } : undefined)
+    if (req.configIdentity !== undefined && req.configIdentity !== snapshot.configIdentity)
+      throw new Error('SQL configuration changed.')
+    if (req.operation === 'query' && req.revision !== undefined && req.revision !== snapshot.revision)
+      throw new Error('SQL revision changed.')
+    for (const { path, sha256 } of changed)
+      if (snapshot.analysis(path).sourceSha256 !== sha256) throw new Error('SQL source digest mismatch.')
+    for (const path of deleted) if (snapshot.sources.includes(path)) throw new Error('Removed SQL path still exists.')
+    if (client.destroyed) return
+    const response = describe(session)
+    switch (req.operation) {
+      case 'wait':
+        if (!/^[a-f0-9]{64}$/u.test(req.revision)) throw new Error('Expected a SQL revision.')
+        if (req.revision === snapshot.revision) {
+          watchers.set(client, { revision: req.revision, until: Date.now() + 25000 })
+          clearTimeout(tick)
+          tick = undefined
+          return
+        }
+        break
+      case 'query': {
+        const path = normalized(req.path)
+        const saved = snapshot.analysis(path)
+        if (req.content !== undefined && typeof req.content !== 'string') throw new Error('Invalid SQL buffer.')
+        if (
+          req.sha256 !== undefined &&
+          req.sha256 !== (req.content === undefined ? saved.sourceSha256 : digest(req.content))
+        )
+          throw new Error('SQL source digest mismatch.')
+        const query = req.content === undefined ? saved : await session.transform(path, req.content, snapshot.revision)
+        if (req.output === 'analysis')
+          return reply(client, { ...response, sha256: query.sourceSha256, analysis: query })
+        if (req.output !== 'runtime' && req.output !== 'declarations') throw new Error('Invalid compiler output.')
+        return reply(client, {
+          ...response,
+          sha256: query.sourceSha256,
+          text: req.output === 'runtime' ? query.moduleText : query.declarationText,
+        })
+      }
+      case 'archive': {
+        const archive = output + '.objects'
+        await snapshot.archive(archive, { appendOnly: true })
+        return reply(client, { ...response, archive })
+      }
+      case 'refresh':
+      case 'info':
+      case 'update':
+        break
+      default:
+        throw new Error('Invalid compiler operation.')
+    }
+    reply(client, response)
+  }
   const server = createServer((client) => {
+    if (connections.size >= 64) {
+      client.destroy()
+      return
+    }
     connections.add(client)
-    client.once('close', () => connections.delete(client))
+    client.once('close', () => {
+      connections.delete(client)
+      watchers.delete(client)
+    })
     client.setTimeout(10000, () => client.destroy())
-    void line(client).then(
+    void line(client, 8 * 1024 * 1024).then(
       (request) => {
-        if (request !== JSON.stringify([config, output])) {
+        let fields
+        try {
+          fields = JSON.parse(request)
+        } catch {
+          client.destroy()
+          return
+        }
+        if (
+          !Array.isArray(fields) ||
+          fields[0] !== config ||
+          fields[1] !== output ||
+          (fields.length !== 2 && fields.length !== 3)
+        ) {
           client.end(JSON.stringify({ error: 'Compiler project or output does not match.' }) + '\n')
           return
         }
         client.setTimeout(0)
-        schedule(client)
+        if (fields.length === 2) {
+          schedule(client)
+          return
+        }
+        const req = fields[2]
+        queue = queue.then(async () => {
+          if (client.destroyed) return
+          try {
+            await direct(client, req)
+          } catch (error) {
+            reply(client, failure(error))
+          } finally {
+            nextTick()
+          }
+        })
       },
       () => client.destroy()
     )
   })
   const stop = () => {
+    stopping = true
+    clearTimeout(tick)
     server.close()
     for (const connection of connections) connection.destroy()
   }

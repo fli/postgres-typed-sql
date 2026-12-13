@@ -72,6 +72,8 @@ export interface ProjectReuse {
   readonly databaseOpened: boolean
 }
 
+export type PreparedOutput = 'both' | 'runtime' | 'declarations'
+
 export interface PreparedFile {
   readonly file: string
   /** Expected SHA-256 from the trusted producer, supplied separately. */

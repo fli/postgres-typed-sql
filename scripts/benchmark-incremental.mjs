@@ -4,7 +4,9 @@ import assert from 'node:assert/strict'
 import { mkdtemp, realpath, writeFile, rm, readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir, cpus } from 'node:os'
-import { performance } from 'node:perf_hooks'
+import { performance, PerformanceObserver } from 'node:perf_hooks'
+import { getHeapStatistics } from 'node:v8'
+import { setImmediate } from 'node:timers/promises'
 import { openImmutableProject } from '../dist/reader.js'
 import { openIncrementalProject, openQueryProject, openAnalysisSnapshot, openPreparedProject } from '../dist/project.js'
 
@@ -18,6 +20,10 @@ const sql = 'select id, name from widget where id=:id'
 const report = (row) => process.stdout.write(JSON.stringify(row) + '\n')
 async function run(name, n, fn) {
   const times = []
+  const gc = []
+  const observer = new PerformanceObserver((list) => gc.push(...list.getEntries()))
+  observer.observe({ entryTypes: ['gc'] })
+  const allocation = getHeapStatistics().total_allocated_bytes
   const cpu = process.cpuUsage()
   let last
   for (let i = 0; i < n; i++) {
@@ -27,6 +33,10 @@ async function run(name, n, fn) {
   }
   times.sort((a, b) => a - b)
   const usage = process.cpuUsage(cpu)
+  const allocated = getHeapStatistics().total_allocated_bytes - allocation
+  await setImmediate()
+  gc.push(...observer.takeRecords())
+  observer.disconnect()
   const quantile = (p) => +times[Math.ceil(n * p) - 1].toFixed(3)
   report({
     name,
@@ -35,6 +45,8 @@ async function run(name, n, fn) {
     p50: quantile(0.5),
     p95: quantile(0.95),
     p99: quantile(0.99),
+    controllerAllocatedBytes: Number.isFinite(allocated) ? allocated : undefined,
+    controllerGcMs: +gc.reduce((n, entry) => n + entry.duration, 0).toFixed(3),
     controllerCpuMs: (usage.user + usage.system) / 1000,
     controllerMaxRssKiB: process.resourceUsage().maxRSS,
   })
@@ -48,7 +60,12 @@ try {
     cores: cpus().length,
     nativeReader: !!process.env.POSTGRES_TYPED_SQL_READER,
   })
-  await writeFile(config, "export default {schema:'schema.sql',cache:{deterministic:true,schema:true}}")
+  const workers = Number(process.env.WORKERS ?? 1)
+  assert([1, 2, 3, 4].includes(workers))
+  await writeFile(
+    config,
+    `export default {schema:'schema.sql',cache:{deterministic:true,schema:true,workers:${workers}}}`
+  )
   await writeFile(join(root, 'schema.sql'), 'create table widget(id bigint primary key, name text not null)')
   for (let i = 0; i < count; i++) await writeFile(join(root, 'lookup' + i + '.typed.sql'), sql)
   const open = async (cold) => {
@@ -89,8 +106,8 @@ try {
     const verified = await run('check', 3, () => session.generate({ check: true }))
     assert.deepEqual(verified, [])
     const established = session.metrics
-    const edit = async (i) => {
-      const content = sql + '\n-- edit ' + i
+    const edit = (query) => async (i) => {
+      const content = query(i)
       await writeFile(path, content)
       const next = await session.update({ changed: [path] })
       assert.equal(session.lastReuse.misses, 1)
@@ -98,11 +115,44 @@ try {
       assert.throws(() => next.declarations(path, sql))
       assert.equal((await session.generate()).length, 1)
     }
-    await run('edit-and-write', samples, edit)
-    assert.equal(session.metrics.analyzedStatements, samples)
+    const variants = {
+      comment: (i) => sql + '\n-- edit ' + i,
+      column: (i) => `select id, name, id as extra${i} from widget where id=:id`,
+      join: (i) => `select a.id, b.name as related${i} from widget a left join widget b on a.id=b.id where a.id=:id`,
+      parameter: (i) => `select id, name from widget where id=:key${i}`,
+      nested: (i) =>
+        `select a.id,(select b.name from widget b where b.id=a.id) as nested${i} from widget a where a.id=:id`,
+    }
+    for (const [name, query] of Object.entries(variants)) await run('edit-' + name, samples, edit(query))
+    assert.equal(
+      session.metrics.analyzedStatements - established.analyzedStatements,
+      samples * Object.keys(variants).length
+    )
+    assert.equal(session.metrics.configurationReads, established.configurationReads)
+    assert.equal(session.metrics.databaseStarts, established.databaseStarts)
     assert.equal(session.metrics.catalogBuilds, established.catalogBuilds)
     assert.equal(session.metrics.inventoryScans, established.inventoryScans)
     assert.equal((await session.generate()).length, 0)
+    // The latest change can predate or exceed the journal limit. A restored
+    // project must resolve the same bytes without new SQL inference either way.
+    const current = session.current.analysis(path)
+    const restart = async () => {
+      const fresh = await openQueryProject(config)
+      try {
+        const result = await fresh.analyzeProject()
+        assert.equal(result.statements.length, count)
+        assert.deepEqual(
+          result.statements.find((q) => q.source === path),
+          current
+        )
+        assert.equal(fresh.metrics.databaseStarts, 0)
+        assert.equal(fresh.metrics.analyzedStatements, 0)
+        return fresh.metrics
+      } finally {
+        await fresh.close()
+      }
+    }
+    report(await run('restart-after-edits', 2, restart))
     await writeFile(path, sql)
     assert.equal((await session.update({ changed: [path] })).revision, before.revision)
     const archive = join(root, 'objects')

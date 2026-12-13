@@ -1,3 +1,4 @@
+import { catalogSignature } from './catalog-signature.js'
 import { schemaFacts } from './schema-facts.js'
 import { isUtf8 } from 'node:buffer'
 import { readFile } from 'node:fs/promises'
@@ -7,7 +8,9 @@ import type { QueryAnalysis } from './project-facts.js'
 import {
   analysisBatchSize,
   analyzeIndependentSources,
-  statementProjections,
+  resolvedStatements,
+  queryAnalysis,
+  type ResolvedTypedSql,
   type QuerySourceAnalyzerContext,
 } from './generator.js'
 
@@ -20,17 +23,24 @@ interface Inputs {
   schemas: ReadonlyMap<string, string>
   projections: ReadonlyMap<string, string>
   plain: boolean
+  config: QuerySourceAnalyzerContext['config']
 }
 
 interface SavedStatement {
-  query: QueryAnalysis
+  source: string
+  sha: string
+  statement: Omit<ResolvedTypedSql, 'sourcePath' | 'outputPath' | 'sourceFile'>
   dependencies: [string, string][]
 }
 
 export function statementCache(inputs: Inputs) {
   const { root, directory, compiler, schema, identity, projections } = inputs
-  const facts = schemaFacts(inputs)
-  const memory = new Map<string, QueryAnalysis>()
+  const simple = schemaFacts(inputs)
+  const catalog = !simple && !inputs.config.native ? catalogSignature(inputs) : undefined
+  const facts = simple ?? catalog
+  // Retain one overwritten projection variant for revision switches. This
+  // uses the bytes already read on a miss, with no extra lookup on cold builds.
+  const memory = new Map<string, QueryAnalysis | { displaced: SavedStatement }>()
   const validation = cacheSlot(directory, identity, identity, 'validated')
   let validated: boolean | undefined
   async function valid() {
@@ -42,34 +52,58 @@ export function statementCache(inputs: Inputs) {
     validated = true
     await validation.write(Buffer.from('ok'))
   }
-  function slot(source: string, sha: string, content: string) {
+  function slot(source: string, sha: string, content: string, version = schema) {
     const relation = facts?.fingerprint(content)
     const key = digest(
-      JSON.stringify([compiler, relation ? ['table', relation] : ['schema', schema], portablePath(root, source), sha])
+      JSON.stringify([compiler, relation ? ['table', relation] : ['schema', version], portablePath(root, source), sha])
     )
     return cacheSlot(join(directory, 'statements', key.slice(0, 2)), key, key, 'queries')
   }
   async function read(source: string, content: string) {
     const sha = digest(content)
     const existing = memory.get(source)
-    if (existing?.sourceSha256 === sha) return existing
-    const bytes = await slot(source, sha, content).read()
+    if (existing && 'sourceSha256' in existing && existing.sourceSha256 === sha) return existing
+    let bytes = await slot(source, sha, content).read()
+    const sameSlot = !!bytes
+    const predecessor = catalog?.schemaFor(content)
+    if (!bytes && predecessor && predecessor !== schema) bytes = await slot(source, sha, content, predecessor).read()
     if (!bytes) return
     try {
-      const { query, dependencies }: SavedStatement = JSON.parse(bytes.toString('utf8'))
-      if (
-        query.source !== portablePath(root, source) ||
-        query.sourceSha256 !== sha ||
-        typeof query.moduleText !== 'string' ||
-        typeof query.declarationText !== 'string' ||
-        !Array.isArray(dependencies)
-      )
-        return
-      for (const [path, hash] of dependencies) {
-        const text = projections.get(resolve(root, path))
-        if (text === undefined || digest(text) !== hash) return
+      const saved: SavedStatement & { previous?: SavedStatement } = JSON.parse(bytes.toString('utf8'))
+      const path = portablePath(root, source)
+      const validRecord = (row: SavedStatement) =>
+        row.source === path &&
+        row.sha === sha &&
+        typeof row.statement?.sql === 'string' &&
+        Array.isArray(row.dependencies)
+      const matches = (row: SavedStatement) =>
+        row.dependencies.every(([file, hash]) => {
+          const text = projections.get(resolve(root, file))
+          return text !== undefined && digest(text) === hash
+        })
+      if (!validRecord(saved)) return
+      let statement = saved.statement
+      if (!matches(saved)) {
+        const { previous } = saved
+        if (!previous || !validRecord(previous) || !matches(previous)) {
+          // Never promote records from a different schema into this slot.
+          if (sameSlot)
+            memory.set(source, { displaced: { source: path, sha, statement, dependencies: saved.dependencies } })
+          return
+        }
+        statement = previous.statement
       }
-      const result = { ...query, source }
+      const result = queryAnalysis(
+        {
+          ...statement,
+          sourcePath: source,
+          sourceFile: saved.source,
+          outputPath: source.replace(/\.typed\.sql$/u, '.typed-sql.ts'),
+        },
+        sha,
+        inputs.config,
+        true
+      )
       memory.set(source, result)
       return result
     } catch {
@@ -77,15 +111,25 @@ export function statementCache(inputs: Inputs) {
     }
   }
   async function save(query: QueryAnalysis, content: string) {
-    const paths = statementProjections.get(query)
-    if (!paths) return
+    const resolved = resolvedStatements.get(query)
+    if (!resolved) return
+    const paths = resolved.projections
     const dependencies: [string, string][] = []
     for (const path of paths) {
       const text = projections.get(resolve(root, path))
       if (text === undefined) return
       dependencies.push([path, digest(text)])
     }
-    const saved: SavedStatement = { query: { ...query, source: portablePath(root, query.source) }, dependencies }
+    const { sourcePath } = resolved
+    const statement = { ...resolved, sourceFile: undefined, sourcePath: undefined, outputPath: undefined }
+    const old = memory.get(sourcePath)
+    const saved = {
+      source: portablePath(root, sourcePath),
+      sha: query.sourceSha256,
+      statement,
+      dependencies,
+      previous: old && 'displaced' in old && old.displaced.sha === query.sourceSha256 ? old.displaced : undefined,
+    }
     await slot(query.source, query.sourceSha256, content).write(Buffer.from(JSON.stringify(saved)))
     memory.set(query.source, query)
   }
@@ -103,7 +147,12 @@ export function statementCache(inputs: Inputs) {
       await save(query, content)
       await markValid()
     },
-    async project(paths: readonly string[], getSession: () => Promise<QuerySourceAnalyzerContext>, partial = false) {
+    async project(
+      paths: readonly string[],
+      getSession: () => Promise<QuerySourceAnalyzerContext>,
+      partial = false,
+      costs?: [string, number][]
+    ) {
       await facts?.load(getSession)
       const result: QueryAnalysis[] = []
       let reused = 0
@@ -119,7 +168,32 @@ export function statementCache(inputs: Inputs) {
           })
         )
         const missing = batch.filter((item) => !item.found)
-        const resolved = missing.length ? await analyzeIndependentSources(await getSession(), missing) : []
+        const resolved: QueryAnalysis[] = []
+        // Large batches used to disable batching for every statement.
+        for (let i = 0; i < missing.length; ) {
+          const start = i
+          let bytes = 0
+          while (i < missing.length) {
+            const input = missing[i]
+            if (!input) throw new Error('Missing SQL batch input.')
+            if (i > start && bytes + input.content.length >= 480 * 1024) break
+            bytes += input.content.length
+            i++
+          }
+          const group = missing.slice(start, i)
+          resolved.push(
+            ...(await analyzeIndependentSources(
+              await getSession(),
+              group,
+              costs
+                ? (index, cost) => {
+                    const item = group[index]
+                    if (item) costs.push([item.sourcePath, cost])
+                  }
+                : undefined
+            ))
+          )
+        }
         return { batch, missing, resolved }
       }
       let publishing: Promise<unknown> = Promise.resolve()
