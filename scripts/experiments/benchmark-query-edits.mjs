@@ -1,5 +1,7 @@
 // Run on a disposable project. Keep reanalysis and comparison outside timers.
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
+import { log } from 'node:console'
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -48,7 +50,7 @@ async function measure(project, name, source, expectedWork) {
   }
   times.sort((a, b) => a - b)
   const percentile = (p) => +times[Math.ceil(samples * p) - 1].toFixed(2)
-  console.log(JSON.stringify({ name, samples, work, medianMs: percentile(0.5), p95Ms: percentile(0.95) }))
+  log(JSON.stringify({ name, samples, work, medianMs: percentile(0.5), p95Ms: percentile(0.95) }))
 }
 
 try {
@@ -60,7 +62,7 @@ try {
   await writeFile(reference, "export default {schema:'schema.sql',cache:{deterministic:true,directory:'clean'}}")
   const initial = query('id', 1, 0)
   await writeFile(path, initial)
-  console.log(JSON.stringify({ bytes: Buffer.byteLength(initial), width }))
+  log(JSON.stringify({ bytes: Buffer.byteLength(initial), width }))
   const project = await openIncrementalProject(config)
   try {
     await project.generate()
