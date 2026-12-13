@@ -4,9 +4,13 @@ import { fileURLToPath } from 'node:url'
 import type { LoadHook, ResolveHook, ResolveFnOutput } from 'node:module'
 
 const inputs = new Map<string, string>()
+let completed = false
 
 export function initialize({ port }: { port: MessagePort }): void {
-  port.on('message', () => port.postMessage([...inputs]))
+  port.on('message', () => {
+    completed = true
+    port.postMessage([...inputs])
+  })
   port.unref()
 }
 
@@ -17,6 +21,7 @@ function recordHash(path: string, hash: string): void {
 }
 
 export const resolve: ResolveHook = async (specifier, context, nextResolve) => {
+  if (completed) return nextResolve(specifier, context)
   let candidatePath: string | undefined
   if (
     specifier.startsWith('./') ||
@@ -59,6 +64,7 @@ export const resolve: ResolveHook = async (specifier, context, nextResolve) => {
 }
 
 export const load: LoadHook = async (url, context, nextLoad) => {
+  if (completed) return nextLoad(url, context)
   const result = await nextLoad(url, context)
   if (result.format === 'commonjs') throw new Error('SQL configuration dependencies must use ESM modules.')
   if (url.startsWith('file:') && result.source !== null && result.source !== undefined) {

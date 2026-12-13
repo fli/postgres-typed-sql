@@ -3,6 +3,7 @@ export type {
   JsonbContractField,
   JsonbContractShape,
   JsonbFunctionContract,
+  NativePostgresOptions,
   PostgresTypedSqlConfig,
   PostgresTypedSqlImportsConfig,
   PostgresTypedSqlNamingConfig,

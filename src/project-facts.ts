@@ -38,6 +38,8 @@ export interface QueryAnalysis {
   readonly parameters: readonly TypedSqlParameterAnalysis[]
   /** TypeScript module text for the source, never written by the session. */
   readonly moduleText: string
+  /** Available in prepared analyses. For type checking only. */
+  readonly declarationText?: string
 }
 
 export interface ProjectInput {
@@ -60,5 +62,27 @@ export interface ProjectAnalysis {
 
 export type WorkerProjectReply = Omit<ProjectAnalysis, 'configIdentity' | 'inputs' | 'statements'> & {
   readonly snapshotId?: number
+  readonly reuse?: ProjectReuse
   readonly statements: readonly (QueryAnalysis | string)[]
+}
+
+export interface ProjectReuse {
+  readonly hits: number
+  readonly misses: number
+  readonly databaseOpened: boolean
+}
+
+export interface PreparedFile {
+  readonly file: string
+  /** Expected SHA-256 from the trusted producer, supplied separately. */
+  readonly sha256: string
+}
+
+export interface PreparedProject {
+  readonly configIdentity: string
+  readonly sources: readonly string[]
+  /** Immutable snapshot. Content must match the supplied UTF-8 source. */
+  compile(sourcePath: string, content: string): string
+  declarations(sourcePath: string, content: string): string
+  write(file: string): Promise<PreparedFile>
 }

@@ -98,7 +98,8 @@ export async function resolveJsonbContracts(
   projection: (
     path: string,
     contract: (oid: number) => TypedSqlPostgresIrJsonShape | undefined
-  ) => TypedSqlPostgresIrJsonShape
+  ) => TypedSqlPostgresIrJsonShape,
+  dependencies?: Map<number, Set<string>>
 ): Promise<Map<number, TypedSqlPostgresIrJsonShape>> {
   const definitions = new Map<number, JsonbFunctionContract>()
   for (const contract of contracts) {
@@ -138,7 +139,16 @@ export async function resolveJsonbContracts(
     if (!definition) return undefined
     if (resolving.has(oid)) throw new Error('Cyclic JSONB contract projections are not supported.')
     resolving.add(oid)
-    const resolved = contractShape(definition, (path) => projection(path, resolve))
+    const paths = new Set<string>()
+    const resolved = contractShape(definition, (path) => {
+      paths.add(path)
+      return projection(path, (nested) => {
+        const shape = resolve(nested)
+        for (const dependency of dependencies?.get(nested) ?? []) paths.add(dependency)
+        return shape
+      })
+    })
+    dependencies?.set(oid, paths)
     resolving.delete(oid)
     result.set(oid, resolved)
     return resolved

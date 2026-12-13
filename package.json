@@ -1,6 +1,6 @@
 {
   "name": "postgres-typed-sql",
-  "version": "0.1.0-beta.34",
+  "version": "0.1.0-beta.35",
   "description": "PostgreSQL-native typed SQL generation for TypeScript",
   "type": "module",
   "license": "MIT",
@@ -80,10 +80,14 @@
     "LICENSE",
     "NOTICE",
     "README.md",
-    "SECURITY.md"
+    "SECURITY.md",
+    "native/build.mjs",
+    "native/reader/Cargo.toml",
+    "native/reader/Cargo.lock",
+    "native/reader/*.rs"
   ],
   "scripts": {
-    "build": "pnpm run clean && tsc -p tsconfig.build.json && node scripts/stage-engine.mjs",
+    "build": "pnpm run clean && tsrs -p tsconfig.build.json && node scripts/stage-engine.mjs",
     "build:engine": "sh scripts/build-engine.sh",
     "clean": "rm -rf dist",
     "engine:prepare": "sh scripts/prepare-engine.sh",
@@ -92,11 +96,11 @@
     "lint": "eslint .",
     "pack:check": "sh scripts/pack-check.sh",
     "test": "node --test --test-concurrency=2 --test-reporter=spec dist-test/test/*.test.js",
-    "test:build": "tsc -p tsconfig.test.json && node scripts/stage-test-engine.mjs",
+    "test:build": "tsrs -p tsconfig.test.json && node scripts/stage-test-engine.mjs",
     "test:all": "pnpm run scan:independence && pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm run build && pnpm run test:build && pnpm test && pnpm run pack:check && pnpm run pack:check:direct",
     "scan:independence": "node scripts/check-independence.mjs",
     "setup:worktree": "pnpm install --frozen-lockfile --ignore-scripts && pnpm run engine:prepare",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsrs -p tsconfig.json --noEmit",
     "pack:check:direct": "node scripts/direct-import-pack-check.mjs"
   },
   "devDependencies": {
@@ -107,6 +111,7 @@
     "eslint": "9.31.0",
     "pg": "8.23.1",
     "prettier": "3.6.2",
+    "tsrs": "7.1.0-rc.4",
     "typescript": "5.8.3",
     "typescript-eslint": "8.37.0"
   },
@@ -123,10 +128,14 @@
     }
   },
   "peerDependencies": {
-    "esbuild": ">=0.25.0"
+    "esbuild": ">=0.25.0",
+    "pg": ">=8.16.0 <9"
   },
   "peerDependenciesMeta": {
     "esbuild": {
+      "optional": true
+    },
+    "pg": {
       "optional": true
     }
   }

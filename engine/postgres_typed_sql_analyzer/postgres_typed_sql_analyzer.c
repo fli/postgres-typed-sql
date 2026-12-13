@@ -61,6 +61,7 @@
 PG_MODULE_MAGIC;
 
 PG_FUNCTION_INFO_V1(postgres_typed_sql_analyze);
+PG_FUNCTION_INFO_V1(postgres_typed_sql_analyze_batch);
 
 static void append_expr_node(StringInfo out, const PtsQueryScope *scope, const Node *expr, int depth);
 static void append_query_summary(StringInfo out, const Query *query,
@@ -4579,10 +4580,9 @@ append_param_usage_null_admissions(StringInfo out,
   appendStringInfoChar(out, ']');
 }
 
-Datum
-postgres_typed_sql_analyze(PG_FUNCTION_ARGS)
+static text *
+analyze_statement(text *sql_text)
 {
-  text *sql_text = PG_GETARG_TEXT_PP(0);
   char *sql = text_to_cstring(sql_text);
   int param_count = 0;
   Oid *param_types = NULL;
@@ -4682,5 +4682,45 @@ postgres_typed_sql_analyze(PG_FUNCTION_ARGS)
     pfree(param_usage_evidence);
   }
 
-  PG_RETURN_TEXT_P(cstring_to_text(out.data));
+  return cstring_to_text_with_len(out.data, out.len);
+}
+
+Datum
+postgres_typed_sql_analyze(PG_FUNCTION_ARGS)
+{
+  PG_RETURN_TEXT_P(analyze_statement(PG_GETARG_TEXT_PP(0)));
+}
+
+/* Each source has its own parameter namespace and scratch memory. Keep only
+ * the serialized results in the caller's context between statements. */
+Datum
+postgres_typed_sql_analyze_batch(PG_FUNCTION_ARGS)
+{
+  ArrayType *sources = PG_GETARG_ARRAYTYPE_P(0);
+  Datum *values;
+  int count;
+  MemoryContext scratch;
+
+  if (ARR_NDIM(sources) == 0)
+    PG_RETURN_ARRAYTYPE_P(construct_empty_array(TEXTOID));
+  if (ARR_NDIM(sources) != 1)
+    ereport(ERROR, (errmsg("expected a one-dimensional SQL array")));
+  deconstruct_array(sources, TEXTOID, -1, false, TYPALIGN_INT,
+                    &values, NULL, &count);
+  scratch = AllocSetContextCreate(CurrentMemoryContext, "typed SQL statement",
+                                  ALLOCSET_DEFAULT_SIZES);
+  for (int i = 0; i < count; i++)
+  {
+    MemoryContext parent;
+    text *result;
+
+    CHECK_FOR_INTERRUPTS();
+    parent = MemoryContextSwitchTo(scratch);
+    result = analyze_statement(DatumGetTextPP(values[i]));
+    MemoryContextSwitchTo(parent);
+    values[i] = PointerGetDatum(PG_DETOAST_DATUM_COPY(PointerGetDatum(result)));
+    MemoryContextReset(scratch);
+  }
+  MemoryContextDelete(scratch);
+  PG_RETURN_ARRAYTYPE_P(construct_array(values, count, TEXTOID, -1, false, TYPALIGN_INT));
 }

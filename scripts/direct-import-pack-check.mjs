@@ -8,6 +8,7 @@ import { resolve } from 'node:path'
 import { verifyMapperLanguageServer, verifyMapperWatch } from './content-mapper-typescript-check.mjs'
 
 const root = resolve(import.meta.dirname, '..')
+const { devDependencies } = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'))
 const consumer = resolve(root, 'artifacts/direct-import-consumer')
 const packs = resolve(root, 'artifacts/direct-import-pack')
 await rm(consumer, { recursive: true, force: true })
@@ -23,8 +24,8 @@ run('npm', [
   '--no-audit',
   '--no-fund',
   resolve(packs, filename),
-  'typescript@7.1.0-beta',
-  'esbuild@0.25.12',
+  `tsrs@${devDependencies.tsrs}`,
+  `esbuild@${devDependencies.esbuild}`,
 ])
 for (const entry of await readdir(resolve(root, 'test/consumer'))) {
   if (entry.endsWith('.typed.sql') || entry === 'schema.sql' || entry === 'runtime-facade.mts') {
@@ -60,8 +61,8 @@ await writeFile(
     ],
   })
 )
-const tsc = resolve(consumer, 'node_modules/typescript/bin/tsc')
-const check = (...args) => run(process.execPath, [tsc, '-p', 'tsconfig.json', ...args])
+const tsrs = resolve(consumer, 'node_modules/tsrs/bin/tsrs')
+const check = (...args) => run(process.execPath, [tsrs, '-p', 'tsconfig.json', '--pretty', 'false', ...args])
 async function snapshot(directory) {
   const hash = createHash('sha256')
   for (const entry of (await readdir(directory, { withFileTypes: true })).sort((a, b) =>
@@ -88,7 +89,27 @@ findWidget.query({code: 'x'})
 `
 )
 const config = JSON.parse(await readFile(resolve(consumer, 'tsconfig.json'), 'utf8'))
+const projectFile = resolve(consumer, 'postgres-typed-sql.config.mjs')
+const originalConfig = await readFile(projectFile, 'utf8')
+await writeFile(projectFile, originalConfig.replace('export default {', 'export default {cache:{deterministic:true},'))
+const receipt = JSON.parse(
+  run(process.execPath, [resolve(installed, 'dist/cli.js'), 'prepare', '--output', 'prepared.bin'])
+)
+const options = config.contentMappers[0].options
+options.prepared = { file: 'prepared.bin', sha256: receipt.sha256 }
+options.declarations = true
+await writeFile(resolve(consumer, 'tsconfig.json'), JSON.stringify(config))
+check('--runExternalCode')
 config.files.push('invalid.mts')
+await writeFile(resolve(consumer, 'tsconfig.json'), JSON.stringify(config))
+assert.throws(
+  () => check('--runExternalCode'),
+  (e) => e.stdout?.includes('invalid.mts') && e.stdout.includes('error TS')
+)
+delete options.prepared
+delete options.declarations
+await writeFile(projectFile, originalConfig)
+await rm(resolve(consumer, 'prepared.bin'))
 await writeFile(resolve(consumer, 'tsconfig.json'), JSON.stringify(config))
 assert.throws(
   () => check('--runExternalCode'),
@@ -255,11 +276,12 @@ try {
 }
 await verifyMapperLanguageServer({
   root: resolve(consumer, 'lsp'),
-  typescriptPackage: resolve(consumer, 'node_modules/typescript'),
+  workspace: consumer,
+  tsrs,
 })
 await verifyMapperWatch({
   root: resolve(consumer, 'watch'),
-  typescriptPackage: resolve(consumer, 'node_modules/typescript'),
+  tsrs,
 })
 await rm(resolve(consumer, 'watch'), { recursive: true, force: true })
 await rm(resolve(consumer, 'lsp'), { recursive: true, force: true })
@@ -279,5 +301,5 @@ for (const file of await readdir(consumer)) {
 run(process.execPath, ['output/execute.mjs'])
 assert.equal(await snapshot(installed), before)
 process.stdout.write(
-  'Packed direct imports verified with TypeScript 7.1.0-beta and esbuild 0.25.12. Permission, negative typing, callable runtime, no generation, runtime separation, and package immutability passed.\n'
+  `Packed direct imports verified with tsrs ${devDependencies.tsrs} and esbuild ${devDependencies.esbuild}. Live and prepared types, permission, negative typing, watch, language server, runtime separation, and package immutability passed.\n`
 )

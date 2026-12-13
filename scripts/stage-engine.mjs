@@ -75,3 +75,11 @@ for (const result of await compression) {
   await writeFile(`${path}.gz`, bytes)
   await rm(path)
 }
+
+// Ship matching PGXS sources for users who explicitly select native PostgreSQL.
+const nativeSource = resolve(projectRoot, 'engine/postgres_typed_sql_analyzer')
+const pgxs = resolve(projectRoot, 'dist/native/postgres')
+await mkdir(pgxs, { recursive: true })
+for (const file of await readdir(nativeSource)) {
+  if (file === 'Makefile' || /\.[ch]$/u.test(file)) await cp(resolve(nativeSource, file), resolve(pgxs, file))
+}

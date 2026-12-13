@@ -5,24 +5,33 @@ import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { MessageChannel, type MessagePort } from 'node:worker_threads'
 
-import { jsonbContractProjectionPaths, resolveConfig, type PostgresTypedSqlConfig } from './config.js'
+import {
+  jsonbContractProjectionPaths,
+  resolveConfig,
+  type PostgresTypedSqlConfig,
+  type ResolvedPostgresTypedSqlConfig,
+} from './config.js'
 import { trackConfigImports } from './config-loader-sync.js'
-import { createAnalysisDatabase } from './engine.js'
+import { cacheSlot, digest, portablePath } from './artifact-io.js'
+import { statementCache } from './analysis-cache.js'
+import { nativeInputs } from './native-engine.js'
+import { createAnalysisDatabase, postgresVersionNum } from './engine.js'
 import {
   analyzeTypedSqlSource,
+  compileTypedSqlSource,
   analyzeTypedSqlSources,
   findTypedSqlFiles,
   type QuerySourceAnalyzerContext,
 } from './generator.js'
 import { buildCatalogTypes } from './catalog-generator.js'
 import { enableAnalysisCatalogReuse } from './analyzer-ir.js'
-import { projectAnalysisVersion, type WorkerProjectReply } from './project-facts.js'
+import { projectAnalysisVersion, type QueryAnalysis, type WorkerProjectReply } from './project-facts.js'
 import { verifyInBatches } from './verify-inputs.js'
 
 const watched = new Set<string>()
 let dependencyPort: MessagePort | undefined
 let syncHooks: ReturnType<typeof trackConfigImports>
-let session: (QuerySourceAnalyzerContext & { previousSnapshotId?: number }) | undefined
+let session: QuerySourceAnalyzerContext | undefined
 let queue = Promise.resolve()
 
 process.on('disconnect', () => {
@@ -62,7 +71,11 @@ async function engineInputFiles(directory: string): Promise<string[]> {
 async function main(): Promise<void> {
   const configPath = process.argv[2]
   if (!configPath) throw new Error('A configuration path is required.')
-  watched.add(configPath)
+  const inline =
+    process.argv[4] === 'inline'
+      ? new Promise<ResolvedPostgresTypedSqlConfig>((accept) => process.once('message', accept))
+      : undefined
+  if (!inline) watched.add(configPath)
   const declared: unknown = JSON.parse(process.argv[3] ?? '[]')
   if (!Array.isArray(declared) || !declared.every((path: unknown) => typeof path === 'string'))
     throw new Error('Invalid configuration dependency paths.')
@@ -86,13 +99,17 @@ async function main(): Promise<void> {
       transferList: [port2],
     })
   }
-  const module: { default?: PostgresTypedSqlConfig } = await import(pathToFileURL(configPath).href)
-  if (!module.default || typeof module.default !== 'object')
-    throw new Error('Configuration must default-export an object.')
-  const config = resolveConfig({
-    ...module.default,
-    rootDir: resolve(dirname(configPath), module.default.rootDir ?? '.'),
-  })
+  const config = inline
+    ? await inline
+    : await (async () => {
+        const module: { default?: PostgresTypedSqlConfig } = await import(pathToFileURL(configPath).href)
+        if (!module.default || typeof module.default !== 'object')
+          throw new Error('Configuration must default-export an object.')
+        return resolveConfig({
+          ...module.default,
+          rootDir: resolve(dirname(configPath), module.default.rootDir ?? '.'),
+        })
+      })()
   const dependencies = await dependencySnapshot()
   syncHooks?.seal()
   for (const [path] of dependencies) watched.add(path)
@@ -119,11 +136,15 @@ async function main(): Promise<void> {
     if (!isAbsolute(toolRelativePath) && toolRelativePath !== '..' && !toolRelativePath.startsWith(`..${sep}`)) continue
     throw new Error(`SQL configuration source was not observed. Restart without preloading this module: ${path}`)
   }
+  const configInputs = inputs.slice()
   for (const [path, content] of schemas) inputs.push([path, createHash('sha256').update(content).digest('hex')])
   for (const [path, content] of projectionContents)
     inputs.push([path, createHash('sha256').update(content).digest('hex')])
   inputs.sort(([left], [right]) => left.localeCompare(right))
   const enginePaths = await engineInputFiles(fileURLToPath(new URL('./vendor/', import.meta.url)))
+  if (config.native) {
+    enginePaths.push(...(await nativeInputs(config.native)))
+  }
   for (const path of enginePaths) {
     inputs.push([
       path,
@@ -134,7 +155,97 @@ async function main(): Promise<void> {
   }
   const producer = await readFile(new URL('../package.json', import.meta.url), 'utf8')
   const packageInfo: { version: string } = JSON.parse(producer)
-  const hash = createHash('sha256').update(JSON.stringify({ config, inputs, producer }))
+  const root = config.rootDir
+  const local = (path: string) => portablePath(root, path)
+  const key = (items: unknown) => digest(JSON.stringify(items))
+  let configIdentity = key({ config, inputs, producer })
+  let compiler = ''
+  let schemaCompiler = ''
+  const schema = key(schemas.map(([path, text]) => [local(path), digest(text)]))
+  if (config.cache) {
+    if (!syncHooks) throw new Error('Persistent SQL analysis requires Node.js 22.15 or newer.')
+    const files = (await readdir(toolDirectory)).filter((name) => name.endsWith('.js')).sort()
+    const code = await Promise.all(
+      files.map(async (name) => [name, digest(await readFile(resolve(toolDirectory, name)))])
+    )
+    const assets = new Map(inputs)
+    const engine = enginePaths.map((path) => [portablePath(toolDirectory, path), assets.get(path)])
+    const configSources = configInputs
+      .map(([path, hash]) => {
+        const tool = portablePath(toolDirectory, path)
+        return [tool.startsWith('../') ? 'project/' + local(path) : 'compiler/' + tool, hash] as const
+      })
+      .sort(([a], [b]) => (a < b ? -1 : a === b ? 0 : 1))
+    const normalized = {
+      ...config,
+      rootDir: '.',
+      include: config.include.map(local),
+      schemaFiles: config.schemaFiles.map(local),
+      typesOutput: local(config.typesOutput),
+      cache: { schema: config.cache.schema },
+    }
+    schemaCompiler = key([2, process.version, projectAnalysisVersion, code, engine, producer, config.extensions])
+    compiler = key([schemaCompiler, normalized, configSources])
+    configIdentity = key([compiler, schema, [...projectionContents].map(([path, text]) => [local(path), digest(text)])])
+  }
+  const cache =
+    config.cache &&
+    statementCache({
+      root,
+      directory: config.cache.directory,
+      compiler,
+      schema,
+      identity: configIdentity,
+      schemas: schemaContents,
+      projections: projectionContents,
+      plain: !config.extensions.length && !config.jsonbFunctionContracts.length && !config.native,
+    })
+  const catalogKey = key([compiler, schema])
+  const catalogSlot = config.cache && cacheSlot(config.cache.directory, catalogKey, catalogKey, 'catalog')
+  let prefix = schemaCompiler
+  const store = config.cache
+  const schemaCache = store?.schema
+    ? schemas.map(([path, sql], index) => {
+        prefix = key([prefix, local(path), digest(sql)])
+        // Bound the number of retained checkpoints for long migration sequences.
+        if (index !== schemas.length - 1 && (index + 1) % Math.ceil(schemas.length / 4) !== 0) return
+        return cacheSlot(
+          store.directory,
+          key([schemaCompiler, local(config.schemaFiles[0] ?? root), index]),
+          prefix,
+          'schema'
+        )
+      })
+    : undefined
+  let prior: { id: number; statements: Map<string, QueryAnalysis> } | undefined
+  async function getSession() {
+    if (!session) {
+      const database = await createAnalysisDatabase({
+        extensions: config.extensions,
+        native: config.native,
+        schemaFiles: config.schemaFiles,
+        schemaCache,
+        readSchemaFile: async (path) => {
+          const content = schemaContents.get(path)
+          if (content === undefined) throw new Error(`Missing schema snapshot ${path}.`)
+          return content
+        },
+      })
+      session = {
+        database,
+        config,
+        projectionContents,
+        sharedProjections: config.assumeRepeatableProjectionAnalysis || cache ? {} : undefined,
+        previousStatements: config.assumeRepeatableStatementAnalysis && !cache ? new Map() : undefined,
+      }
+      if (config.assumeStableAnalysisCatalog || cache) {
+        enableAnalysisCatalogReuse(database, {
+          reuseIndexAnalysis: !!cache || config.assumeRepeatableStatementAnalysis === true,
+        })
+      }
+    }
+    return session
+  }
   const watchedFiles = [...watched].sort()
   dependencyPort?.close()
   dependencyPort = undefined
@@ -143,94 +254,106 @@ async function main(): Promise<void> {
     (message: {
       id: number
       previousSnapshotId?: number
-      operation: 'compile' | 'analyze' | 'project' | 'inventory' | 'catalog'
+      paths: string[]
+      operation: 'changes' | 'compile' | 'declarations' | 'analyze' | 'project' | 'inventory' | 'catalog'
       sourcePath: string
       content: string
     }) => {
       queue = queue.then(async () => {
         try {
           syncHooks?.assertNoLateImports()
-          if (!syncHooks && message.operation !== 'compile')
+          if (!syncHooks && message.operation !== 'compile' && message.operation !== 'declarations')
             throw new Error('Project analysis requires Node.js 22.15 or newer to track configuration imports safely.')
           const inventory = async () => (await findTypedSqlFiles(config, ['.typed.sql'])).toSorted()
           let result: unknown
+          let hit: boolean | undefined
           if (message.operation === 'inventory') {
             result = await inventory()
+          } else if (message.operation === 'catalog') {
+            const saved = await catalogSlot?.read()
+            if (saved) result = saved.toString('utf8')
+            else {
+              const text = await buildCatalogTypes((await getSession()).database, config)
+              syncHooks?.assertNoLateImports()
+              await catalogSlot?.write(Buffer.from(text))
+              result = text
+            }
+          } else if (message.operation === 'changes' && cache) {
+            const { statements, reused } = await cache.project(message.paths, getSession, true)
+            result = { statements, reused }
+          } else if (message.operation === 'project') {
+            const paths = await inventory()
+            const cached = await cache?.project(paths, getSession)
+            const statements =
+              cached?.statements ?? (await analyzeTypedSqlSources({ ...(await getSession()), sourcePaths: paths }))
+            if (JSON.stringify(paths) !== JSON.stringify(await inventory()))
+              throw new Error('SQL inventory changed during analysis.')
+            await verifyInBatches(statements, async (statement) => {
+              const content = await readFile(statement.source)
+              if (createHash('sha256').update(content).digest('hex') !== statement.sourceSha256)
+                throw new Error(`SQL input changed during analysis: ${statement.source}`)
+            })
+            syncHooks?.assertNoLateImports()
+            await cached?.commit()
+            const previous = prior && message.previousSnapshotId === prior.id ? prior.statements : undefined
+            const payload = previous
+              ? statements.map((statement) =>
+                  previous.get(statement.source) === statement ? statement.source : statement
+                )
+              : statements
+            if (cache || session?.previousStatements) {
+              const map = new Map(statements.map((statement) => [statement.source, statement]))
+              if (session?.previousStatements) session = { ...session, previousStatements: map }
+              prior = { id: message.id, statements: map }
+            }
+            result = {
+              version: projectAnalysisVersion,
+              producer: { name: 'postgres-typed-sql', version: packageInfo.version },
+              postgresVersionNum: session?.database.postgresVersionNum ?? postgresVersionNum,
+              rootDir: config.rootDir,
+              include: config.include,
+              extensions: config.extensions,
+              statements: payload,
+              snapshotId: prior?.id,
+              ...(cached
+                ? {
+                    reuse: {
+                      hits: cached.reused,
+                      misses: statements.length - cached.reused,
+                      databaseOpened: !!session,
+                    },
+                  }
+                : {}),
+            } satisfies WorkerProjectReply
           } else {
-            if (!session) {
-              const database = await createAnalysisDatabase({
-                extensions: config.extensions,
-                schemaFiles: config.schemaFiles,
-                readSchemaFile: async (path) => {
-                  const content = schemaContents.get(path)
-                  if (content === undefined) throw new Error(`Missing schema snapshot ${path}.`)
-                  return content
-                },
-              })
-              session = {
-                database,
-                config,
-                projectionContents,
-                sharedProjections: config.assumeRepeatableProjectionAnalysis ? {} : undefined,
-                previousStatements: config.assumeRepeatableStatementAnalysis ? new Map() : undefined,
-              }
-              if (config.assumeStableAnalysisCatalog) {
-                enableAnalysisCatalogReuse(database, {
-                  reuseIndexAnalysis: config.assumeRepeatableStatementAnalysis === true,
-                })
-              }
-            }
-            const { database } = session
-            if (message.operation === 'catalog') {
-              result = await buildCatalogTypes(database, config)
-            } else if (message.operation === 'project') {
-              const paths = await inventory()
-              const statements = await analyzeTypedSqlSources({ ...session, sourcePaths: paths })
-              if (JSON.stringify(paths) !== JSON.stringify(await inventory()))
-                throw new Error('SQL inventory changed during analysis.')
-              await verifyInBatches(statements, async (statement) => {
-                const content = await readFile(statement.source)
-                if (createHash('sha256').update(content).digest('hex') !== statement.sourceSha256)
-                  throw new Error(`SQL input changed during analysis: ${statement.source}`)
-              })
-              const previous = session.previousStatements
-              const payload =
-                previous &&
-                message.previousSnapshotId !== undefined &&
-                message.previousSnapshotId === session.previousSnapshotId
-                  ? statements.map((statement) =>
-                      previous.get(statement.source) === statement ? statement.source : statement
-                    )
-                  : statements
-              if (previous) {
-                previous.clear()
-                for (const statement of statements) previous.set(statement.source, statement)
-                session.previousSnapshotId = message.id
-              }
-              result = {
-                version: projectAnalysisVersion,
-                producer: { name: 'postgres-typed-sql', version: packageInfo.version },
-                postgresVersionNum: database.postgresVersionNum,
-                rootDir: config.rootDir,
-                include: config.include,
-                extensions: config.extensions,
-                statements: payload,
-                snapshotId: session.previousSnapshotId,
-              } satisfies WorkerProjectReply
-            } else {
-              result = await analyzeTypedSqlSource({ ...message, ...session })
-            }
+            const declarations = message.operation === 'declarations'
+            if (cache) {
+              const saved = await cache.lookup(message.sourcePath, message.content)
+              hit = !!saved
+              const query =
+                saved ?? (await analyzeTypedSqlSource({ ...message, ...(await getSession()), declarations: true }))
+              syncHooks?.assertNoLateImports()
+              if (!saved) await cache.remember(query, message.content)
+              result = message.operation === 'analyze' ? query : declarations ? query.declarationText : query.moduleText
+            } else if (message.operation === 'analyze') {
+              result = await analyzeTypedSqlSource({ ...message, ...(await getSession()) })
+            } else result = await compileTypedSqlSource({ ...message, ...(await getSession()) }, declarations)
           }
           syncHooks?.assertNoLateImports()
           process.send?.({
             id: message.id,
-            result: message.operation === 'compile' ? (result as { moduleText: string }).moduleText : result,
+            databaseOpened: !!session,
+            ...(hit !== undefined
+              ? { reuse: { hits: hit ? 1 : 0, misses: hit ? 0 : 1, databaseOpened: !!session } }
+              : {}),
+            result,
           })
         } catch (error) {
           try {
             await session?.database.close()
           } finally {
             session = undefined
+            prior = undefined
           }
           process.send?.({ id: message.id, error: error instanceof Error ? error.message : String(error) })
         }
@@ -238,7 +361,8 @@ async function main(): Promise<void> {
     }
   )
   process.send?.({
-    configIdentity: hash.digest('hex'),
+    configIdentity,
+    cacheDirectory: config.cache?.directory,
     watchedFiles,
     rootDir: config.rootDir,
     include: config.include,

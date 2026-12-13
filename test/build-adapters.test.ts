@@ -133,3 +133,45 @@ test('Vite refreshes when a large optional helper appears or disappears', async 
     await rm(f.root, { recursive: true, force: true })
   }
 })
+
+test('prepared bundlers share immutable runtime modules and reject changed content', async (t) => {
+  const f = await fixture()
+  t.after(() => rm(f.root, { recursive: true, force: true }))
+  const { openQueryProject } = await import('../src/project.js')
+  const { postgresTypedSql: esbuildPlugin } = await import('../src/esbuild.js')
+  const { build } = await import('esbuild')
+  const sql = 'select display_name from widget'
+  await writeFile(
+    f.config,
+    (await readFile(f.config, 'utf8')).replace('export default {', 'export default {cache:{deterministic:true},')
+  )
+  await writeFile(f.source, sql)
+  const project = await openQueryProject(f.config)
+  const prepared = await project.prepare().finally(() => project.close())
+  const receipt = await prepared.write(join(f.root, 'modules.pts'))
+  const options = { config: f.config, prepared: { ...receipt, file: 'modules.pts' } }
+  const loader = new SqlBuildProject(options)
+  t.after(() => loader.close())
+  assert.equal(await loader.compile(f.source, sql), prepared.compile(f.source, sql))
+  assert.ok(loader.watchedFiles.includes(receipt.file))
+  await assert.rejects(loader.compile(f.source, sql + ' '), /does not match/u)
+  const vite = postgresTypedSql(options)
+  t.after(() => vite.closeBundle())
+  const watched: string[] = []
+  const transformed = await vite.transform.call({ addWatchFile: (file) => watched.push(file) }, sql, f.source)
+  assert.match(transformed?.code ?? '', /displayName/u)
+  assert.ok(watched.includes(receipt.file))
+  const bundle = async () =>
+    build({
+      entryPoints: [f.source],
+      bundle: true,
+      write: false,
+      format: 'esm',
+      packages: 'external',
+      logLevel: 'silent',
+      plugins: [esbuildPlugin(options)],
+    })
+  assert.match((await bundle()).outputFiles[0]?.text ?? '', /displayName/u)
+  await writeFile(f.source, sql + ' ')
+  await assert.rejects(bundle(), /does not match/u)
+})

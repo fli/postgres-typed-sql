@@ -227,7 +227,13 @@ function isSubscriptSliceDelimiter(
   )
 }
 
-export function compileNamedParameters(sql: string, sourceFile = 'typed SQL'): CompiledNamedParameters {
+export type SqlNameVisitor = (kind: 'word' | 'quoted' | 'parameter', name: string, offset: number) => void
+
+export function compileNamedParameters(
+  sql: string,
+  sourceFile = 'typed SQL',
+  visit?: SqlNameVisitor
+): CompiledNamedParameters {
   const chunks: string[] = []
   const parameterNames: string[] = []
   const placeholderByName = new Map<string, number>()
@@ -246,6 +252,7 @@ export function compileNamedParameters(sql: string, sourceFile = 'typed SQL'): C
       protectedToken = true
     } else if (character === '"') {
       protectedEnd = quotedEnd(sql, index, '"', false)
+      visit?.('quoted', sql.slice(index + 1, protectedEnd - 1), index + 1)
       protectedToken = true
     } else if (character === '-' && sql[index + 1] === '-') {
       protectedEnd = lineCommentEnd(sql, index)
@@ -276,6 +283,7 @@ export function compileNamedParameters(sql: string, sourceFile = 'typed SQL'): C
     if (isNamedParameterStart(character)) {
       const identifierEnd = unquotedIdentifierEnd(sql, index)
       const identifier = sql.slice(index, identifierEnd).toLowerCase()
+      visit?.('word', sql.slice(index, identifierEnd), index)
       const qualified = isDotCodeToken(lastCodeToken)
       const bracketFrame = bracketFrames.at(-1)
       if (bracketFrame?.kind === 'subscript' && !qualified) {
@@ -358,6 +366,7 @@ export function compileNamedParameters(sql: string, sourceFile = 'typed SQL'): C
     const name = sql.slice(index + 1, nameEnd)
     let placeholder = placeholderByName.get(name)
     if (placeholder === undefined) {
+      visit?.('parameter', name, index + 1)
       parameterNames.push(name)
       placeholder = parameterNames.length
       placeholderByName.set(name, placeholder)

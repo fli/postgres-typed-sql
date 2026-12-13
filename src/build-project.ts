@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
+import { readPrepared } from './prepared-project.js'
 import {
   matchesVerifiedInput,
   openQueryProject,
@@ -9,9 +10,32 @@ import {
   type QueryProjectOptions,
 } from './query-project.js'
 
+export type BuildSession = Pick<QueryProject, 'watchedFiles' | 'compile' | 'close'>
+
+export async function openBuildSession(options: QueryProjectOptions, signal?: AbortSignal): Promise<BuildSession> {
+  const project = await openQueryProject(options.config, { signal, configDependencies: options.configDependencies })
+  if (!options.prepared) return project
+  const file = resolve(dirname(options.config), options.prepared.file)
+  const watchedFiles = [...project.watchedFiles, file]
+  try {
+    const prepared = await readPrepared(project, { file, sha256: options.prepared.sha256 })
+    return {
+      watchedFiles,
+      async compile(path, text) {
+        return prepared.compile(path, text)
+      },
+      close: () => project.close(),
+    }
+  } catch (error) {
+    throw new QueryProjectError(error instanceof Error ? error.message : String(error), watchedFiles)
+  } finally {
+    await project.close()
+  }
+}
+
 type WatchedFile = { path: string; hash: string }
 
-async function scanWatchedFiles(project: QueryProject, previous?: WatchedFile[]) {
+async function scanWatchedFiles(project: BuildSession, previous?: WatchedFile[]) {
   const files = previous ?? []
   let changed = false
   let index = 0
@@ -39,7 +63,7 @@ async function scanWatchedFiles(project: QueryProject, previous?: WatchedFile[])
 
 export class SqlBuildProject {
   readonly #options: QueryProjectOptions
-  #active: { project: QueryProject; files: WatchedFile[] } | undefined
+  #active: { project: BuildSession; files: WatchedFile[] } | undefined
   #queue: Promise<void> = Promise.resolve()
   #watchedFiles: readonly string[]
   #closed = false
@@ -73,13 +97,17 @@ export class SqlBuildProject {
     return this.#enqueue(async () => {
       if (this.#closed) throw new Error('SQL build project is closed.')
       try {
-        if (this.#active && (await scanWatchedFiles(this.#active.project, this.#active.files)).changed)
+        if (
+          this.#active &&
+          !this.#options.prepared &&
+          (await scanWatchedFiles(this.#active.project, this.#active.files)).changed
+        )
           await this.#discard()
         if (!this.#active) {
-          const project = await openQueryProject(this.#options.config, this.#options)
+          const project = await openBuildSession(this.#options)
           this.#watchedFiles = project.watchedFiles
           try {
-            this.#active = { project, files: (await scanWatchedFiles(project)).files }
+            this.#active = { project, files: this.#options.prepared ? [] : (await scanWatchedFiles(project)).files }
           } catch (error) {
             await project.close()
             throw error
