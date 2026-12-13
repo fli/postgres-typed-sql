@@ -14,7 +14,7 @@ import type {
   WorkerProjectReply,
 } from './project-facts.js'
 import type { ResolvedPostgresTypedSqlConfig } from './config.js'
-import { deepFreeze, readIndex, writeIndex } from './analysis-index.js'
+import { analysisIndex, appendIndex, deepFreeze, readIndex, writeIndex } from './analysis-index.js'
 import { sourceHashes, inventoryReaders, type ScanBoundary } from './project-files.js'
 import { cacheSlot } from './artifact-io.js'
 import { readPrepared, refreshPrepared, createPrepared, type PreparedSnapshot } from './prepared-project.js'
@@ -82,6 +82,7 @@ export const incrementalServices = new WeakMap<
   QueryProject,
   {
     changes(paths: readonly string[], authoritative?: boolean): Promise<QueryAnalysis[]>
+    persist(changes: readonly QueryAnalysis[], removed: readonly string[]): Promise<void>
     config: ResolvedPostgresTypedSqlConfig
   }
 >()
@@ -283,7 +284,7 @@ async function startProject(
             : undefined
         const index =
           'cacheDirectory' in message && typeof message.cacheDirectory === 'string'
-            ? cacheSlot(message.cacheDirectory, identity, identity, 'facts')
+            ? analysisIndex(message.cacheDirectory, identity)
             : undefined
         let lastSnapshot: { id: number; analysis: WeakRef<ProjectAnalysis> } | undefined
         const request = async (
@@ -365,6 +366,7 @@ async function startProject(
                 'version' | 'producer' | 'postgresVersionNum' | 'extensions'
               >)
             : undefined
+        if (metadata) deepFreeze(metadata)
         // Only fan out cold requests. Each helper owns an independent session,
         // and the parent verifies the combined ordered snapshot before export.
         async function parallelCold(): Promise<WorkerProjectReply | undefined> {
@@ -511,6 +513,7 @@ async function startProject(
                   deepFreeze(inputs)
                   const hit = Object.freeze({
                     ...cached,
+                    ...metadata,
                     configIdentity: identity,
                     inputs,
                     statements: Object.freeze(statements),
@@ -521,7 +524,18 @@ async function startProject(
                   } else if (JSON.stringify(paths) !== JSON.stringify(await inventory('end'))) {
                     throw new Error('SQL inventory changed. Refresh the project analysis.')
                   }
-                  if (changed.length || paths.length !== cached.statements.length) await writeIndex(index, hit)
+                  if (changed.length || paths.length !== cached.statements.length || index.frames >= 64) {
+                    const removed = cached.statements.filter((q) => !hashes.has(q.source)).map((q) => q.source)
+                    if (
+                      !(await appendIndex(
+                        index,
+                        rootDir,
+                        changed.map((path) => byPath.get(path)!),
+                        removed
+                      ))
+                    )
+                      await writeIndex(index, hit)
+                  }
                   metrics.analysisIndexHits++
                   lastReuse = { hits: paths.length - misses, misses, databaseOpened }
                   return hit
@@ -583,6 +597,9 @@ async function startProject(
           deepFreeze(resolved)
           incrementalServices.set(project, {
             config: resolved,
+            async persist(changes, removed) {
+              if (index) await appendIndex(index, rootDir, changes, removed)
+            },
             async changes(paths, authoritative) {
               const { statements, reused } = (await request(
                 'changes',

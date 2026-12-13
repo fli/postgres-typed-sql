@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
-import { resolve } from 'node:path'
-import { portablePath, type CacheSlot } from './artifact-io.js'
+import { join, resolve } from 'node:path'
+import { appendFile, readFile, stat } from 'node:fs/promises'
+import { cacheSlot, digest, portablePath, publish } from './artifact-io.js'
 import type { ProjectAnalysis, QueryAnalysis } from './project-facts.js'
 
 // Byte lengths index the concatenated UTF-8 payload. The same sections back
@@ -93,7 +94,85 @@ export function decodeLeaf(root: string, bytes: Buffer) {
   return query
 }
 
-export async function writeIndex(slot: CacheSlot, project: ProjectAnalysis) {
+// Each append is independently framed and checksummed. A racing compactor can
+// discard a hint, but inventory and source validation always run on restoration.
+const maxJournal = 4 * 1024 * 1024
+const maxFrames = 64
+export function analysisIndex(directory: string, identity: string) {
+  return {
+    slot: cacheSlot(directory, identity, identity, 'facts'),
+    journal: join(directory, digest(identity) + '.journal'),
+    base: '',
+    size: 0,
+    frames: 0,
+  }
+}
+type Index = ReturnType<typeof analysisIndex>
+
+export async function appendIndex(
+  index: Index,
+  root: string,
+  changes: readonly QueryAnalysis[],
+  removed: readonly string[]
+) {
+  if (!index.base || index.frames >= maxFrames || changes.length + removed.length > 64) return false
+  if (!changes.length && !removed.length) return true
+  const rows = changes.map((q) => record(root, q))
+  const payload = Buffer.concat([
+    Buffer.from(JSON.stringify([rows.map((row) => row.entry), removed.map((path) => portablePath(root, path))]) + '\n'),
+    ...rows.map((row) => row.bytes),
+  ])
+  const length = Buffer.alloc(4)
+  length.writeUInt32LE(payload.length)
+  const frame = Buffer.concat([Buffer.from('pts-1 ' + index.base + ' ' + digest(payload) + '\n'), length, payload])
+  if (index.size + frame.length > maxJournal) return false
+  try {
+    await appendFile(index.journal, frame, { mode: 0o600 })
+    index.size += frame.length
+    index.frames++
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function replay(index: Index, root: string, statements: QueryAnalysis[]) {
+  const info = await stat(index.journal).catch(() => undefined)
+  if (!info?.size) return statements
+  index.size = info.size
+  if (info.size > maxJournal) return statements
+  const bytes = await readFile(index.journal)
+  const results = new Map(statements.map((q) => [q.source, q]))
+  let pos = 0
+  try {
+    while (pos < bytes.length) {
+      if (++index.frames > maxFrames) break
+      const prefix = bytes.toString('ascii', pos, pos + 136)
+      const length = bytes.readUInt32LE(pos + 136)
+      const payload = bytes.subarray(pos + 140, pos + 140 + length)
+      if (length !== payload.length || prefix !== 'pts-1 ' + index.base + ' ' + digest(payload) + '\n')
+        throw new Error('Invalid SQL journal.')
+      const end = payload.indexOf(10)
+      if (end < 0) throw new Error('Missing SQL journal header.')
+      const [entries, removed]: [Entry[], string[]] = JSON.parse(payload.toString('utf8', 0, end))
+      for (const path of removed) results.delete(resolve(root, path))
+      let offset = end + 1
+      for (const entry of entries) {
+        const row = decodeRecord(root, entry, payload, offset)
+        results.set(row.query.source, row.query)
+        offset = row.offset
+      }
+      if (offset !== length) throw new Error('Invalid SQL journal size.')
+      pos += 140 + length
+    }
+    return [...results.values()]
+  } catch {
+    index.frames = maxFrames
+    return statements
+  }
+}
+
+export async function writeIndex(index: Index, project: ProjectAnalysis) {
   const { producer, version, postgresVersionNum, extensions } = project
   const chunks: Buffer[] = []
   const header: Header = { format: 1, producer, version, postgresVersionNum, extensions, entries: [] }
@@ -103,11 +182,17 @@ export async function writeIndex(slot: CacheSlot, project: ProjectAnalysis) {
     header.entries.push(entry)
     chunks.push(bytes)
   }
-  await slot.write(Buffer.concat([Buffer.from(JSON.stringify(header) + '\n'), ...chunks]))
+  const bytes = Buffer.from(JSON.stringify(header))
+  index.base = digest(bytes)
+  index.size = index.frames = 0
+  await index.slot.write(Buffer.concat([bytes, Buffer.from('\n'), ...chunks]))
+  // Empty the old journal atomically. Stale frames from a different base are ignored.
+  await publish(index.journal, Buffer.alloc(0)).catch(() => {})
 }
 
-export async function readIndex(slot: CacheSlot, rootDir: string, include: readonly string[]) {
-  const bytes = await slot.read()
+export async function readIndex(index: Index, rootDir: string, include: readonly string[]) {
+  const bytes = await index.slot.read()
+  index.size = index.frames = 0
   if (!bytes) return
   try {
     const end = bytes.indexOf(10)
@@ -123,7 +208,13 @@ export async function readIndex(slot: CacheSlot, rootDir: string, include: reado
       offset = result.offset
     }
     if (offset !== bytes.length) return
-    return { ...metadata, rootDir, include: Object.freeze([...include]), statements }
+    index.base = digest(bytes.subarray(0, end))
+    return {
+      ...metadata,
+      rootDir,
+      include: Object.freeze([...include]),
+      statements: await replay(index, rootDir, statements),
+    }
   } catch {
     return
   }

@@ -14,6 +14,7 @@ import {
 import { trackConfigImports } from './config-loader-sync.js'
 import { cacheSlot, digest, portablePath } from './artifact-io.js'
 import { blockImage } from './schema-blocks.js'
+import { compatibility } from './compatibility.js'
 import { statementCache } from './analysis-cache.js'
 import { nativeReader } from './project-files.js'
 import { nativeInputs } from './native-engine.js'
@@ -165,12 +166,19 @@ async function main(): Promise<void> {
   let configIdentity = key({ config, inputs, producer })
   let compiler = ''
   let schemaCompiler = ''
+  let catalogCompiler = ''
   const schema = key(schemas.map(([path, text]) => [local(path), digest(text)]))
+  // Strip only leading SQL whitespace and complete line comments. Never
+  // touch strings, function bodies, psql commands or token boundaries.
+  const semanticSchemas = new Map(
+    schemas.map(([path, text]) => [path, text.replace(/^(?:(?:[ \t\r\n]+)|--[^\r\n]*(?:\r\n?|\n|$))+/u, '')])
+  )
+  const statementSchema = key([...semanticSchemas].map(([path, text]) => [local(path), digest(text)]))
   if (config.cache) {
     if (!syncHooks) throw new Error('Persistent SQL analysis requires Node.js 22.15 or newer.')
     const files = (await readdir(toolDirectory)).filter((name) => name.endsWith('.js')).sort()
     const code = await Promise.all(
-      files.map(async (name) => [name, digest(await readFile(resolve(toolDirectory, name)))])
+      files.map(async (name) => [name, digest(await readFile(resolve(toolDirectory, name)))] as const)
     )
     const assets = new Map(inputs)
     const engine = enginePaths.map((path) => [portablePath(toolDirectory, path), assets.get(path)])
@@ -186,11 +194,21 @@ async function main(): Promise<void> {
       include: config.include.map(local),
       schemaFiles: config.schemaFiles.map(local),
       typesOutput: local(config.typesOutput),
-      cache: { schema: config.cache.schema },
+      cache: true,
     }
-    schemaCompiler = key([2, process.version, projectAnalysisVersion, code, engine, producer, config.extensions])
-    compiler = key([schemaCompiler, normalized, configSources])
-    configIdentity = key([compiler, schema, [...projectionContents].map(([path, text]) => [local(path), digest(text)])])
+    const ids = compatibility(code, engine, config.extensions, config.native, projectAnalysisVersion)
+    schemaCompiler = ids.engine
+    compiler = key([ids.analysis, normalized, configSources])
+    catalogCompiler = key([ids.catalog, normalized, configSources])
+    configIdentity = key([
+      compiler,
+      ids.runtime,
+      ids.declarations,
+      ids.catalog,
+      configSources,
+      schema,
+      [...projectionContents].map(([path, text]) => [local(path), digest(text)]),
+    ])
   }
   const cache =
     config.cache &&
@@ -198,13 +216,14 @@ async function main(): Promise<void> {
       root,
       directory: config.cache.directory,
       compiler,
-      schema,
+      schema: statementSchema,
       identity: configIdentity,
-      schemas: schemaContents,
+      schemas: semanticSchemas,
       projections: projectionContents,
+      config,
       plain: !config.extensions.length && !config.jsonbFunctionContracts.length && !config.native,
     })
-  const catalogKey = key([compiler, schema])
+  const catalogKey = key([catalogCompiler, schema])
   const catalogSlot = config.cache && cacheSlot(config.cache.directory, catalogKey, catalogKey, 'catalog')
   let prefix = schemaCompiler
   const store = config.cache

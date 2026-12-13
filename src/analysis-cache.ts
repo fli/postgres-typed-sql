@@ -1,3 +1,4 @@
+import { catalogSignature } from './catalog-signature.js'
 import { schemaFacts } from './schema-facts.js'
 import { isUtf8 } from 'node:buffer'
 import { readFile } from 'node:fs/promises'
@@ -7,7 +8,9 @@ import type { QueryAnalysis } from './project-facts.js'
 import {
   analysisBatchSize,
   analyzeIndependentSources,
-  statementProjections,
+  resolvedStatements,
+  queryAnalysis,
+  type ResolvedTypedSql,
   type QuerySourceAnalyzerContext,
 } from './generator.js'
 
@@ -20,16 +23,21 @@ interface Inputs {
   schemas: ReadonlyMap<string, string>
   projections: ReadonlyMap<string, string>
   plain: boolean
+  config: QuerySourceAnalyzerContext['config']
 }
 
 interface SavedStatement {
-  query: QueryAnalysis
+  source: string
+  sha: string
+  statement: Omit<ResolvedTypedSql, 'sourcePath' | 'outputPath' | 'sourceFile'>
   dependencies: [string, string][]
 }
 
 export function statementCache(inputs: Inputs) {
   const { root, directory, compiler, schema, identity, projections } = inputs
-  const facts = schemaFacts(inputs)
+  const simple = schemaFacts(inputs)
+  const catalog = !simple && !inputs.config.native ? catalogSignature(inputs) : undefined
+  const facts = simple ?? catalog
   const memory = new Map<string, QueryAnalysis>()
   const validation = cacheSlot(directory, identity, identity, 'validated')
   let validated: boolean | undefined
@@ -42,10 +50,10 @@ export function statementCache(inputs: Inputs) {
     validated = true
     await validation.write(Buffer.from('ok'))
   }
-  function slot(source: string, sha: string, content: string) {
+  function slot(source: string, sha: string, content: string, version = schema) {
     const relation = facts?.fingerprint(content)
     const key = digest(
-      JSON.stringify([compiler, relation ? ['table', relation] : ['schema', schema], portablePath(root, source), sha])
+      JSON.stringify([compiler, relation ? ['table', relation] : ['schema', version], portablePath(root, source), sha])
     )
     return cacheSlot(join(directory, 'statements', key.slice(0, 2)), key, key, 'queries')
   }
@@ -53,15 +61,17 @@ export function statementCache(inputs: Inputs) {
     const sha = digest(content)
     const existing = memory.get(source)
     if (existing?.sourceSha256 === sha) return existing
-    const bytes = await slot(source, sha, content).read()
+    let bytes = await slot(source, sha, content).read()
+    const predecessor = catalog?.schemaFor(content)
+    if (!bytes && predecessor && predecessor !== schema) bytes = await slot(source, sha, content, predecessor).read()
     if (!bytes) return
     try {
-      const { query, dependencies }: SavedStatement = JSON.parse(bytes.toString('utf8'))
+      const saved: SavedStatement = JSON.parse(bytes.toString('utf8'))
+      const { statement, dependencies } = saved
       if (
-        query.source !== portablePath(root, source) ||
-        query.sourceSha256 !== sha ||
-        typeof query.moduleText !== 'string' ||
-        typeof query.declarationText !== 'string' ||
+        saved.source !== portablePath(root, source) ||
+        saved.sha !== sha ||
+        typeof statement?.sql !== 'string' ||
         !Array.isArray(dependencies)
       )
         return
@@ -69,7 +79,17 @@ export function statementCache(inputs: Inputs) {
         const text = projections.get(resolve(root, path))
         if (text === undefined || digest(text) !== hash) return
       }
-      const result = { ...query, source }
+      const result = queryAnalysis(
+        {
+          ...statement,
+          sourcePath: source,
+          sourceFile: saved.source,
+          outputPath: source.replace(/\.typed\.sql$/u, '.typed-sql.ts'),
+        },
+        sha,
+        inputs.config,
+        true
+      )
       memory.set(source, result)
       return result
     } catch {
@@ -77,15 +97,22 @@ export function statementCache(inputs: Inputs) {
     }
   }
   async function save(query: QueryAnalysis, content: string) {
-    const paths = statementProjections.get(query)
-    if (!paths) return
+    const resolved = resolvedStatements.get(query)
+    if (!resolved) return
+    const paths = resolved.projections
     const dependencies: [string, string][] = []
     for (const path of paths) {
       const text = projections.get(resolve(root, path))
       if (text === undefined) return
       dependencies.push([path, digest(text)])
     }
-    const saved: SavedStatement = { query: { ...query, source: portablePath(root, query.source) }, dependencies }
+    const { sourcePath, sourceFile: _file, outputPath: _output, ...statement } = resolved
+    const saved: SavedStatement = {
+      source: portablePath(root, sourcePath),
+      sha: query.sourceSha256,
+      statement,
+      dependencies,
+    }
     await slot(query.source, query.sourceSha256, content).write(Buffer.from(JSON.stringify(saved)))
     memory.set(query.source, query)
   }

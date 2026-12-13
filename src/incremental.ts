@@ -173,6 +173,7 @@ export async function openIncrementalProject(configPath: string, options: Option
     if (removed.length || fresh.some((q) => !treeHas(q.source))) installed = false
     for (const q of fresh)
       if (!treeHas(q.source) || tree.snapshot.analysis(q.source).sourceSha256 !== q.sourceSha256) outputs.add(q.source)
+    if (next !== tree) await currentServices().persist(fresh, removed)
     tree = next
     return next.snapshot
   }
