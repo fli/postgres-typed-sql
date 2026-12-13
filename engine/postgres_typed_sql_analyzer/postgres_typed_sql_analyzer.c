@@ -1252,9 +1252,12 @@ append_expr_specific_fields(StringInfo out, const PtsQueryScope *scope, const No
     {
       const Var *var = (const Var *) expr;
       const PtsQueryScope *owner_scope = pts_query_scope_at_level(scope, var->varlevelsup);
-      appendStringInfo(out, ",\"varno\":%u,\"varattno\":%d,\"varlevelsup\":%u",
-                       var->varno, var->varattno, var->varlevelsup);
-      append_bitmapset_field(out, "varnullingrels", var->varnullingrels);
+      appendStringInfo(out, ",\"varno\":%u,\"varattno\":%d",
+                       var->varno, var->varattno);
+      if (!scope->compact || var->varlevelsup)
+        append_int_field(out, "varlevelsup", var->varlevelsup);
+      if (!scope->compact || var->varnullingrels)
+        append_bitmapset_field(out, "varnullingrels", var->varnullingrels);
       appendStringInfoString(out, ",\"varreturningtype\":");
       append_json_string(out, var_returning_type_name(var->varreturningtype));
 
@@ -1262,8 +1265,11 @@ append_expr_specific_fields(StringInfo out, const PtsQueryScope *scope, const No
           var->varno <= list_length(owner_scope->query->rtable))
       {
         const RangeTblEntry *rte = rt_fetch(var->varno, owner_scope->query->rtable);
-        appendStringInfoString(out, ",\"rteKind\":");
-        append_json_string(out, rte_kind_name(rte->rtekind));
+        if (!scope->compact)
+        {
+          appendStringInfoString(out, ",\"rteKind\":");
+          append_json_string(out, rte_kind_name(rte->rtekind));
+        }
         append_oid_field(out, "relid", rte->relid);
         append_optional_name_field(out, "relname", OidIsValid(rte->relid) ? get_rel_name(rte->relid) : NULL);
         if (OidIsValid(rte->relid) && var->varattno > 0)
@@ -4455,6 +4461,28 @@ append_sort_group_expressions(StringInfo out, const PtsQueryScope *scope,
   appendStringInfoChar(out, ']');
 }
 
+/* Only an ordinary nonnegative int4 literal widened by PostgreSQL's
+ * built-in implicit cast can be substituted without new type resolution.
+ * Report the parsed token's byte offset. The compiler checks the exact
+ * surrounding text, including directives and every parameter. */
+static void
+append_page_literal(StringInfo out, const char *field, const Node *node)
+{
+  const FuncExpr *cast;
+  const Const *arg;
+
+  if (!node || !IsA(node, FuncExpr))
+    return;
+  cast = (const FuncExpr *) node;
+  if (cast->funcid != F_INT8_INT4 || cast->funcformat != COERCE_IMPLICIT_CAST ||
+      list_length(cast->args) != 1 || !IsA(linitial(cast->args), Const))
+    return;
+  arg = linitial_node(Const, cast->args);
+  if (arg->consttype == INT4OID && !arg->constisnull &&
+      arg->location >= 0 && DatumGetInt32(arg->constvalue) >= 0)
+    append_int_field(out, field, arg->location);
+}
+
 static void
 append_query_summary(StringInfo out, const Query *query,
                      const PtsQueryScope *parent_scope,
@@ -4503,6 +4531,12 @@ append_query_summary(StringInfo out, const Query *query,
   append_bool_field(out, "hasHavingQual", query->havingQual != NULL);
   append_bool_field(out, "hasLimitOffset", query->limitOffset != NULL);
   append_bool_field(out, "hasLimitCount", query->limitCount != NULL);
+  if (mode != PTS_NESTED && query->commandType == CMD_SELECT &&
+      query->limitOption != LIMIT_OPTION_WITH_TIES)
+  {
+    append_page_literal(out, "limitLocation", query->limitCount);
+    append_page_literal(out, "offsetLocation", query->limitOffset);
+  }
   append_bool_field(out, "limitWithTies", query->limitOption == LIMIT_OPTION_WITH_TIES);
   append_bool_field(out, "hasSetOperations", query->setOperations != NULL);
   appendStringInfoString(out, ",\"setOperation\":");

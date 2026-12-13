@@ -10,7 +10,7 @@ export function digest(data: string | Uint8Array): string {
   return createHash('sha256').update(data).digest('hex')
 }
 
-export async function publish(path: string, bytes: Uint8Array): Promise<void> {
+export async function publish(path: string, bytes: Uint8Array | readonly Uint8Array[]): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 })
   const temporary = path + '.' + randomUUID() + '.tmp'
   try {
@@ -58,9 +58,15 @@ export function cacheSlot(
       }
       return
     },
-    async write(payload: Uint8Array) {
+    async write(payload: Uint8Array, header?: Uint8Array) {
       try {
-        await publish(path, Buffer.concat([prefix, Buffer.from(digest(payload) + '\n'), payload]))
+        // A checkpoint can be hundreds of MiB. Hash and write the existing
+        // parts directly, retaining the same atomic, checksummed file format.
+        const hash = createHash('sha256')
+        if (header) hash.update(header)
+        const checksum = Buffer.from(hash.update(payload).digest('hex') + '\n')
+        const parts = header ? [prefix, checksum, header, payload] : [prefix, checksum, payload]
+        await publish(path, payload.byteLength >= 1024 * 1024 ? parts : Buffer.concat(parts))
       } catch {
         // Read-only installations and full disks must still be able to analyze.
       }

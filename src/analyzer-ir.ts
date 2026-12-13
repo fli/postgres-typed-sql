@@ -1,5 +1,6 @@
 /* oxlint-disable eslint/no-use-before-define -- The analyzer IR traversal uses small mutually recursive local helpers. */
 
+import { applyBounds, rememberBase, selectKind } from './page-bounds.js'
 import {
   checkConstraintLiteralUnionColumnKey,
   loadCheckConstraintLiteralUnionFacts,
@@ -302,7 +303,11 @@ interface PredicateWork {
   >
   readonly rowBounds: WeakMap<
     QueryScope,
-    { readonly bounds: TypedSqlPostgresIrRowBounds; readonly queries: ReadonlySet<PgAnalyzerQuery> }
+    {
+      readonly base: TypedSqlPostgresIrRowBounds
+      readonly bounds: TypedSqlPostgresIrRowBounds
+      readonly queries: ReadonlySet<PgAnalyzerQuery>
+    }
   >
   readonly queryScopes: WeakMap<
     PgAnalyzerQuery,
@@ -684,37 +689,7 @@ function applyLimitBounds(
     !hasOffset || (offsetExpr?.tag === 'Const' && offsetExpr.constIsNull === true)
       ? 0
       : constNonNegativeSafeInteger(catalog, query.limitOffset)
-  if ((limit.kind === 'absent' || limit.kind === 'unbounded') && !hasOffset) {
-    return base
-  }
-
-  const maxAfterOffset = base.max === null || offset === null ? base.max : Math.max(0, base.max - offset)
-  const minAfterOffset = offset === null ? 0 : Math.max(0, base.min - offset)
-  const maxAfterLimit =
-    limit.kind === 'constant' && (query.limitWithTies !== true || limit.value === 0)
-      ? maxAfterOffset === null
-        ? limit.value
-        : Math.min(maxAfterOffset, limit.value)
-      : maxAfterOffset
-  const minAfterLimit =
-    limit.kind === 'dynamic' ? 0 : limit.kind === 'constant' ? Math.min(minAfterOffset, limit.value) : minAfterOffset
-
-  return {
-    max: maxAfterLimit,
-    min: maxAfterLimit === 0 ? 0 : Math.min(minAfterLimit, maxAfterLimit ?? minAfterLimit),
-    proof: [
-      base.proof,
-      limit.kind === 'constant'
-        ? query.limitWithTies === true
-          ? `constant_fetch_with_ties_${limit.value}`
-          : `constant_limit_${limit.value}`
-        : null,
-      limit.kind === 'dynamic' ? 'dynamic_limit_can_drop_rows' : null,
-      hasOffset ? (offset === null ? 'offset_can_drop_rows' : `constant_offset_${offset}`) : null,
-    ]
-      .filter((part): part is string => part !== null)
-      .join('+'),
-  }
+  return applyBounds(base, limit, offset, hasOffset, query.limitWithTies === true)
 }
 
 function uniqueProofRelation(query: PgAnalyzerQuery): UniqueJoinSource | null {
@@ -1530,8 +1505,9 @@ function inferRowBounds(catalog: CatalogFacts, scope: QueryScope, parent?: RowBo
   if (!cachedSubtree) {
     const queries = new Set([query])
     const base = inferBaseRowBounds(catalog, scope, { query, parent, queries })
-    const bounds = applyLimitBounds(catalog, query, finiteDistinctGroupingBounds(catalog, scope, base))
-    cachedSubtree = { bounds, queries }
+    const grouped = finiteDistinctGroupingBounds(catalog, scope, base)
+    const bounds = applyLimitBounds(catalog, query, grouped)
+    cachedSubtree = { base: grouped, bounds, queries }
     work.rowBounds.set(scope, cachedSubtree)
   }
   if (parent?.queries) {
@@ -1547,14 +1523,12 @@ function isDataModifyingCommand(
 }
 
 function walkDirectQueryExpressions(query: PgAnalyzerQuery, visitExpr: (expr: PgAnalyzerExpr) => void): void {
-  for (const target of [...(query.targetList ?? []), ...(query.returningList ?? [])]) {
-    walkExpr(target.expr, visitExpr)
-  }
+  for (const target of query.targetList ?? []) walkExpr(target.expr, visitExpr)
+  for (const target of query.returningList ?? []) walkExpr(target.expr, visitExpr)
   for (const rte of query.rtable ?? []) {
     for (const output of rte.functionOutputs ?? []) walkExpr(output.expression, visitExpr)
-    for (const expression of [...(rte.joinAliasVars ?? []), ...(rte.groupExprs ?? [])]) {
-      walkExpr(expression, visitExpr)
-    }
+    for (const expression of rte.joinAliasVars ?? []) walkExpr(expression, visitExpr)
+    for (const expression of rte.groupExprs ?? []) walkExpr(expression, visitExpr)
     for (const row of rte.valuesLists ?? []) {
       for (const expression of row) {
         walkExpr(expression, visitExpr)
@@ -1591,7 +1565,7 @@ const expressionSubqueries = new WeakMap<PgAnalyzerQuery, readonly PgAnalyzerQue
 function walkQueryTree(
   query: PgAnalyzerQuery,
   visitQuery: (query: PgAnalyzerQuery) => void,
-  mode: 'validate' | 'collect' = 'collect',
+  validate?: { oids?: CatalogOids },
   owners: readonly PgAnalyzerQuery[] = []
 ): void {
   if (owners.includes(query)) {
@@ -1601,25 +1575,37 @@ function walkQueryTree(
   visitQuery(query)
   for (const rte of query.rtable ?? []) {
     if (rte.subquery) {
-      walkQueryTree(rte.subquery, visitQuery, mode, nestedOwners)
+      walkQueryTree(rte.subquery, visitQuery, validate, nestedOwners)
     }
   }
   for (const cte of query.cteList ?? []) {
     if (cte.query) {
-      walkQueryTree(cte.query, visitQuery, mode, nestedOwners)
+      walkQueryTree(cte.query, visitQuery, validate, nestedOwners)
     }
   }
-  const cached = mode === 'collect' && expressionSubqueries.get(query)
+  const cached = !validate && expressionSubqueries.get(query)
   if (cached) {
     for (const subquery of cached) {
-      walkQueryTree(subquery, visitQuery, mode, nestedOwners)
+      walkQueryTree(subquery, visitQuery, validate, nestedOwners)
     }
     return
   }
   const subqueries: PgAnalyzerQuery[] = []
-  walkDirectQueryExpressions(query, ({ subquery }) => {
+  // Validation already visits every expression to find nested queries.
+  // Collect one batch of catalog identifiers here without a second traversal.
+  const oids = validate?.oids
+  walkDirectQueryExpressions(query, (expr) => {
+    if (oids) {
+      if (expr.typeOid) oids.typeOids.add(expr.typeOid)
+      if (expr.paramTypeOid) oids.typeOids.add(expr.paramTypeOid)
+      if (expr.aggfnoid) oids.procOids.add(expr.aggfnoid)
+      if (expr.funcid) oids.procOids.add(expr.funcid)
+      if (expr.opfuncid) oids.procOids.add(expr.opfuncid)
+      if (expr.winfnoid) oids.procOids.add(expr.winfnoid)
+    }
+    const { subquery } = expr
     if (subquery) {
-      walkQueryTree(subquery, visitQuery, mode, nestedOwners)
+      walkQueryTree(subquery, visitQuery, validate, nestedOwners)
       subqueries.push(subquery)
     }
   })
@@ -1677,37 +1663,46 @@ interface NullAdmissionEvidence {
   readonly reasons: readonly TypedSqlNullAdmissionReason[]
 }
 
-function combineParameterNullAdmission(
-  current: NullAdmissionEvidence,
-  next: NullAdmissionEvidence
-): NullAdmissionEvidence {
-  const admission =
-    current.admission === 'rejects' || next.admission === 'rejects'
-      ? 'rejects'
-      : current.admission === 'unknown' || next.admission === 'unknown'
-        ? 'unknown'
-        : 'accepts'
-  const reasons = [...current.reasons]
+interface ParameterEvidence {
+  admission: TypedSqlPostgresIrParamNullAdmission
+  reasons: TypedSqlNullAdmissionReason[]
+  seen?: Set<string>
+}
+
+function reasonKey(reason: TypedSqlNullAdmissionReason) {
+  return JSON.stringify([reason.code, reason.compiledByteOffset, reason.message])
+}
+
+// A parameter may occur at thousands of source locations. Keep the first
+// occurrence in analyzer order, with one index shared by all DML branches.
+function combineParameterNullAdmission(current: ParameterEvidence, next: NullAdmissionEvidence) {
+  if (next.admission === 'rejects' || current.admission === 'accepts') current.admission = next.admission
   for (const reason of next.reasons) {
-    if (
-      !reasons.some(
-        (existing) =>
-          existing.code === reason.code &&
-          existing.message === reason.message &&
-          existing.compiledByteOffset === reason.compiledByteOffset
+    if (current.reasons.length < 8) {
+      if (
+        current.reasons.some(
+          (existing) =>
+            existing.code === reason.code &&
+            existing.compiledByteOffset === reason.compiledByteOffset &&
+            existing.message === reason.message
+        )
       )
-    ) {
-      reasons.push(reason)
+        continue
+    } else {
+      current.seen ??= new Set(current.reasons.map(reasonKey))
+      const key = reasonKey(reason)
+      if (current.seen.has(key)) continue
+      current.seen.add(key)
     }
+    current.reasons.push(reason)
   }
-  return { admission, reasons }
 }
 
 function dmlParameterNullAdmissions(
   queries: readonly PgAnalyzerQuery[],
   analysis: PgAnalyzerResult
 ): ReadonlyMap<number, NullAdmissionEvidence> {
-  const evidenceByParamId = new Map<number, NullAdmissionEvidence>()
+  const evidenceByParamId = new Map<number, ParameterEvidence>()
   for (const [index, admission] of analysis.paramTypeNullAdmissions.entries()) {
     const typeReasons = analysis.paramTypeNullAdmissionReasons[index]
     const usageAdmission = analysis.paramUsageNullAdmissions[index]
@@ -1715,96 +1710,32 @@ function dmlParameterNullAdmissions(
     if (!typeReasons || !usageAdmission || !usageReasons) {
       throw new Error('analyzer returned incomplete parameter NULL-admission evidence.')
     }
-    evidenceByParamId.set(
-      index + 1,
-      combineParameterNullAdmission(
-        { admission, reasons: typeReasons },
-        { admission: usageAdmission, reasons: usageReasons }
-      )
-    )
+    const evidence = { admission, reasons: [...typeReasons] }
+    combineParameterNullAdmission(evidence, { admission: usageAdmission, reasons: usageReasons })
+    evidenceByParamId.set(index + 1, evidence)
   }
   for (const query of queries) {
     walkQueryTree(query, (nested) => {
       for (const fact of nested.dmlParameterNullAdmissions) {
         const current = evidenceByParamId.get(fact.paramId)
-        if (current) evidenceByParamId.set(fact.paramId, combineParameterNullAdmission(current, fact))
+        if (current) combineParameterNullAdmission(current, fact)
       }
     })
   }
   return evidenceByParamId
 }
 
-function walkQuery(query: PgAnalyzerQuery, visitExpr: (expr: PgAnalyzerExpr) => void): void {
-  walkQueryTree(query, (nested) => {
-    walkDirectQueryExpressions(nested, visitExpr)
-  })
+interface CatalogOids {
+  typeOids: Set<number>
+  procOids: Set<number>
+  relationRelids: Set<number>
 }
 
-function collectOids(analysis: PgAnalyzerResult): {
-  readonly procOids: ReadonlySet<number>
-  readonly relationRelids: ReadonlySet<number>
-  readonly typeOids: ReadonlySet<number>
-} {
-  const typeOids = new Set<number>(analysis.paramTypeOids)
-  const procOids = new Set<number>()
-  const relationRelids = new Set<number>()
-
-  for (const statement of analysis.statements) {
-    for (const query of statement.queries) {
-      walkQueryRelations(query, (relid) => {
-        relationRelids.add(relid)
-      })
-      walkQuery(query, (expr) => {
-        if (expr.typeOid) {
-          typeOids.add(expr.typeOid)
-        }
-        if (expr.paramTypeOid) {
-          typeOids.add(expr.paramTypeOid)
-        }
-        for (const oid of [expr.aggfnoid, expr.funcid, expr.opfuncid, expr.winfnoid]) {
-          if (oid) {
-            procOids.add(oid)
-          }
-        }
-      })
-    }
-  }
-
-  return {
-    procOids,
-    relationRelids,
-    typeOids,
-  }
-}
-
-function walkQueryRelations(query: PgAnalyzerQuery, visitRelid: (relid: number) => void): void {
-  walkQueryTree(query, (nested) => {
-    for (const rte of nested.rtable ?? []) {
-      if (rte.kind === 'RELATION' && typeof rte.relid === 'number') {
-        visitRelid(rte.relid)
-      }
-    }
-  })
-}
-
-async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnalyzerResult[]): Promise<CatalogFacts> {
+async function loadCatalog(
+  client: PostgresQueryable,
+  { typeOids, procOids, relationRelids }: CatalogOids
+): Promise<CatalogFacts> {
   const cache = analysisCatalogCaches.get(client)
-  const typeOids = new Set<number>()
-  const procOids = new Set<number>()
-  const relationRelids = new Set<number>()
-  for (const analysis of analyses) {
-    const collected = collectOids(analysis)
-    for (const oid of collected.typeOids) {
-      typeOids.add(oid)
-    }
-    for (const oid of collected.procOids) {
-      procOids.add(oid)
-    }
-    for (const relid of collected.relationRelids) {
-      relationRelids.add(relid)
-    }
-  }
-
   const procs = new Map<number, ProcCatalogRow>()
   if (procOids.size > 0) {
     const rows = await cachedCatalogRows(
@@ -4507,6 +4438,8 @@ function normalizeCompiledIr(catalog: CatalogFacts, analyzed: AnalyzedCompiledCo
     }
   })
   const rowBounds = inferRowBounds(catalog, rootScope)
+  const base = rootScope.work.rowBounds.get(rootScope)?.base
+  if (base && rewrittenQueries.length === 1) rememberBase(query, config.sql, rowBounds, base)
 
   return {
     accessEvidence: accessEvidence(rewrittenQueries),
@@ -4521,11 +4454,7 @@ function normalizeCompiledIr(catalog: CatalogFacts, analyzed: AnalyzedCompiledCo
         ? 'void'
         : query.commandType !== 'SELECT' && (query.returningList ?? []).length === 0
           ? 'command'
-          : rowBounds.min === 1 && rowBounds.max === 1
-            ? 'one'
-            : rowBounds.min === 0 && rowBounds.max === 1
-              ? 'optional'
-              : 'many',
+          : selectKind(rowBounds),
     rowBounds,
     sourceFile: config.sourceFile,
   }
@@ -4580,8 +4509,12 @@ function validNullAdmissionEvidence(admission: unknown, reasons: unknown): boole
       : admission === 'unknown' && reasons.length > 0 && !hasRejection
 }
 
-function validateDmlQueryEnvelope(query: PgAnalyzerQuery, parameterCount: number): void {
+function validateDmlQueryEnvelope(query: PgAnalyzerQuery, parameterCount: number, oids?: CatalogOids): void {
   const validate = (nested: PgAnalyzerQuery): void => {
+    if (oids)
+      for (const rte of nested.rtable ?? []) {
+        if (rte.kind === 'RELATION' && typeof rte.relid === 'number') oids.relationRelids.add(rte.relid)
+      }
     if (!Array.isArray(nested.dmlDirectAssignments)) {
       throw new Error('analyzer returned a query without required DML direct-assignment facts.')
     }
@@ -4625,7 +4558,7 @@ function validateDmlQueryEnvelope(query: PgAnalyzerQuery, parameterCount: number
       }
     }
   }
-  walkQueryTree(query, validate, 'validate')
+  walkQueryTree(query, validate, { oids })
 }
 
 type AnalyzedCompiledConfigAttempt =
@@ -4660,7 +4593,8 @@ function validateAnalyzerSchema(analysis: PgAnalyzerResult | undefined): asserts
 
 function validateSingleStatementAnalyzerEnvelope(
   analysis: PgAnalyzerResult,
-  parameterCount: number
+  parameterCount: number,
+  oids?: CatalogOids
 ): ValidatedAnalyzerEnvelope {
   if (analysis.rawStatementCount !== 1) {
     throw new Error(`analyzer returned ${analysis.rawStatementCount} raw statements for a single-statement envelope.`)
@@ -4706,8 +4640,9 @@ function validateSingleStatementAnalyzerEnvelope(
   if (!statement || statement.rewrittenQueryCount !== statement.queries.length) {
     throw new Error('analyzer returned an inconsistent rewritten-query envelope.')
   }
+  if (oids) for (const type of analysis.paramTypeOids) oids.typeOids.add(type)
   for (const query of statement.queries) {
-    validateDmlQueryEnvelope(query, parameterCount)
+    validateDmlQueryEnvelope(query, parameterCount, oids)
   }
   const tagSettingQueries = statement.queries.filter((query) => query.canSetTag)
   if (tagSettingQueries.length !== 1) {
@@ -4772,7 +4707,8 @@ async function assertNativeAnalyzerHealthy(client: PostgresQueryable, rejectedIn
 
 async function attemptAnalyzeCompiledConfig(
   client: PostgresQueryable,
-  config: TypedSqlPostgresIrCompiledConfig
+  config: TypedSqlPostgresIrCompiledConfig,
+  oids: CatalogOids
 ): Promise<AnalyzedCompiledConfigAttempt> {
   // PGlite can retain extended-query parameter state from the preceding
   // catalog lookup. Enter the re-entrant variable-parameter analyzer from a
@@ -4787,12 +4723,13 @@ async function attemptAnalyzeCompiledConfig(
     return { cause, kind: 'failure' }
   }
 
-  return validateAttempt(config, analysis)
+  return validateAttempt(config, analysis, oids)
 }
 
 function validateAttempt(
   config: TypedSqlPostgresIrCompiledConfig,
-  analysis: PgAnalyzerResult | undefined
+  analysis: PgAnalyzerResult | undefined,
+  oids: CatalogOids
 ): AnalyzedCompiledConfigAttempt {
   validateAnalyzerSchema(analysis)
   if (analysis.rawStatementCount !== 1) {
@@ -4806,7 +4743,8 @@ function validateAttempt(
 
   const { primaryQuery, rewrittenQueries } = validateSingleStatementAnalyzerEnvelope(
     analysis,
-    config.parameterNames.length
+    config.parameterNames.length,
+    oids
   )
   if (primaryQuery.commandType === 'UTILITY') {
     if (primaryQuery.utilityKind === 'CALL' && primaryQuery.utilityReturnsTuples === false) {
@@ -4872,7 +4810,7 @@ export async function buildTypedSqlPostgresIrFromCompiledConfigs(
   options: { batch?: boolean; observe?: (index: number, cost: number) => void } = {}
 ): Promise<TypedSqlPostgresIrBuildResult> {
   let batch: readonly { analysis: string }[] | undefined
-  if (options.batch && configs.length > 1) {
+  if (options.batch && (configs.length > 1 || (configs[0]?.sql.length ?? 0) >= 4096)) {
     // C isolates each statement's parameters and resets its memory context.
     try {
       const rows = (
@@ -4889,14 +4827,15 @@ export async function buildTypedSqlPostgresIrFromCompiledConfigs(
   }
   const observed = options.observe ? new Float64Array(configs.length) : undefined
   const analyses: AnalyzedCompiledConfig[] = []
+  const oids: CatalogOids = { typeOids: new Set(), procOids: new Set(), relationRelids: new Set() }
   const failures: Error[] = []
   for (const [index, config] of configs.entries()) {
     let attempt: AnalyzedCompiledConfigAttempt
     const started = observed ? performance.now() : 0
     try {
       attempt = batch
-        ? validateAttempt(config, parseNativeAnalysis(batch[index]?.analysis))
-        : await attemptAnalyzeCompiledConfig(client, config)
+        ? validateAttempt(config, parseNativeAnalysis(batch[index]?.analysis), oids)
+        : await attemptAnalyzeCompiledConfig(client, config, oids)
       if (observed) observed[index] = performance.now() - started
     } catch (cause) {
       throw contextualizedAnalysisFailure(config, cause)
@@ -4916,10 +4855,7 @@ export async function buildTypedSqlPostgresIrFromCompiledConfigs(
     throw new AggregateError(failures, formatTypedSqlAnalysisFailures(failures))
   }
 
-  const catalog = await loadCatalog(
-    client,
-    analyses.map((entry) => entry.analysis)
-  )
+  const catalog = await loadCatalog(client, oids)
   return {
     catalogFacts: {
       checkConstraintLiteralUnions: catalog.checkConstraintTypesByColumn.size,

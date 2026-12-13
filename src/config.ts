@@ -64,7 +64,7 @@ export interface PostgresTypedSqlConfig {
     readonly workers?: 1 | 2 | 3 | 4 | 'auto'
     readonly directory?: string
     /** Only for schemas whose complete state survives a database restart. */
-    readonly schema?: boolean | 'blocks'
+    readonly schema?: boolean | 'blocks' | 'incremental'
   }
   /** Runtime-checked JSONB results for direct calls to specific PostgreSQL function overloads. */
   readonly jsonbFunctionContracts?: readonly JsonbFunctionContract[]
@@ -100,7 +100,7 @@ export interface ResolvedPostgresTypedSqlConfig {
   readonly native?: NativePostgresOptions
   readonly cache?: {
     readonly directory: string
-    readonly schema: boolean | 'blocks'
+    readonly schema: boolean | 'blocks' | 'incremental'
     readonly workers?: 1 | 2 | 3 | 4 | 'auto'
   }
   readonly assumeRepeatableProjectionAnalysis?: true
@@ -148,10 +148,13 @@ export function resolveConfig(config: PostgresTypedSqlConfig): ResolvedPostgresT
       cache.deterministic !== true ||
       (cache.workers !== undefined && ![1, 2, 3, 4, 'auto'].includes(cache.workers)) ||
       (cache.directory !== undefined && (typeof cache.directory !== 'string' || !cache.directory.trim())) ||
-      (cache.schema !== undefined && cache.schema !== 'blocks' && typeof cache.schema !== 'boolean'))
+      (cache.schema !== undefined &&
+        cache.schema !== 'blocks' &&
+        cache.schema !== 'incremental' &&
+        typeof cache.schema !== 'boolean'))
   ) {
     throw new Error(
-      'cache requires deterministic: true, optional workers (1 to 4 or auto), a directory path if supplied and an optional schema setting (boolean or blocks).'
+      'cache requires deterministic: true, optional workers (1 to 4 or auto), a directory path if supplied and an optional schema setting (boolean, blocks or incremental).'
     )
   }
   const assumeRepeatableProjectionAnalysis = config.assumeRepeatableProjectionAnalysis

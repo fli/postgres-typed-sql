@@ -24,6 +24,11 @@ function projectEvidence(value) {
   if (Object.hasOwn(value, 'exprTag') && Object.hasOwn(value, 'resno')) {
     for (const key of Object.keys(value)) if (!['resno', 'resjunk', 'resname', 'expr'].includes(key)) delete value[key]
   }
+  if (value.tag === 'Var') {
+    if (value.varlevelsup === 0) delete value.varlevelsup
+    if (value.varnullingrels?.length === 0) delete value.varnullingrels
+    delete value.rteKind
+  }
   if (Object.hasOwn(value, 'tag')) {
     if (!['FromExpr', 'JoinExpr', 'RangeTblRef'].includes(value.tag)) delete value.nodeTag
     for (const key of [

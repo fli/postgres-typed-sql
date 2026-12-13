@@ -13,6 +13,7 @@ import {
 } from './config.js'
 import { trackConfigImports } from './config-loader-sync.js'
 import { cacheSlot, digest, portablePath } from './artifact-io.js'
+import { incrementalImage } from './schema-update.js'
 import { blockImage } from './schema-blocks.js'
 import { compatibility } from './compatibility.js'
 import { statementCache } from './analysis-cache.js'
@@ -229,15 +230,17 @@ async function main(): Promise<void> {
   const store = config.cache
   const schemaCache = store?.schema
     ? schemas.map(([path, sql], index) => {
+        const previous = prefix
         prefix = key([prefix, local(path), digest(sql)])
         // Bound the number of retained checkpoints for long migration sequences.
         if (index !== schemas.length - 1 && (index + 1) % Math.ceil(schemas.length / 4) !== 0) return
         const slot = cacheSlot(
           store.directory,
           key([schemaCompiler, local(config.schemaFiles[0] ?? root), index, store.schema]),
-          prefix,
+          store.schema === 'incremental' ? key([previous, local(path)]) : prefix,
           'schema'
         )
+        if (store.schema === 'incremental') return incrementalImage(slot, sql)
         return store.schema === 'blocks' ? blockImage(store.directory, slot) : slot
       })
     : undefined
@@ -340,8 +343,10 @@ async function main(): Promise<void> {
           } else if (message.operation === 'overlay' && cache) {
             // An unsaved buffer belongs to one pinned revision and never goes
             // into the on-disk cache, even if a save races this request.
-            result = await analyzeTypedSqlSource({ ...message, ...(await getSession()), declarations: true })
-            work.analyzedStatements++
+            const reused = await cache.overlay(message.sourcePath, message.content)
+            result =
+              reused ?? (await analyzeTypedSqlSource({ ...message, ...(await getSession()), declarations: true }))
+            if (!reused) work.analyzedStatements++
           } else if (message.operation === 'changes' && cache) {
             const costs: [string, number][] | undefined = message.measure ? [] : undefined
             const { statements, reused, commit } = await cache.project(message.paths, getSession, true, costs)

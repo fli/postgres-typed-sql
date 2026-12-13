@@ -1,10 +1,12 @@
 export class PGlite {
   constructor(options: {
+    readonly fs?: ReturnType<typeof import('../../schema-image.js').schemaFilesystem>
     readonly extensions?: Readonly<Record<string, unknown>>
     readonly fsBundle: { arrayBuffer(): Promise<ArrayBuffer> }
     readonly loadDataDir?: Pick<Blob, 'type' | 'arrayBuffer'>
     readonly pgliteWasmModule: object
   })
+  readonly Module: import('../../schema-image.js').DatabaseModule
   readonly waitReady: Promise<void>
   exec(sql: string): Promise<unknown>
   query<Row = Record<string, unknown>>(

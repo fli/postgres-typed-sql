@@ -124,10 +124,21 @@ entries include a content hash, so reverting a query can reuse its previous resu
   every column. Changes to a selected or filtered column, or to a relevant index, invalidate
   the lookup. Embedded projects with extensions or JSONB projections can reuse simple
   lookups on ordinary heap tables when catalog resolution, column and index facts agree.
-  The compiler can also recognize an exact schema prefix followed by a single simple
-  `CREATE TABLE public.name (...)`. It checks catalog evidence and excludes queries
-  that may refer to the new table. Other migrations or unsupported queries fall back
-  to the schema key. The new schema must load successfully.
+  For simple projections of literals and direct `public` function calls, the compiler
+  checks the candidate overloads, applicable casts, enum labels and supported domain
+  definitions. JSONB callers also depend on their projection queries. More complex
+  expressions use the complete schema key.
+- The compiler can recognize an exact schema prefix followed by up to 64 simple
+  `CREATE TABLE public.name (...)` statements. It checks catalog evidence, excludes
+  queries that may refer to a new table and searches up to eight previous additions.
+  The new schema must load successfully.
+- A change confined to the numbers in a final `LIMIT`, `OFFSET` or `LIMIT … OFFSET`
+  can reuse the row bounds from before pagination. PostgreSQL must first identify
+  the literal locations in an ordinary SELECT. The compiler accepts nonnegative
+  decimal integers up to 2147483647, then recalculates the row count and return type.
+  For SQL files of at least 4096 characters, changing named parameters can also reuse
+  analysis if the positional SQL and directive semantics remain identical. The compiler
+  checks for naming collisions and regenerates the public parameter names.
 - The cache stores resolved statements separately from runtime and declaration rendering.
   A change confined to a renderer can regenerate its output without redoing SQL inference.
   Changes to configuration source bytes or semantic dependencies invalidate those entries.
@@ -145,9 +156,20 @@ compiler restores the longest matching checkpoint and applies the remaining file
 It retains up to four checkpoints per schema sequence. Only enable this option if every
 checkpoint can survive a database restart without changing analysis. Temporary tables,
 session-local settings and unlogged data can break this assumption. Images consume additional
-disk space and add work to the initial build. Use `cache.schema: 'blocks'` for compressed
-512 KiB blocks shared across checkpoints. Restores reassemble the whole image. A missing
-or damaged block forces an earlier checkpoint or schema replay.
+disk space and add work to the initial build. The compiler reads and verifies the entire
+image. It stores full zero-filled blocks sparsely and materializes writable database files
+on first access. Use `cache.schema: 'blocks'` for compressed 512 KiB blocks shared across
+checkpoints. Restores reassemble the whole image. A missing or damaged block forces an
+earlier checkpoint or schema replay.
+
+Use `cache.schema: 'incremental'` for an append-only schema file when **every saved
+version is a restartable migration boundary**. This mode can resume within a file.
+It checks the hash of the prior contents, restores the checkpoint and executes only the
+appended SQL. Supported additions are simple tables, columns and single-table indexes
+on explicitly qualified `public` tables. Start the addition with whitespace after a
+complete, semicolon-terminated statement. Other changes replay the file. Keep the
+default if a transaction, a session setting or temporary state needs to carry over
+from a prior version.
 
 For large cold projects, `cache.workers` accepts 1 (the default), 2, 3, 4 or `'auto'`.
 Each worker owns its database. Only the primary writes schema checkpoints. The scheduler

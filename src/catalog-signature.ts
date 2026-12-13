@@ -1,3 +1,5 @@
+import { catalogBindings, castBindings, expressionBindings, type Bindings } from './catalog-bindings.js'
+import { additiveDDL } from './schema-update.js'
 import { cacheSlot, digest } from './artifact-io.js'
 import type { QuerySourceAnalyzerContext } from './generator.js'
 
@@ -28,9 +30,19 @@ const resolution = `
   (select json_agg(t order by t.oid) from pg_type t where t.oid>=16384 and t.typtype<>'c' and t.typelem=0),
   (select json_agg(e order by e.oid) from pg_enum e where e.oid>=16384),
   (select json_agg(d order by d.oid) from pg_constraint d where d.contypid<>0),
-  (select json_agg(k order by k.oid) from pg_cast k where k.oid>=16384),
+  (select json_agg(json_build_array(k,p) order by k.oid)
+      from pg_cast k left join pg_proc p on p.oid=k.castfunc where k.oid>=16384),
   (select json_agg(r order by r.oid) from pg_rewrite r where r.oid>=16384)
- )::text as environment`
+ )::text as environment,
+ (select n.oid::int from pg_namespace n where n.nspname='public') as namespace,
+ (select json_agg(json_build_object('oid',t.oid,'name', t.typname,'visible',pg_type_is_visible(t.oid),
+     'definition',case
+       when t.typtype='e' then json_build_array(t,(select json_agg(e order by e.enumsortorder) from pg_enum e where e.enumtypid=t.oid))
+       when t.typtype='d' and t.typbasetype in (16,20,21,23,25,1082,2950)
+          and not exists (select from pg_constraint c where c.contypid=t.oid)
+         then json_build_array(t)
+       end))
+   from pg_type t join pg_namespace n on t.typnamespace=n.oid where n.nspname='public')::text as types`
 
 interface Table {
   namespace: string
@@ -48,7 +60,10 @@ interface Catalog {
   tables: Table[]
   lengths: number[]
   hashes: string[]
-  ancestor?: { schema: string; name: string }
+  scalarEnvironment?: string
+  bindings?: Bindings
+  casts?: [string, string][]
+  ancestors?: { schema: string; names: string[] }[]
 }
 interface Inputs {
   compiler: string
@@ -61,27 +76,21 @@ interface Inputs {
 // No expressions, dependencies on user types, indexes, defaults, or triggers.
 // The new table cannot change the binding of an identifier absent from a query.
 function appended(previous: Catalog, now: Catalog, files: string[]) {
-  if (previous.environment !== now.environment || files.length !== previous.lengths.length || previous.ancestor) return
+  if (previous.environment !== now.environment || files.length !== previous.lengths.length) return
   const last = files.length - 1
   for (const [i, file] of files.entries()) {
     if (previous.hashes[i] !== digest(i === last ? file.slice(0, previous.lengths[i]) : file)) return
   }
   const text = files[last]?.slice(previous.lengths[last])
-  if (!text || text.length > 8192 || Buffer.byteLength(text) !== text.length) return
-  const ddl = /^\s+create\s+table\s+public\.([a-z_]\w{0,60})\s*\(([^()]+)\)\s*;\s*$/iu.exec(text)
-  if (
-    !ddl?.[1] ||
-    !ddl[2]
-      ?.split(',')
-      .every((c) =>
-        /^\s*[a-z_]\w{0,62}\s+(?:int|integer|int4|bigint|text|bool|boolean|uuid|date)(?:\s+not\s+null)?\s*$/iu.test(c)
-      )
-  )
+  const delta = text && additiveDDL(text)
+  if (!delta || delta.changed.length || !delta.created.length) return
+  const added = new Set(delta.created)
+  const other = now.tables.filter((t) => t.namespace !== 'public' || !added.has(t.name))
+  if (other.length + added.size !== now.tables.length || JSON.stringify(other) !== JSON.stringify(previous.tables))
     return
-  const name = ddl[1].toLowerCase()
-  const other = now.tables.filter((t) => t.name !== name || t.namespace !== 'public')
-  if (other.length + 1 !== now.tables.length || JSON.stringify(other) !== JSON.stringify(previous.tables)) return
-  return { schema: previous.schema, name }
+  // Keep short chains so a migration can build on another verified append
+  // without copying all statement records into every intermediate schema.
+  return [{ schema: previous.schema, names: delta.created }, ...(previous.ancestors ?? []).slice(0, 7)]
 }
 
 export function catalogSignature(inputs: Inputs) {
@@ -91,7 +100,9 @@ export function catalogSignature(inputs: Inputs) {
   const recent = cacheSlot(inputs.directory, last, last, 'relations')
   let catalog: Catalog | undefined
   const tables = new Map<string, { table: Table; columns: Map<string, string>; base: string }>()
-  let ancestor: Catalog['ancestor']
+  let expressions: ReturnType<typeof expressionBindings> | undefined
+  let projectionBinding: string | undefined
+  const eligible: NonNullable<Catalog['ancestors']> = []
   function mentions(text: string, name: string) {
     // Escaped identifiers, catalog lookups and dynamic name resolution are opaque.
     return (
@@ -101,6 +112,21 @@ export function catalogSignature(inputs: Inputs) {
       )
     )
   }
+  function tableFingerprint(text: string) {
+    const query =
+      /^\s*select\s+(\*|[a-z_]\w*(?:\s*,\s*[a-z_]\w*)*)\s+from\s+((?:[a-z_]\w*\.)?[a-z_]\w*)(?:\s+where\s+([a-z_]\w*)\s*=\s*:[a-z_]\w*)?\s*;?\s*$/iu.exec(
+        text
+      )
+    if (!query?.[1] || !query[2]) return
+    const item = tables.get(query[2].toLowerCase())
+    if (!item) return
+    const columns = query[1] === '*' ? [...item.columns.keys()] : query[1].toLowerCase().split(/\s*,\s*/u)
+    if (query[3]) columns.push(query[3].toLowerCase())
+    const facts = columns.map((c) => item.columns.get(c))
+    if (!facts.length || !facts.every((c) => c && [16, 20, 21, 23, 25, 1082, 2950].includes(Number(JSON.parse(c)[2]))))
+      return
+    return digest(JSON.stringify([item.base, facts]))
+  }
   return {
     async load(getSession: () => Promise<QuerySourceAnalyzerContext>) {
       if (catalog) return
@@ -108,8 +134,11 @@ export function catalogSignature(inputs: Inputs) {
       if (saved) catalog = JSON.parse(saved.toString('utf8')) as Catalog
       else {
         const { database } = await getSession()
-        const env = (await database.query<{ environment: string }>(resolution)).rows[0]?.environment
-        if (!env) throw new Error('Missing PostgreSQL catalog signature.')
+        const row = (
+          await database.query<{ environment: string; namespace: number | null; types: string | null }>(resolution)
+        ).rows[0]
+        if (!row?.environment) throw new Error('Missing PostgreSQL catalog signature.')
+        const env = row.environment
         const rows = await database.query<Table>(relations)
         const files = [...inputs.schemas.values()]
         catalog = {
@@ -119,47 +148,80 @@ export function catalogSignature(inputs: Inputs) {
           lengths: files.map((f) => f.length),
           hashes: files.map((f) => digest(f)),
         }
+        const [searchPath, user, triggers, extensions, procedures, operators, , , , casts] = JSON.parse(env)
+        // A direct read of built-in scalar attributes on a plain heap
+        // cannot invoke an unrelated user function or a domain conversion.
+        // Fall back to the full environment if operator lookup is shadowable.
+        if (
+          triggers === 0 &&
+          Array.isArray(searchPath) &&
+          searchPath.filter((name: string) => !/^pg_temp_[0-9]+$/u.test(name))[0] === 'pg_catalog'
+        ) {
+          const conversions = castBindings(casts ?? [])
+          catalog.casts = [...conversions]
+          if (row.namespace)
+            catalog.bindings = catalogBindings(
+              row.namespace,
+              JSON.parse(row.types ?? '[]'),
+              procedures ?? [],
+              conversions
+            )
+          catalog.scalarEnvironment = digest(JSON.stringify([searchPath, user, extensions, operators]))
+        }
         const previous = await recent.read()
-        if (previous && JSON.parse(env)[2] === 0)
-          catalog.ancestor = appended(JSON.parse(previous.toString('utf8')), catalog, files)
+        if (previous && triggers === 0)
+          catalog.ancestors = appended(JSON.parse(previous.toString('utf8')), catalog, files)
         const bytes = Buffer.from(JSON.stringify(catalog))
         await Promise.all([slot.write(bytes), recent.write(bytes)])
       }
-      const proof = catalog.ancestor
-      if (proof && ![...inputs.projections.values()].some((text) => mentions(text, proof.name))) ancestor = proof
+      for (const proof of catalog.ancestors ?? []) {
+        if ([...inputs.projections.values()].some((text) => proof.names.some((name) => mentions(text, name)))) break
+        eligible.push(proof)
+      }
+      const conversions = new Map(catalog.casts)
       for (const table of catalog.tables) {
         const { columns, ...header } = table
+        const scalar = table.indexes === '{}' && table.constraints === '{}' ? catalog.scalarEnvironment : undefined
         const item = {
           table,
           columns: new Map<string, string>(),
-          base: digest(JSON.stringify([catalog.environment, header])),
+          base: digest(JSON.stringify([scalar ?? catalog.environment, header])),
         }
-        for (const column of columns) item.columns.set(JSON.parse(column)[0], column)
+        for (const column of columns) {
+          const definition = JSON.parse(column)
+          const conversion = conversions.get(String(definition[2]))
+          if (conversion) definition.push(conversion)
+          item.columns.set(definition[0], conversion ? JSON.stringify(definition) : column)
+        }
         tables.set(table.namespace + '.' + table.name, item)
         if (table.visible) tables.set(table.name, item)
       }
+      if (catalog.scalarEnvironment && catalog.bindings) {
+        expressions = expressionBindings(catalog.bindings, catalog.scalarEnvironment)
+        // Function contracts may point at other contracts. Check the entire
+        // projection set against this schema before accepting a JSON result.
+        const keys = []
+        for (const sql of inputs.projections.values()) {
+          if (sql.length !== Buffer.byteLength(sql)) return
+          const key = expressions(sql)?.hash ?? tableFingerprint(sql)
+          if (!key) return
+          keys.push(key)
+        }
+        projectionBinding = digest(JSON.stringify(keys))
+      }
     },
-    schemaFor(text: string) {
-      return ancestor && !mentions(text, ancestor.name) ? ancestor.schema : inputs.schema
+    *predecessors(text: string) {
+      for (const proof of eligible) {
+        if (proof.names.some((name) => mentions(text, name))) break
+        yield proof.schema
+      }
     },
     fingerprint(text: string) {
       if (!catalog || Buffer.byteLength(text) !== text.length) return
-      const query =
-        /^\s*select\s+(\*|[a-z_]\w*(?:\s*,\s*[a-z_]\w*)*)\s+from\s+((?:[a-z_]\w*\.)?[a-z_]\w*)(?:\s+where\s+([a-z_]\w*)\s*=\s*:[a-z_]\w*)?\s*;?\s*$/iu.exec(
-          text
-        )
-      if (!query?.[1] || !query[2]) return
-      const item = tables.get(query[2].toLowerCase())
-      if (!item) return
-      const columns = query[1] === '*' ? [...item.columns.keys()] : query[1].toLowerCase().split(/\s*,\s*/u)
-      if (query[3]) columns.push(query[3].toLowerCase())
-      const facts = columns.map((c) => item.columns.get(c))
-      if (
-        !facts.length ||
-        !facts.every((c) => c && [16, 20, 21, 23, 25, 1082, 2950].includes(Number(JSON.parse(c)[2])))
-      )
-        return
-      return digest(JSON.stringify([item.base, facts]))
+      const binding = expressions?.(text)
+      if (!binding) return tableFingerprint(text)
+      if (!binding.json) return binding.hash
+      if (projectionBinding) return digest(JSON.stringify([binding.hash, projectionBinding]))
     },
   }
 }
