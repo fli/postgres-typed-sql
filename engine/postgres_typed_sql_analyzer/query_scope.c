@@ -34,12 +34,12 @@ typedef struct PtsExecutionReachableQueryContext
   PtsExecutionReachableQueryVisitor visitor;
   void *visitor_context;
   HTAB *visited;
+  List **recorded;
 } PtsExecutionReachableQueryContext;
 
 static bool pts_execution_reachable_query_walker_internal(
   const Query *query, const PtsQueryScope *parent_scope,
-  PtsExecutionReachableQueryVisitor visitor, void *visitor_context,
-  HTAB *visited);
+  PtsExecutionReachableQueryContext context);
 
 const CommonTableExpr *
 pts_cte_by_name(const Query *query, const char *name)
@@ -227,8 +227,7 @@ pts_execution_reachable_query_discovery_walker(Node *node,
   if (IsA(node, Query))
   {
     return pts_execution_reachable_query_walker_internal(
-      (const Query *) node, context->scope, context->visitor,
-      context->visitor_context, context->visited);
+      (const Query *) node, context->scope, *context);
   }
   if (IsA(node, RangeTblEntry))
   {
@@ -246,8 +245,7 @@ pts_execution_reachable_query_discovery_walker(Node *node,
       if (cte != NULL && cte->ctequery != NULL &&
           IsA(cte->ctequery, Query) &&
           pts_execution_reachable_query_walker_internal(
-            (const Query *) cte->ctequery, owner_scope, context->visitor,
-            context->visitor_context, context->visited))
+            (const Query *) cte->ctequery, owner_scope, *context))
       {
         return true;
       }
@@ -261,28 +259,29 @@ pts_execution_reachable_query_discovery_walker(Node *node,
 static bool
 pts_execution_reachable_query_walker_internal(
   const Query *query, const PtsQueryScope *parent_scope,
-  PtsExecutionReachableQueryVisitor visitor, void *visitor_context,
-  HTAB *visited)
+  PtsExecutionReachableQueryContext context)
 {
   PtsExecutionReachableQueryKey key;
   PtsQueryScope scope = {query, parent_scope};
-  PtsExecutionReachableQueryContext context = {
-    &scope,
-    visitor,
-    visitor_context,
-    visited
-  };
   ListCell *cell;
   bool found;
 
   memset(&key, 0, sizeof(key));
   key.query = query;
-  hash_search(visited, &key, HASH_ENTER, &found);
+  hash_search(context.visited, &key, HASH_ENTER, &found);
   if (found)
   {
     return false;
   }
-  if (visitor(&scope, visitor_context))
+  context.scope = &scope;
+  if (context.recorded != NULL)
+  {
+    PtsQueryScope *saved = pts_make_query_scope(query, parent_scope);
+
+    *context.recorded = lappend(*context.recorded, saved);
+    context.scope = saved;
+  }
+  if (context.visitor(context.scope, context.visitor_context))
   {
     return true;
   }
@@ -298,8 +297,7 @@ pts_execution_reachable_query_walker_internal(
     if (cte->ctequery != NULL && IsA(cte->ctequery, Query) &&
         pts_query_is_data_modifying((const Query *) cte->ctequery) &&
         pts_execution_reachable_query_walker_internal(
-          (const Query *) cte->ctequery, &scope, visitor, visitor_context,
-          visited))
+          (const Query *) cte->ctequery, context.scope, context))
     {
       return true;
     }
@@ -318,17 +316,49 @@ bool
 pts_execution_reachable_query_walker(
   const Query *query, PtsExecutionReachableQueryVisitor visitor, void *context)
 {
+  return pts_execution_reachable_query_walker_cached(
+    query, visitor, context, NULL);
+}
+
+bool
+pts_execution_reachable_query_walker_cached(
+  const Query *query, PtsExecutionReachableQueryVisitor visitor, void *context,
+  List **scopes)
+{
   HASHCTL control;
-  HTAB *visited;
-  bool result;
+  List *recorded = NIL;
+  PtsExecutionReachableQueryContext walk = {
+    NULL, visitor, context, NULL, scopes == NULL ? NULL : &recorded
+  };
+  bool stopped;
+
+  if (scopes != NULL && *scopes != NIL)
+  {
+    ListCell *cell;
+
+    foreach(cell, *scopes)
+    {
+      if (visitor(lfirst(cell), context))
+        return true;
+    }
+    return false;
+  }
 
   memset(&control, 0, sizeof(control));
+  control.hcxt = CurrentMemoryContext;
   control.keysize = sizeof(PtsExecutionReachableQueryKey);
   control.entrysize = sizeof(PtsExecutionReachableQueryKey);
-  visited = hash_create("typed SQL reachable query visits", 32,
-                        &control, HASH_ELEM | HASH_BLOBS);
-  result = pts_execution_reachable_query_walker_internal(
-    query, NULL, visitor, context, visited);
-  hash_destroy(visited);
-  return result;
+  walk.visited = hash_create("typed SQL reachable query visits", 32,
+                             &control,
+                             HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+  stopped = pts_execution_reachable_query_walker_internal(query, NULL, walk);
+  hash_destroy(walk.visited);
+  if (scopes != NULL)
+  {
+    if (stopped)
+      list_free_deep(recorded);
+    else
+      *scopes = recorded;
+  }
+  return stopped;
 }

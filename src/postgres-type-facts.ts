@@ -77,34 +77,22 @@ export async function loadPostgresTypeFacts(
 
   const result = await client.query<TypeCatalogRow>(
     `
-      with recursive referenced_types(oid) as (
-        select requested.oid
-        from unnest($1::oid[]) as requested(oid)
+      with recursive type_catalog as not materialized (
+        select oid, typnamespace, typname, typtype, typbasetype, typelem, typarray, typdelim
+        from pg_type
+      ), referenced_types as (
+        select *
+        from type_catalog
+        where oid = any($1::oid[])
 
         union
 
-        select dependency.oid
-        from referenced_types referenced
-        inner join pg_type referenced_type
-          on referenced_type.oid = referenced.oid
-        cross join lateral (
-          values
-            (referenced_type.typbasetype),
-            (
-              case
-                when referenced_type.typelem <> 0
-                  and exists (
-                    select 1
-                    from pg_type element_type
-                    where element_type.oid = referenced_type.typelem
-                      and element_type.typarray = referenced_type.oid
-                  )
-                  then referenced_type.typelem
-                else 0
-              end
-            )
-        ) as dependency(oid)
-        where dependency.oid <> 0
+        select dependency.*
+        from referenced_types parent
+        inner join type_catalog dependency
+          on dependency.oid = parent.typbasetype
+          or (dependency.oid = parent.typelem and dependency.typarray = parent.oid)
+        where parent.typbasetype <> 0 or parent.typelem <> 0
       )
       select
         type.oid::int as oid,
@@ -128,21 +116,15 @@ export async function loadPostgresTypeFacts(
             and cast_entry.casttarget = 114
             and cast_entry.castfunc <> 0
         ) as casts_to_json,
-        type.typelem <> 0 and element_type.typarray = type.oid as is_array,
-        case
-          when type.typelem <> 0 and element_type.typarray = type.oid
-            then element_type.typdelim::text
-          else null
-        end as array_delimiter,
+        element_type.oid is not null as is_array,
+        element_type.typdelim::text as array_delimiter,
         type.typbasetype::int as base_type_oid,
         type.typelem::int as element_type_oid
-      from referenced_types referenced
-      inner join pg_type type
-        on type.oid = referenced.oid
+      from referenced_types type
       inner join pg_namespace namespace
         on namespace.oid = type.typnamespace
-      left join pg_type element_type
-        on element_type.oid = type.typelem
+      left join referenced_types element_type
+        on element_type.oid = type.typelem and element_type.typarray = type.oid
     `,
     [rootOids]
   )

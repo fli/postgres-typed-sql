@@ -52,8 +52,10 @@ export interface PostgresTypedSqlConfig {
   readonly jsonbFunctionContracts?: readonly JsonbFunctionContract[]
   /** Reuse catalog query results in a project session whose catalog and catalog name resolution are stable. */
   readonly assumeStableAnalysisCatalog?: boolean
-  /** Reuse JSONB contract projections within a project analysis when their native analysis is repeatable. */
+  /** Reuse JSONB contract projections across requests when analysis is repeatable for the database session. */
   readonly assumeRepeatableProjectionAnalysis?: boolean
+  /** Reuse unchanged project statements when all analysis, including projections, is independent and repeatable. */
+  readonly assumeRepeatableStatementAnalysis?: boolean
   /** Directories recursively searched for *.typed.sql files. Defaults to rootDir. */
   readonly include?: readonly string[]
   /** Exact module specifiers written into generated TypeScript. */
@@ -78,6 +80,7 @@ export interface ResolvedPostgresTypedSqlNamingConfig {
 
 export interface ResolvedPostgresTypedSqlConfig {
   readonly assumeRepeatableProjectionAnalysis?: true
+  readonly assumeRepeatableStatementAnalysis?: true
   readonly assumeStableAnalysisCatalog?: true
   readonly jsonbFunctionContracts: readonly JsonbFunctionContract[]
   readonly extensions: readonly SupportedExtension[]
@@ -118,6 +121,10 @@ export function resolveConfig(config: PostgresTypedSqlConfig): ResolvedPostgresT
   if (assumeRepeatableProjectionAnalysis !== undefined && typeof assumeRepeatableProjectionAnalysis !== 'boolean') {
     throw new Error('assumeRepeatableProjectionAnalysis must be a boolean.')
   }
+  const assumeRepeatableStatementAnalysis = config.assumeRepeatableStatementAnalysis
+  if (assumeRepeatableStatementAnalysis !== undefined && typeof assumeRepeatableStatementAnalysis !== 'boolean') {
+    throw new Error('assumeRepeatableStatementAnalysis must be a boolean.')
+  }
   const assumeStableAnalysisCatalog = config.assumeStableAnalysisCatalog
   if (assumeStableAnalysisCatalog !== undefined && typeof assumeStableAnalysisCatalog !== 'boolean') {
     throw new Error('assumeStableAnalysisCatalog must be a boolean.')
@@ -145,6 +152,7 @@ export function resolveConfig(config: PostgresTypedSqlConfig): ResolvedPostgresT
 
   return {
     ...(assumeRepeatableProjectionAnalysis ? { assumeRepeatableProjectionAnalysis: true } : {}),
+    ...(assumeRepeatableStatementAnalysis ? { assumeRepeatableStatementAnalysis: true } : {}),
     ...(assumeStableAnalysisCatalog ? { assumeStableAnalysisCatalog: true } : {}),
     jsonbFunctionContracts: parseContracts(config.jsonbFunctionContracts),
     extensions: config.extensions ?? [],

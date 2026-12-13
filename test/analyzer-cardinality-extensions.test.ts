@@ -21,7 +21,7 @@ test('uses partial, expression, and nulls-not-distinct unique indexes with exact
       'create table card_contacts (id int primary key, email text not null, deleted_at timestamptz)',
       'create unique index card_contacts_active on card_contacts(email) where deleted_at is null',
       'create table card_users (id int primary key, tenant int not null, email text not null)',
-      'create unique index card_users_email on card_users(tenant, lower(email))',
+      'create unique index card_users_email on card_users(tenant, lower(email)) include (id)',
       'create table card_null_keys (a int, b text, unique nulls not distinct (a, b))',
       'create table card_ordinary_nulls (token text unique)',
       'create table card_deferred (id int, unique(id) deferrable initially deferred)',

@@ -340,7 +340,7 @@ testWithDatabase(
 )
 
 testWithDatabase(
-  'does not use non-strict opfamily equality to bound NULLS DISTINCT unique indexes',
+  'bounds NULLS DISTINCT unique indexes only while their btree equality function is strict',
   async (database) => {
     for (const sql of [
       `create function public.null_safe_equal(integer, integer) returns boolean
@@ -355,20 +355,26 @@ testWithDatabase(
     ]) {
       await database.query(sql)
     }
-    const result = await buildTypedSqlPostgresIrFromCompiledConfigs(database, [
-      config('nonStrictLookup', 'select id from null_keys where id operator(public.===) $1', ['id']),
+    const statements = [
+      config('customLookup', 'select id from null_keys where id operator(public.===) $1', ['id']),
       config(
-        'nonStrictJoin',
+        'customJoin',
         `select k.id from (values (null::integer)) v(id)
         left join null_keys k on k.id operator(public.===) v.id`
       ),
-    ])
-    for (const query of result.queries) {
-      assert.equal(query.rowBounds.max, null, query.name)
+    ]
+    const maxRows = async () => {
+      const result = await buildTypedSqlPostgresIrFromCompiledConfigs(database, statements)
+      return result.queries.map((query) => query.rowBounds.max)
     }
+    assert.deepEqual(await maxRows(), [null, null])
     assert.equal(
       (await database.query('select id from null_keys where id operator(public.===) $1', [null])).rows.length,
       2
     )
+    await database.query('alter function public.null_safe_equal(integer, integer) strict')
+    assert.deepEqual(await maxRows(), [1, 1])
+    await database.query('alter function public.null_safe_equal(integer, integer) called on null input')
+    assert.deepEqual(await maxRows(), [null, null])
   }
 )

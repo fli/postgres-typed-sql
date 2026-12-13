@@ -16,12 +16,15 @@ try {
     stdio: 'inherit',
   })
   const require = nodeModule.createRequire(join(root, 'package.json'))
+  const { generateTypedSql } = await import(pathToFileURL(require.resolve('postgres-typed-sql')).href)
   const { openQueryProject } = await import(pathToFileURL(require.resolve('postgres-typed-sql/project')).href)
   const { createPostgresExecutor } = await import(pathToFileURL(require.resolve('postgres-typed-sql/runtime')).href)
   const { transform } = await import(pathToFileURL(require.resolve('esbuild')).href)
   await writeFile(join(root, 'schema.sql'), 'create table widget (id integer primary key);')
   const query = join(root, 'query.typed.sql')
   await writeFile(query, 'select 7 as value')
+  const generated = await generateTypedSql({ rootDir: root, schema: 'schema.sql' })
+  assert.deepEqual(generated.generatedFiles, [join(root, 'query.typed-sql.ts')])
   const config = join(root, 'config.mjs')
   await writeFile(
     config,

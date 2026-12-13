@@ -807,6 +807,7 @@ collect_targets_from_list(List **facts_list, const PtsQueryScope *scope,
       DmlLineageContext context;
 
       memset(&visited_control, 0, sizeof(visited_control));
+      visited_control.hcxt = CurrentMemoryContext;
       visited_control.keysize = sizeof(LineageVisitKey);
       visited_control.entrysize = sizeof(LineageVisitKey);
       context.facts_list = facts_list;
@@ -820,7 +821,8 @@ collect_targets_from_list(List **facts_list, const PtsQueryScope *scope,
       context.enforcement = enforcement;
       context.requires_existing_row = requires_existing_row;
       context.visited = hash_create("typed SQL DML lineage visits", 32,
-                                    &visited_control, HASH_ELEM | HASH_BLOBS);
+                                    &visited_control,
+                                    HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
       append_direct_parameter_targets(&context, scope, (const Node *) target->expr,
                                       PTS_NULL_ADMITS, unconditional);
       hash_destroy(context.visited);
@@ -840,10 +842,12 @@ pts_collect_dml_lineage(const Query *query)
   PtsQueryScope scope = {query, NULL};
 
   memset(&fact_control, 0, sizeof(fact_control));
+  fact_control.hcxt = CurrentMemoryContext;
   fact_control.keysize = sizeof(DmlParameterTargetKey);
   fact_control.entrysize = sizeof(DmlParameterTargetKey);
   facts = hash_create("typed SQL DML parameter target facts", 32,
-                      &fact_control, HASH_ELEM | HASH_BLOBS);
+                      &fact_control,
+                      HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
   null_admission_analysis = pts_create_null_admission_analysis();
 
   if (query->resultRelation > 0 && query->resultRelation <= list_length(query->rtable))

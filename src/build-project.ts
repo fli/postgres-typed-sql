@@ -1,26 +1,45 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
-import { openQueryProject, QueryProjectError, type QueryProject, type QueryProjectOptions } from './query-project.js'
+import {
+  matchesVerifiedInput,
+  openQueryProject,
+  QueryProjectError,
+  type QueryProject,
+  type QueryProjectOptions,
+} from './query-project.js'
 
-async function fingerprint(files: readonly string[]): Promise<string> {
-  const hash = createHash('sha256')
-  for (const file of files) {
-    hash.update(file).update('\0')
+type WatchedFile = { path: string; hash: string }
+
+async function scanWatchedFiles(project: QueryProject, previous?: WatchedFile[]) {
+  const files = previous ?? []
+  let changed = false
+  let index = 0
+  for (const path of project.watchedFiles) {
+    const original = files[index++]
+    const samePath = original?.path === path
+    let hash: string
     try {
-      hash.update('present\0').update(await readFile(file))
+      const bytes = await readFile(path)
+      const matches = samePath ? matchesVerifiedInput(project, original.hash, bytes) : undefined
+      if (matches !== undefined) {
+        if (!matches) changed = true
+        continue
+      }
+      hash = createHash('sha256').update(bytes).digest('hex')
     } catch (error) {
       if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'ENOENT') throw error
-      hash.update('missing')
+      hash = 'missing'
     }
-    hash.update('\0')
+    if (!previous) files.push({ path, hash })
+    else if (!samePath || original.hash !== hash) changed = true
   }
-  return hash.digest('hex')
+  return { files, changed: changed || index !== files.length }
 }
 
 export class SqlBuildProject {
   readonly #options: QueryProjectOptions
-  #active: { project: QueryProject; fingerprint: string } | undefined
+  #active: { project: QueryProject; files: WatchedFile[] } | undefined
   #queue: Promise<void> = Promise.resolve()
   #watchedFiles: readonly string[]
   #closed = false
@@ -54,13 +73,13 @@ export class SqlBuildProject {
     return this.#enqueue(async () => {
       if (this.#closed) throw new Error('SQL build project is closed.')
       try {
-        if (this.#active && this.#active.fingerprint !== (await fingerprint(this.#active.project.watchedFiles)))
+        if (this.#active && (await scanWatchedFiles(this.#active.project, this.#active.files)).changed)
           await this.#discard()
         if (!this.#active) {
           const project = await openQueryProject(this.#options.config, this.#options)
           this.#watchedFiles = project.watchedFiles
           try {
-            this.#active = { project, fingerprint: await fingerprint(project.watchedFiles) }
+            this.#active = { project, files: (await scanWatchedFiles(project)).files }
           } catch (error) {
             await project.close()
             throw error

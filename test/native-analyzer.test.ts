@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 
+import type { TypedSqlNullAdmissionReason } from '../src/analyzer-ir-model.js'
 import { type AnalysisDatabase } from '../src/engine.js'
 
 import { analyzeNative, testWithDatabase } from './analyzer-test-support.js'
@@ -17,6 +18,7 @@ function assertAdmissionFacts(
 interface NativeAnalysis {
   readonly paramTypeOids: readonly number[]
   readonly paramTypeNullAdmissions: readonly ('accepts' | 'rejects' | 'unknown')[]
+  readonly paramUsageNullAdmissionReasons: readonly (readonly TypedSqlNullAdmissionReason[])[]
   readonly paramUsageNullAdmissions: readonly ('accepts' | 'rejects' | 'unknown')[]
   readonly postgresVersionNum: number
   readonly rawStatementCount: number
@@ -230,6 +232,14 @@ async function installSortKeyOperatorClass(
       operator 5 public.>,
       function 1 public.${name}_compare(public.${name}, public.${name})`)
 }
+
+testWithDatabase('the analysis database decodes adjacent UTF-8, empty, null and binary fields', async (database) => {
+  const { rows } = await database.query(
+    `select $1::text as "名前", '' as empty, null::text as missing, decode('00ff80', 'hex') as bytes, 42 as n`,
+    ['café 🌏']
+  )
+  assert.deepEqual(rows, [{ 名前: 'café 🌏', empty: '', missing: null, bytes: new Uint8Array([0, 255, 128]), n: 42 }])
+})
 
 testWithDatabase('native analyzer exposes the versioned PostgreSQL query envelope', async (database) => {
   const analysis = await analyze(
@@ -622,6 +632,47 @@ testWithDatabase(
   }
 )
 
+testWithDatabase('native analyzer releases work tables after domain errors', async (database) => {
+  await database.query('create domain public.invalid_check as integer check (value > 1 / 0)')
+  await database.query('create table public.recovery_target (value integer)')
+
+  const valid = 'insert into public.recovery_target values ($1::int)'
+  const expected = await analyze(database, valid)
+  assert.deepEqual(expected.paramTypeOids, [23])
+
+  for (const sql of [
+    'select $1::int::public.invalid_check',
+    'insert into public.recovery_target values (random()::int), (1::public.invalid_check)',
+  ]) {
+    await assert.rejects(analyze(database, sql), { code: '22012', message: 'division by zero' })
+    assert.deepEqual(await analyze(database, valid), expected)
+  }
+
+  const retained = await database.query(`select name, total_bytes from pg_backend_memory_contexts
+    where name like 'typed SQL %' or name like 'indirect parameter %'`)
+  assert.deepEqual(retained.rows, [])
+})
+
+testWithDatabase('window frame NULL proofs and diagnostics stay specific to each parameter', async (database) => {
+  const sql = `select count(*) over (
+      rows (case when $1::boolean then coalesce($2::bigint, 0) end) preceding
+    ), $3::integer`
+  const analysis = await analyze(database, sql)
+  const compiledByteOffset = sql.indexOf('case')
+
+  assert.deepEqual(analysis.paramUsageNullAdmissions, ['rejects', 'unknown', 'accepts'])
+  assert.deepEqual(
+    analysis.paramUsageNullAdmissionReasons.map((reasons) =>
+      reasons.map(({ code, compiledByteOffset }) => ({ code, compiledByteOffset }))
+    ),
+    [
+      [{ code: 'required_nonnull', compiledByteOffset }],
+      [{ code: 'conditional_required_nonnull', compiledByteOffset }],
+      [],
+    ]
+  )
+})
+
 testWithDatabase('native analyzer classifies NULL admission at PostgreSQL expression contexts', async (database) => {
   await database.query('create table public.null_admission_sample (value integer)')
   await database.query('insert into public.null_admission_sample(value) values (1), (2)')
@@ -681,6 +732,23 @@ testWithDatabase('native analyzer classifies NULL admission at PostgreSQL expres
   const utility = await analyze(database, 'call public.reject_null($1)')
   assert.deepEqual(utility.paramUsageNullAdmissions, ['unknown'])
   await assert.rejects(database.query('call public.reject_null($1)', [null]), /procedure rejected null/u)
+})
+
+testWithDatabase('refreshes a CHECK proof when an equal-length expression replaces it', async (database) => {
+  await database.query('create table public.replaced_check (value integer)')
+  await database.query('alter table public.replaced_check add constraint value_check check (value is not null)')
+  await database.query('begin')
+  try {
+    await database.query(`declare proofs cursor for
+      select pg_temp.postgres_typed_sql_column_check_not_null(to_regclass('public.replaced_check'), 1) as proven
+      from generate_series(1, 2)`)
+    assert.deepEqual((await database.query('fetch 1 from proofs')).rows, [{ proven: true }])
+    await database.query('alter table public.replaced_check drop constraint value_check')
+    await database.query('alter table public.replaced_check add constraint value_check check (value is null)')
+    assert.deepEqual((await database.query('fetch 1 from proofs')).rows, [{ proven: false }])
+  } finally {
+    await database.query('rollback')
+  }
 })
 
 testWithDatabase(
@@ -906,6 +974,31 @@ testWithDatabase('native analyzer follows only execution-reachable SELECT CTEs',
   assert.equal(recursive.statements[0]?.queries[0]?.hasVolatileFunctions, false)
   assert.equal(recursive.statements[0]?.queries[0]?.hasRowMarks, false)
   assert.deepEqual((await database.query(recursiveSql)).rows, [{ value: 1 }, { value: 2 }])
+})
+
+testWithDatabase('nested query diagnostics keep each parameter and call site distinct', async (database) => {
+  await database.query(`create function public.require_value(value integer) returns integer language plpgsql as $$
+    begin if value is null then raise exception 'null input'; end if; return value; end $$`)
+  await database.query('create table public.parameter_log (v integer)')
+  const sql = `with recursive
+    seed(v) as (values ($3::int) union all select 1 from seed where false),
+    input as (select $2::int as v),
+    checked as (select public.require_value(v) as x from input),
+    unused as (select public.require_value($1::int)),
+    logged as (insert into public.parameter_log values (public.require_value($2::int)))
+  select $1::int as plain, v, (select a.x from checked a cross join checked b) as x from seed`
+  const analysis = await analyze(database, sql)
+  assert.deepEqual(analysis.paramUsageNullAdmissions, ['accepts', 'unknown', 'accepts'])
+  assert.deepEqual(
+    analysis.paramUsageNullAdmissionReasons[1]?.map(({ code, compiledByteOffset }) => [code, compiledByteOffset]),
+    [
+      ['unsupported_projection', sql.indexOf('(select a.x')],
+      ['opaque_callable', sql.indexOf('public.require_value($2')],
+      ['opaque_callable', sql.indexOf('public.require_value(v)')],
+    ]
+  )
+  assert.deepEqual((await database.query(sql, [null, 1, null])).rows, [{ plain: null, v: null, x: 1 }])
+  await assert.rejects(database.query(sql, [1, null, 1]), /null input/u)
 })
 
 testWithDatabase('native analyzer detects reachable volatile aggregate support functions', async (database) => {
@@ -2450,6 +2543,40 @@ testWithDatabase(
   }
 )
 
+testWithDatabase('native analyzer rechecks operator support after ALTER FUNCTION and rollback', async (database) => {
+  const sql = 'select n / 2, n / 3, n = 2, n = any(array[1, 2]) from (values (6)) input(n)'
+  const before = await analyze(database, sql)
+  assert.equal(before.statements[0]?.queries[0]?.hasVolatileFunctions, false)
+
+  await database.query('begin')
+  await database.query('alter function pg_catalog.btint4sortsupport(internal) volatile')
+  const divisions = await analyze(database, 'select n / 2, n / 3 from (values (6)) input(n)')
+  assert.equal(divisions.statements[0]?.queries[0]?.hasVolatileFunctions, false)
+  const changed = await analyze(database, sql)
+  assert.equal(changed.statements[0]?.queries[0]?.hasVolatileFunctions, true)
+  await database.query('rollback')
+
+  const restored = await analyze(database, sql)
+  assert.equal(restored.statements[0]?.queries[0]?.hasVolatileFunctions, false)
+})
+
+testWithDatabase('native analyzer sees operator support changes during domain planning', async (database) => {
+  await database.query(`create function public.change_sort_support() returns boolean language plpgsql volatile as $$
+    begin
+      alter function pg_catalog.btint4sortsupport(internal) volatile;
+      return true;
+    end
+    $$`)
+  await database.query(`create function public.fold_sort_change() returns boolean language sql immutable
+    as $$ select public.change_sort_support() $$`)
+  await database.query('create domain public.sort_probe as integer check (public.fold_sort_change())')
+
+  const before = await analyze(database, 'select n = 1 from (values (1)) input(n)')
+  assert.equal(before.statements[0]?.queries[0]?.hasVolatileFunctions, false)
+  const changed = await analyze(database, 'select n = 1, n::public.sort_probe, n = 2 from (values (1)) input(n)')
+  assert.equal(changed.statements[0]?.queries[0]?.hasVolatileFunctions, true)
+})
+
 testWithDatabase('native analyzer selects only execution-reachable access-method support roles', async (database) => {
   await installSortKeyOperatorClass(database, 'precision_sort_key', {
     volatileComparator: false,
@@ -3381,6 +3508,38 @@ testWithDatabase('tracks indirect parameter use and range function outputs', asy
   assert.equal(rte?.functionOrdinality, true)
   assert.equal(rte?.functionOutputs?.[0]?.columnCount, 1)
   assert.equal(rte?.functionOutputs?.[0]?.expression.tag, 'FuncExpr')
+})
+
+testWithDatabase('repeated CTE references preserve the NULL diagnostics at each call site', async (database) => {
+  await database.query(`create function public.guard(value integer) returns integer language plpgsql as $$
+    begin if value is null then raise exception 'null input'; end if; return value; end $$`)
+
+  const opaqueCalls = (analysis: NativeAnalysis) =>
+    analysis.paramUsageNullAdmissionReasons[0]
+      ?.filter(({ code }) => code === 'opaque_callable')
+      .map(({ compiledByteOffset }) => compiledByteOffset)
+
+  const projected = `with input as (select 1 as x, $1::int as y)
+    select public.guard(input.x), public.guard((select 1 from input)) from input`
+  assert.deepEqual(opaqueCalls(await analyze(database, projected)), [projected.lastIndexOf('public.guard')])
+
+  const chain = ['c0 as (select 1)']
+  for (let i = 1; i <= 31; i++) chain.push(`c${i} as (select 1 from c${i - 1})`)
+  const deep = `with ${chain.join(', ')}
+    select public.guard((select 1 from c0)), public.guard((select 1 from c31)), $1::int`
+  assert.deepEqual(opaqueCalls(await analyze(database, deep)), [deep.lastIndexOf('public.guard')])
+
+  const sql = `select * from (select $1::int as x, $2::int as y) outer_input
+    cross join lateral (
+      with gate as (select 1 where outer_input.x is not null),
+        pair as (select 1 as x, 2 as y from gate a cross join gate b)
+      select public.guard((select x from pair)), public.guard((select y from pair))
+    ) as nested`
+  const analysis = await analyze(database, sql)
+  assert.deepEqual(analysis.paramUsageNullAdmissions, ['unknown', 'accepts'])
+  assert.deepEqual(opaqueCalls(analysis), [sql.indexOf('public.guard'), sql.lastIndexOf('public.guard')])
+  await assert.rejects(database.query(sql, [null, 1]), /null input/u)
+  await database.query(sql, [1, null])
 })
 
 testWithDatabase(

@@ -5,6 +5,7 @@
 #include "access/nbtree.h"
 #include "access/table.h"
 #include "access/transam.h"
+#include "access/xact.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_amop.h"
 #include "catalog/pg_amproc.h"
@@ -29,6 +30,7 @@
 #include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
 #include "parser/parsetree.h"
+#include "storage/sinval.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
 #include "utils/array.h"
@@ -115,6 +117,9 @@ json_text_is_empty_array(const char *value)
 typedef struct VolatileFunctionContext
 {
   const PtsQueryScope *scope;
+  CommandId command_id;
+  uint64 inval_count;
+  Oid nonvolatile_family_operators[16];
 } VolatileFunctionContext;
 
 static const char *
@@ -920,13 +925,71 @@ sublink_type_name(SubLinkType sublink_type)
 static void
 append_json_string(StringInfo out, const char *value)
 {
+  const int max_len = 32;
+
   if (value == NULL)
   {
     appendStringInfoString(out, "null");
     return;
   }
 
+  if (out->maxlen - out->len >= max_len + 3)
+  {
+    for (int len = 0; len <= max_len; len++)
+    {
+      const unsigned char c = (unsigned char) value[len];
+
+      if (c == '\0')
+      {
+        char *quoted = out->data + out->len;
+
+        quoted[0] = '"';
+        memcpy(quoted + 1, value, len);
+        quoted[len + 1] = '"';
+        quoted[len + 2] = '\0';
+        out->len += len + 2;
+        return;
+      }
+      if (c < ' ' || c > '~' || c == '"' || c == '\\')
+      {
+        break;
+      }
+    }
+  }
+
   escape_json(out, value);
+}
+
+static inline void
+append_literal_field(StringInfo out, const char *name, const char *literal, int literal_len)
+{
+  int name_len = strlen(name);
+  int len = name_len + 4 + literal_len;
+  int available = out->maxlen - out->len;
+  char *field;
+
+  /* appendStringInfoVA requests growth below 16 bytes even when the field fits. */
+  if (unlikely(available < 16 || len >= available))
+  {
+    appendStringInfo(out, ",\"%s\":%s", name, literal);
+    return;
+  }
+
+  field = out->data + out->len;
+  memcpy(field, ",\"", 2);
+  memcpy(field + 2, name, name_len);
+  memcpy(field + 2 + name_len, "\":", 2);
+  memcpy(field + 4 + name_len, literal, literal_len + 1);
+  out->len += len;
+}
+
+static void
+append_int_field(StringInfo out, const char *name, int64 value)
+{
+  char digits[MAXINT8LEN + 1];
+  int len = pg_lltoa(value, digits);
+
+  append_literal_field(out, name, digits, len);
 }
 
 static void
@@ -934,29 +997,31 @@ append_oid_field(StringInfo out, const char *name, Oid oid)
 {
   if (!OidIsValid(oid))
   {
-    appendStringInfo(out, ",\"%s\":null", name);
+    append_literal_field(out, name, "null", 4);
     return;
   }
 
-  appendStringInfo(out, ",\"%s\":%u", name, oid);
+  append_int_field(out, name, oid);
 }
 
 static void
 append_bool_field(StringInfo out, const char *name, bool value)
 {
-  appendStringInfo(out, ",\"%s\":%s", name, value ? "true" : "false");
+  const char *literal = value ? "true" : "false";
+
+  append_literal_field(out, name, literal, strlen(literal));
 }
 
 static void
 append_list_count_field(StringInfo out, const char *name, const List *list)
 {
-  appendStringInfo(out, ",\"%s\":%d", name, list_length(list));
+  append_int_field(out, name, list_length(list));
 }
 
 static void
 append_optional_name_field(StringInfo out, const char *name, const char *value)
 {
-  appendStringInfo(out, ",\"%s\":", name);
+  append_literal_field(out, name, "", 0);
   append_json_string(out, value);
 }
 
@@ -966,7 +1031,7 @@ append_bitmapset_field(StringInfo out, const char *name, const Bitmapset *set)
   int member = -1;
   bool first = true;
 
-  appendStringInfo(out, ",\"%s\":[", name);
+  append_literal_field(out, name, "[", 1);
   while ((member = bms_next_member(set, member)) >= 0)
   {
     if (!first)
@@ -984,7 +1049,7 @@ append_oid_list_field(StringInfo out, const char *name, const List *oids)
 {
   bool first = true;
 
-  appendStringInfo(out, ",\"%s\":[", name);
+  append_literal_field(out, name, "[", 1);
   foreach_oid(oid, oids)
   {
     if (!first)
@@ -1003,7 +1068,7 @@ append_string_list_field(StringInfo out, const char *name, const List *strings)
   ListCell *cell;
   bool first = true;
 
-  appendStringInfo(out, ",\"%s\":[", name);
+  append_literal_field(out, name, "[", 1);
   foreach(cell, strings)
   {
     const Node *node = (const Node *) lfirst(cell);
@@ -1087,7 +1152,7 @@ append_expr_type_fields(StringInfo out, const Node *expr)
 
   append_oid_field(out, "typeOid", type_oid);
   append_optional_name_field(out, "typeName", type_name);
-  appendStringInfo(out, ",\"typmod\":%d", typmod);
+  append_int_field(out, "typmod", typmod);
   append_oid_field(out, "collationOid", collation_oid);
 }
 
@@ -1097,7 +1162,7 @@ append_expr_list(StringInfo out, const PtsQueryScope *scope, const char *name, c
   ListCell *cell;
   bool first = true;
 
-  appendStringInfo(out, ",\"%s\":[", name);
+  append_literal_field(out, name, "[", 1);
   foreach(cell, exprs)
   {
     if (!first)
@@ -1116,7 +1181,7 @@ append_expr_rows(StringInfo out, const PtsQueryScope *scope, const char *name, c
   ListCell *row_cell;
   bool first_row = true;
 
-  appendStringInfo(out, ",\"%s\":[", name);
+  append_literal_field(out, name, "[", 1);
   foreach(row_cell, rows)
   {
     const List *row = (const List *) lfirst(row_cell);
@@ -1149,7 +1214,7 @@ append_target_expr_list(StringInfo out, const PtsQueryScope *scope, const char *
   ListCell *cell;
   bool first = true;
 
-  appendStringInfo(out, ",\"%s\":[", name);
+  append_literal_field(out, name, "[", 1);
   foreach(cell, targets)
   {
     const TargetEntry *target = lfirst_node(TargetEntry, cell);
@@ -1403,7 +1468,7 @@ append_expr_node(StringInfo out, const PtsQueryScope *scope, const Node *expr, i
 
   appendStringInfoString(out, "{\"tag\":");
   append_json_string(out, expr_tag_name(expr));
-  appendStringInfo(out, ",\"nodeTag\":%d", (int) nodeTag(expr));
+  append_int_field(out, "nodeTag", (int) nodeTag(expr));
 
   if (depth <= 0)
   {
@@ -1422,10 +1487,10 @@ append_expr_node(StringInfo out, const PtsQueryScope *scope, const Node *expr, i
       const Param *param = (const Param *) expr;
       appendStringInfoString(out, ",\"paramKind\":");
       append_json_string(out, param_kind_name(param->paramkind));
-      appendStringInfo(out, ",\"paramId\":%d", param->paramid);
+      append_int_field(out, "paramId", param->paramid);
       append_oid_field(out, "paramTypeOid", param->paramtype);
       append_optional_name_field(out, "paramTypeName", OidIsValid(param->paramtype) ? format_type_extended(param->paramtype, param->paramtypmod, FORMAT_TYPE_TYPEMOD_GIVEN) : NULL);
-      appendStringInfo(out, ",\"paramTypmod\":%d", param->paramtypmod);
+      append_int_field(out, "paramTypmod", param->paramtypmod);
       append_oid_field(out, "paramCollationOid", param->paramcollid);
       break;
     }
@@ -1722,10 +1787,10 @@ append_target_list(StringInfo out, const PtsQueryScope *scope)
     append_json_string(out, target->resname);
     appendStringInfoString(out, ",\"exprTag\":");
     append_json_string(out, expr_tag_name(expr));
-    appendStringInfo(out, ",\"nodeTag\":%d", expr == NULL ? 0 : (int) nodeTag(expr));
+    append_int_field(out, "nodeTag", expr == NULL ? 0 : (int) nodeTag(expr));
     append_oid_field(out, "typeOid", type_oid);
     append_optional_name_field(out, "typeName", type_name);
-    appendStringInfo(out, ",\"typmod\":%d", typmod);
+    append_int_field(out, "typmod", typmod);
     append_oid_field(out, "collationOid", collation_oid);
     append_expr_specific_fields(out, scope, expr);
     appendStringInfoString(out, ",\"expr\":");
@@ -1907,7 +1972,7 @@ append_from_list(StringInfo out, const PtsQueryScope *scope, const char *name, c
   ListCell *cell;
   bool first = true;
 
-  appendStringInfo(out, ",\"%s\":[", name);
+  append_literal_field(out, name, "[", 1);
   foreach(cell, nodes)
   {
     if (!first)
@@ -1932,7 +1997,7 @@ append_from_node(StringInfo out, const PtsQueryScope *scope, const Node *node, i
 
   appendStringInfoString(out, "{\"tag\":");
   append_json_string(out, expr_tag_name(node));
-  appendStringInfo(out, ",\"nodeTag\":%d", (int) nodeTag(node));
+  append_int_field(out, "nodeTag", (int) nodeTag(node));
 
   if (depth <= 0)
   {
@@ -4066,11 +4131,26 @@ operator_family_support_type_pair_is_relevant(const Form_pg_amop operator_form,
 }
 
 static bool
-operator_family_support_invokes_volatile_function(Oid operator_oid)
+operator_family_support_invokes_volatile_function(
+  Oid operator_oid, VolatileFunctionContext *context)
 {
   CatCList *operator_memberships;
   int operator_index;
   bool invokes_volatile = false;
+  Oid *cached_operator = NULL;
+
+  /* Domain CHECK planning can change the catalog during this walk. */
+  if (context != NULL && OidIsValid(operator_oid) &&
+      context->command_id == GetCurrentCommandId(false) &&
+      context->inval_count == SharedInvalidMessageCounter)
+  {
+    cached_operator = &context->nonvolatile_family_operators[
+      operator_oid % lengthof(context->nonvolatile_family_operators)];
+    if (*cached_operator == operator_oid)
+    {
+      return false;
+    }
+  }
 
   operator_memberships = SearchSysCacheList1(
     AMOPOPID, ObjectIdGetDatum(operator_oid));
@@ -4107,12 +4187,18 @@ operator_family_support_invokes_volatile_function(Oid operator_oid)
     ReleaseSysCacheList(support_functions);
   }
   ReleaseSysCacheList(operator_memberships);
+  if (!invokes_volatile && cached_operator != NULL)
+  {
+    *cached_operator = operator_oid;
+  }
   return invokes_volatile;
 }
 
 static bool
-node_invokes_volatile_function(Node *node, const PtsQueryScope *scope)
+node_invokes_volatile_function(Node *node, VolatileFunctionContext *context)
 {
+  const PtsQueryScope *scope = context == NULL ? NULL : context->scope;
+
   switch (nodeTag(node))
   {
     case T_Aggref:
@@ -4173,7 +4259,8 @@ node_invokes_volatile_function(Node *node, const PtsQueryScope *scope)
                function_oid, expr->args, false,
                expr->opresulttype, exprTypmod(node)) ||
              (inspect_support &&
-              (operator_family_support_invokes_volatile_function(expr->opno) ||
+              (operator_family_support_invokes_volatile_function(
+                 expr->opno, context) ||
                operator_argument_support_invokes_volatile(expr->args)));
     }
     case T_ScalarArrayOpExpr:
@@ -4197,7 +4284,8 @@ node_invokes_volatile_function(Node *node, const PtsQueryScope *scope)
                exprType(node), exprTypmod(node)) ||
              scalar_array_hash_support_invokes_volatile(expr) ||
              (operator_expr_has_execution_relevant_operand(node, scope) &&
-              (operator_family_support_invokes_volatile_function(expr->opno) ||
+              (operator_family_support_invokes_volatile_function(
+                 expr->opno, context) ||
                operator_argument_support_invokes_volatile(expr->args)));
     }
     case T_CoerceViaIO:
@@ -4245,7 +4333,8 @@ node_invokes_volatile_function(Node *node, const PtsQueryScope *scope)
         if (function_is_volatile(function_oid) ||
             container_invokes_volatile ||
             (inspect_support &&
-             operator_family_support_invokes_volatile_function(operator_oid)))
+             operator_family_support_invokes_volatile_function(
+               operator_oid, context)))
         {
           return true;
         }
@@ -4272,9 +4361,6 @@ node_invokes_volatile_function(Node *node, const PtsQueryScope *scope)
 static bool
 volatile_function_walker(Node *node, void *context)
 {
-  VolatileFunctionContext *volatile_context =
-    (VolatileFunctionContext *) context;
-
   if (node == NULL)
   {
     return false;
@@ -4283,8 +4369,7 @@ volatile_function_walker(Node *node, void *context)
   {
     return false;
   }
-  if (node_invokes_volatile_function(
-        node, volatile_context == NULL ? NULL : volatile_context->scope))
+  if (node_invokes_volatile_function(node, context))
   {
     return true;
   }
@@ -4295,7 +4380,12 @@ static bool
 query_contains_volatile_functions_visitor(const PtsQueryScope *scope,
                                           void *context)
 {
-  VolatileFunctionContext volatile_context = {scope};
+  VolatileFunctionContext volatile_context = {
+    scope,
+    GetCurrentCommandId(false),
+    SharedInvalidMessageCounter,
+    {0}
+  };
 
   (void) context;
   return query_sort_group_support_invokes_volatile_function(scope->query) ||
@@ -4332,7 +4422,7 @@ append_sort_group_expressions(StringInfo out, const PtsQueryScope *scope,
   ListCell *cell;
   bool first = true;
 
-  appendStringInfo(out, ",\"%s\":[", name);
+  append_literal_field(out, name, "[", 1);
   foreach(cell, clauses)
   {
     SortGroupClause *clause = lfirst_node(SortGroupClause, cell);

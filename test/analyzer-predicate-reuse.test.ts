@@ -17,7 +17,8 @@ testWithDatabase('repeated scope analysis preserves CASE parents, window rows, a
     analysisConfig(
       'windowRows',
       `select
-      case when n is not null then lead(n) over(order by id) else 0 end as next_n
+      case when n is not null then lead(n) over(order by id) else 0 end as next_n,
+      case when n is not null then lead(case when n is not null then id end,1,0) over(order by id) else 0 end as next_id
       from reuse_probe order by id`
     ),
     analysisConfig(
@@ -39,6 +40,7 @@ testWithDatabase('repeated scope analysis preserves CASE parents, window rows, a
   assert.equal(queries.get('caseParents')?.resultColumns[0]?.nullability.kind, 'nonNull')
   assert.notEqual(queries.get('caseParents')?.resultColumns[1]?.nullability.kind, 'nonNull')
   assert.notEqual(queries.get('windowRows')?.resultColumns[0]?.nullability.kind, 'nonNull')
+  assert.notEqual(queries.get('windowRows')?.resultColumns[1]?.nullability.kind, 'nonNull')
   assert.notEqual(queries.get('emptyGroup')?.resultColumns[1]?.nullability.kind, 'nonNull')
   const expected = new Map<string, readonly Record<string, unknown>[]>([
     [
@@ -49,7 +51,14 @@ testWithDatabase('repeated scope analysis preserves CASE parents, window rows, a
         { present: 7, absent: null },
       ],
     ],
-    ['windowRows', [{ next_n: null }, { next_n: 0 }, { next_n: null }]],
+    [
+      'windowRows',
+      [
+        { next_n: null, next_id: null },
+        { next_n: 0, next_id: 0 },
+        { next_n: null, next_id: 0 },
+      ],
+    ],
     [
       'cteParents',
       [

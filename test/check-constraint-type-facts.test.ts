@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import { loadCheckConstraintLiteralUnionFacts } from '../src/check-constraint-type-facts.js'
 import type { PostgresQueryable, PostgresQueryResult } from '../src/database.js'
+import { loadPGliteAssets } from '../src/engine.js'
 import { PGlite } from '../src/vendor/pglite/index.js'
 
 interface TestCatalogRow {
@@ -27,6 +28,59 @@ function catalogClient(rows: readonly TestCatalogRow[]): PostgresQueryable & { r
     sql,
   }
 }
+
+const stateCheck: TestCatalogRow = {
+  attname: 'state',
+  attnum: 1,
+  collation_is_deterministic: true,
+  constraint_name: 'state_check',
+  expression: "state = 'draft'::text",
+  operators_are_builtin: true,
+  relid: 42,
+  relname: 'orders',
+  schema: 'public',
+}
+
+test('matches the current CHECK expression and exact column name on every catalog read', async () => {
+  const rows = [stateCheck]
+  const client = catalogClient(rows)
+
+  assert.deepEqual((await loadCheckConstraintLiteralUnionFacts(client))[0]?.labels, ['draft'])
+  rows[0] = { ...stateCheck, attname: 'State' }
+  assert.deepEqual(await loadCheckConstraintLiteralUnionFacts(client), [])
+  rows[0] = stateCheck
+  assert.deepEqual((await loadCheckConstraintLiteralUnionFacts(client))[0]?.labels, ['draft'])
+  rows[0] = { ...stateCheck, expression: "state = 'sent'::text" }
+  assert.deepEqual((await loadCheckConstraintLiteralUnionFacts(client))[0]?.labels, ['sent'])
+  assert.equal(client.sql.length, 4)
+})
+
+test('rechecks operators and collation and rebuilds facts for repeated CHECK expressions', async () => {
+  const rows = [stateCheck]
+  const client = catalogClient(rows)
+  const [first] = await loadCheckConstraintLiteralUnionFacts(client)
+  assert.ok(first)
+  Object.assign(first.labels, ['changed'])
+  Object.assign(first.constraintNames, ['changed'])
+
+  rows[0] = { ...stateCheck, operators_are_builtin: false }
+  assert.deepEqual(await loadCheckConstraintLiteralUnionFacts(client), [])
+  rows[0] = { ...stateCheck, collation_is_deterministic: false }
+  assert.deepEqual(await loadCheckConstraintLiteralUnionFacts(client), [])
+  rows[0] = { ...stateCheck, relname: 'archived_orders' }
+  assert.deepEqual(await loadCheckConstraintLiteralUnionFacts(client), [
+    {
+      attname: 'state',
+      attnum: 1,
+      constraintNames: ['state_check'],
+      labels: ['draft'],
+      relid: 42,
+      relname: 'archived_orders',
+      schema: 'public',
+      typeName: 'ArchivedOrders__State',
+    },
+  ])
+})
 
 test('refines collatable CHECK literals only when the effective attribute collation is deterministic', async () => {
   const client = catalogClient([
@@ -85,14 +139,12 @@ test('refines collatable CHECK literals only when the effective attribute collat
       { attname: 'number_value', labels: ['1', '2'] },
     ]
   )
-  assert.match(client.sql[0] ?? '', /attribute\.attcollation = 0 or collation_definition\.collisdeterministic/u)
-  assert.match(client.sql[0] ?? '', /left join pg_collation collation_definition/u)
   assert.match(client.sql[0] ?? '', /operator_dependency\.classid = 'pg_constraint'::regclass/u)
   assert.match(client.sql[0] ?? '', /operator_dependency\.refclassid = 'pg_operator'::regclass/u)
 })
 
 test('ignores deparsed literal equality through a custom operator while preserving built-in inference', async () => {
-  const database = new PGlite()
+  const database = new PGlite(await loadPGliteAssets())
   try {
     await database.waitReady
     await database.exec(`
@@ -161,7 +213,7 @@ test('ignores deparsed literal equality through a custom operator while preservi
 })
 
 test('does not narrow CHECK literals under a nondeterministic ICU collation', async () => {
-  const database = new PGlite()
+  const database = new PGlite(await loadPGliteAssets())
   try {
     await database.waitReady
     await database.exec(`
@@ -188,6 +240,44 @@ test('does not narrow CHECK literals under a nondeterministic ICU collation', as
       'select nondeterministic_value from public.collation_probe'
     )
     assert.deepEqual(result.rows, [{ nondeterministic_value: 'é' }])
+  } finally {
+    await database.close()
+  }
+})
+
+test('refreshes inherited enum CHECKs by relation and schema in the same order', async () => {
+  const database = new PGlite(await loadPGliteAssets())
+  try {
+    await database.waitReady
+    await database.exec(`
+      create schema checks;
+      create type checks.state as enum ('draft', 'open', 'closed');
+      create table checks.parent (
+        id integer,
+        status checks.state,
+        constraint states check (status in ('draft', 'open', 'closed')),
+        constraint allowed check (status is null or status in ('closed', 'open'))
+      );
+      create table checks.child () inherits (checks.parent);
+    `)
+    const { rows } = await database.query<{ relid: number }>(
+      "select oid::int as relid from pg_class where relnamespace = 'checks'::regnamespace order by relname desc"
+    )
+    const relids = rows.map((row) => row.relid)
+    const check = async (expectedLabels: string[]) => {
+      const facts = await loadCheckConstraintLiteralUnionFacts(database, { relids })
+      assert.deepEqual(facts, await loadCheckConstraintLiteralUnionFacts(database, { schemas: ['checks'] }))
+      assert.deepEqual(
+        facts.map(({ relname, attname, labels }) => [relname, attname, labels]),
+        [
+          ['child', 'status', expectedLabels],
+          ['parent', 'status', expectedLabels],
+        ]
+      )
+    }
+    await check(['closed', 'open'])
+    await database.exec('alter table checks.parent drop constraint allowed')
+    await check(['draft', 'open', 'closed'])
   } finally {
     await database.close()
   }

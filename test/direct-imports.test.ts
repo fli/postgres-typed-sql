@@ -2,14 +2,16 @@ import assert from 'node:assert/strict'
 import { fork } from 'node:child_process'
 import { once } from 'node:events'
 import { watch } from 'node:fs'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { ModuleKind, transpileModule } from 'typescript'
 
+import { resolveConfig } from '../src/config.js'
+import { createAnalysisDatabase } from '../src/engine.js'
+import { analyzeTypedSqlSources, findTypedSqlFiles, generateTypedSql } from '../src/generator.js'
 import { openQueryProject, QueryProjectError } from '../src/query-project.js'
-import { generateTypedSql } from '../src/generator.js'
 
 const imports = { runtime: 'postgres-typed-sql/adapters/node-postgres', scalars: 'postgres-typed-sql/scalars' }
 
@@ -102,6 +104,163 @@ test('catalog reuse preserves project output, first SQL error, and schema refres
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('only combined catalog and statement reuse skips repeated index analysis', async (t) => {
+  const { root, config, sourcePath } = await fixture(`
+    create table widget (id integer);
+    create sequence inputs maxvalue 2;
+    create domain probe as integer check (nextval('inputs') > 0);
+    create unique index on widget (id) where id = any('{1}'::probe[]);
+    alter sequence inputs restart with 2;
+  `)
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const sql = 'select id from widget'
+  for (const assumeStableAnalysisCatalog of [false, true]) {
+    for (const assumeRepeatableStatementAnalysis of [false, true]) {
+      const options = { schema: 'schema.sql', assumeStableAnalysisCatalog, assumeRepeatableStatementAnalysis }
+      await writeFile(config, `export default ${JSON.stringify(options)}`)
+      const project = await openQueryProject(config)
+      try {
+        const first = await project.compile(sourcePath, sql)
+        const next = project.compile(sourcePath, sql)
+        if (assumeStableAnalysisCatalog && assumeRepeatableStatementAnalysis) assert.equal(await next, first)
+        else await assert.rejects(next, /nextval: reached maximum value/u)
+      } finally {
+        await project.close()
+      }
+    }
+  }
+})
+
+test('only statement reuse skips native analysis of unchanged project files in the same database', async (t) => {
+  const { root, config, sourcePath } = await fixture(
+    "create sequence inputs maxvalue 2 start with 2; create domain probe as integer check (nextval('inputs') > 0);"
+  )
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const sql = "select 1 as id from unnest('{1}'::probe[])"
+  const secondPath = join(root, 'second.typed.sql')
+  await writeFile(sourcePath, sql)
+  await writeFile(secondPath, 'select 1 as value')
+  await writeFile(
+    config,
+    "export default {schema:'schema.sql', assumeStableAnalysisCatalog:true, assumeRepeatableProjectionAnalysis:true}"
+  )
+  const baseline = await openQueryProject(config)
+  const sequenceExhausted = /findWidget\.typed\.sql:.*nextval: reached maximum value/u
+  try {
+    await baseline.analyzeProject()
+    await assert.rejects(baseline.analyzeProject(), sequenceExhausted)
+  } finally {
+    await baseline.close()
+  }
+
+  await writeFile(config, "export default {schema:'schema.sql', assumeRepeatableStatementAnalysis:true}")
+  const project = await openQueryProject(config)
+  t.after(() => project.close())
+  const first = await project.analyzeProject()
+  assert.deepEqual(await project.analyzeProject(), first)
+  const edit = 'select 2 as value'
+  await writeFile(secondPath, edit)
+  const changed = await project.analyzeProject()
+  assert.deepEqual(changed.statements, [first.statements[0], await project.analyze(secondPath, edit)])
+  await assert.rejects(project.verify(first), /SQL input changed/u)
+
+  await assert.rejects(project.analyze(sourcePath, sql), sequenceExhausted)
+  assert.deepEqual(await project.analyzeProject(), changed)
+  await assert.rejects(project.compile(sourcePath, sql), sequenceExhausted)
+  await project.analyzeProject()
+  await rm(sourcePath)
+  assert.deepEqual((await project.analyzeProject()).statements, [changed.statements[1]])
+  await writeFile(sourcePath, sql)
+  await assert.rejects(project.analyzeProject(), sequenceExhausted)
+})
+
+test('repeat scans preserve source order for edits and errors across read batches', async (t) => {
+  const { root, sourcePath } = await fixture()
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const config = resolveConfig({ rootDir: root, schema: 'schema.sql', assumeRepeatableStatementAnalysis: true })
+  const database = await createAnalysisDatabase(config)
+  t.after(() => database.close())
+  const lastPath = join(root, 'last.typed.sql')
+  const sourcePaths = [...Array.from({ length: 16 }, (_, i) => join(root, `query${i}.typed.sql`)), sourcePath, lastPath]
+  const sql = 'select 1 as value'
+  await Promise.all(sourcePaths.map((path) => writeFile(path, sql)))
+  const first = await analyzeTypedSqlSources({ config, database, sourcePaths })
+  const previousStatements = new Map(first.map((statement) => [statement.source, statement]))
+  const input = { config, database, sourcePaths, previousStatements }
+
+  await writeFile(sourcePath, 'select 2 as value')
+  const changed = await analyzeTypedSqlSources(input)
+  assert.deepEqual(
+    changed.map((statement) => statement.source),
+    sourcePaths
+  )
+  assert.equal(changed[15], first[15])
+  assert.match(changed[16]?.moduleText ?? '', /select 2 as value/u)
+  assert.equal(changed[17], first[17])
+
+  await writeFile(sourcePath, 'select id from missing_table')
+  await rm(lastPath)
+  await assert.rejects(
+    analyzeTypedSqlSources(input),
+    /findWidget\.typed\.sql:.*relation "missing_table" does not exist/u
+  )
+  await writeFile(sourcePath, sql)
+  await assert.rejects(analyzeTypedSqlSources(input), { code: 'ENOENT', path: lastPath })
+})
+
+function assertDeeplyFrozen(value: unknown, path = 'snapshot'): void {
+  if (value === null || typeof value !== 'object') return
+  assert.ok(Object.isFrozen(value), `${path} is mutable`)
+  for (const [key, child] of Object.entries(value)) assertDeeplyFrozen(child, `${path}.${key}`)
+}
+
+test('overlapping project scans reuse only matching frozen statements after edits', async (t) => {
+  const { root, config, sourcePath } = await fixture()
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const added = join(root, 'alpha.typed.sql')
+  const edited = join(root, 'second.typed.sql')
+  await writeFile(config, "export default {schema:'schema.sql', assumeRepeatableStatementAnalysis:true}")
+  await writeFile(sourcePath, 'select id from widget where id = :id')
+  await writeFile(edited, 'select 1 as value')
+  const project = await openQueryProject(config)
+  t.after(() => project.close())
+  const first = await project.analyzeProject()
+  const repeated = await project.analyzeProject()
+  assertDeeplyFrozen(first)
+  assertDeeplyFrozen(repeated)
+  assert.equal(repeated.statements[0], first.statements[0])
+  await writeFile(edited, 'select 2 as value')
+  await writeFile(added, 'select 3 as value')
+
+  const [left, right] = await Promise.all([project.analyzeProject(), project.analyzeProject()])
+  assert.deepEqual(
+    left.statements.map((statement) => statement.source),
+    [added, sourcePath, edited]
+  )
+  assert.equal(left.statements[1], repeated.statements[0])
+  assert.match(left.statements[2]?.moduleText ?? '', /select 2 as value/u)
+  assert.deepEqual(right, left)
+  for (const snapshot of [left, right]) {
+    for (const statement of snapshot.statements) assert.ok(statement.descriptor.columns[0])
+    assertDeeplyFrozen(snapshot)
+    await project.verify(snapshot)
+    await assert.rejects(project.verify(structuredClone(snapshot)), /unchanged snapshot/u)
+    await assert.rejects(project.verify(Object.freeze({ ...snapshot })), /unchanged snapshot/u)
+  }
+  await assert.rejects(project.verify(repeated), /inventory changed/u)
+  await rm(added)
+  const reduced = await project.analyzeProject()
+  assert.deepEqual(reduced.statements, right.statements.slice(1))
+  assert.equal(reduced.statements[0], right.statements[1])
+
+  await assert.rejects(project.analyze(sourcePath, 'invalid SQL'), /syntax error/u)
+  const restarted = await project.analyzeProject()
+  assert.deepEqual(restarted, reduced)
+  assert.notEqual(restarted.statements[0], reduced.statements[0])
+  await writeFile(config, "export default {schema:'schema.sql'}")
+  await assert.rejects(project.analyzeProject(), /configuration input changed/u)
 })
 
 test('projects reload imported helpers and schema constraints and reject obsolete work', async () => {
@@ -420,6 +579,42 @@ export default {schema:'schema.sql',naming,imports:${JSON.stringify(imports)}}`
   }
 })
 
+test('project verification reports same-size edits in input order even with restored timestamps', async () => {
+  const { root, config, sourcePath } = await fixture()
+  const second = join(root, 'second.typed.sql')
+  const helper = join(root, 'helper.mjs')
+  const schema = join(root, 'schema.sql')
+  const sql = 'select 1 as value'
+  const timestamp = new Date('2025-01-01T00:00:00Z')
+  const write = async (path: string, text: string) => {
+    await writeFile(path, text)
+    await utimes(path, timestamp, timestamp)
+  }
+  await write(sourcePath, sql)
+  await write(second, sql)
+  const project = await openQueryProject(config)
+  try {
+    const snapshot = await project.analyzeProject()
+    await write(sourcePath, 'select 2 as value')
+    await write(second, 'select 3 as value')
+    await assert.rejects(project.verify(snapshot), /SQL input changed.*findWidget\.typed\.sql$/u)
+    await write(sourcePath, sql)
+    await assert.rejects(project.verify(snapshot), /SQL input changed.*second\.typed\.sql$/u)
+    await write(second, sql)
+    await project.verify(snapshot)
+
+    const original = await readFile(helper, 'utf8')
+    await writeFile(helper, original + '\n')
+    await rm(schema)
+    await assert.rejects(project.sources(), /SQL configuration input changed.*helper\.mjs$/u)
+    await writeFile(helper, original)
+    await assert.rejects(project.sources(), /SQL configuration input changed.*schema\.sql$/u)
+  } finally {
+    await project.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('unexpected startup exits retain declared configuration watches', async () => {
   const { root, config } = await fixture()
   const dependency = join(root, 'settings.json')
@@ -491,8 +686,29 @@ test('public project snapshots expose runtime facts without outputs and reject f
     assert.deepEqual(await readdir(root), before)
     await project.verify(snapshot)
     await assert.rejects(project.verify(structuredClone(snapshot)), /unchanged snapshot/u)
+    let serialized = false
+    const forged = {
+      ...snapshot,
+      statements: [],
+      toJSON() {
+        serialized = true
+      },
+    }
+    await assert.rejects(project.verify(forged), /unchanged snapshot/u)
+    assert.equal(serialized, false)
+    const other = await openQueryProject(config)
+    try {
+      assert.equal(other.configIdentity, snapshot.configIdentity)
+      await assert.rejects(other.verify(snapshot), /unchanged snapshot/u)
+    } finally {
+      await other.close()
+    }
     const pendingVerification = project.verify(snapshot)
     assert.throws(() => Object.assign(statement.descriptor, { resultKind: 'many' }), TypeError)
+    assert.throws(() => Object.assign(statement.descriptor.columns, { 0: {} }), TypeError)
+    const sqlInput = snapshot.inputs.find((input) => input.role === 'sql')
+    assert.ok(sqlInput)
+    assert.throws(() => Object.assign(sqlInput, { sha256: 'forged' }), TypeError)
     await pendingVerification
     await writeFile(sourcePath, 'select 2')
     await assert.rejects(project.verify(snapshot), /SQL input changed/u)
@@ -502,9 +718,88 @@ test('public project snapshots expose runtime facts without outputs and reject f
     await rm(join(root, 'another.typed.sql'))
     await writeFile(join(root, 'helper.mjs'), "export default {resultColumns: 'preserve'}")
     await assert.rejects(project.verify(snapshot), /input changed/u)
+    await project.close()
+    await assert.rejects(project.verify(snapshot), /closed/u)
   } finally {
     await project.close()
     await assert.rejects(project.catalog(), /closed/u)
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('generated file discovery visits nested matches before later siblings across suffixes', async () => {
+  const { root } = await fixture()
+  const nested = join(root, 'a', 'deep', 'z.typed.sql.ts')
+  const adjacent = join(root, 'b', 'a.typed-sql.ts')
+  const sibling = join(root, 'b.typed-sql.ts')
+  const last = join(root, 'c', 'a.typed.sql.ts')
+  try {
+    await mkdir(join(root, 'a', 'deep'), { recursive: true })
+    await mkdir(join(root, 'b'))
+    await mkdir(join(root, 'c'))
+    for (const path of [last, sibling, adjacent, nested]) await writeFile(path, '')
+    await writeFile(join(root, 'a', 'unrelated.ts'), '')
+    const config = resolveConfig({ rootDir: root, schema: 'schema.sql' })
+    assert.deepEqual(await findTypedSqlFiles(config, ['.typed-sql.ts', '.typed.sql.ts']), [
+      nested,
+      adjacent,
+      sibling,
+      last,
+    ])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test(
+  'source inventory reports errors in depth-first order when multiple directories are unreadable',
+  { skip: process.platform === 'win32' || process.getuid?.() === 0 },
+  async () => {
+    const { root } = await fixture()
+    const nested = join(root, 'a', 'locked')
+    const sibling = join(root, 'b')
+    await mkdir(nested, { recursive: true })
+    await mkdir(sibling)
+    try {
+      await chmod(nested, 0)
+      await chmod(sibling, 0)
+      const config = resolveConfig({ rootDir: root, schema: 'schema.sql' })
+      await assert.rejects(findTypedSqlFiles(config, ['.typed.sql']), { code: 'EACCES', path: nested })
+    } finally {
+      await chmod(nested, 0o755)
+      await chmod(sibling, 0o755)
+      await rm(root, { recursive: true, force: true })
+    }
+  }
+)
+
+test('source inventory keeps the first include alias and rescans overlapping roots', async () => {
+  const { root, config, sourcePath } = await fixture()
+  const nested = join(root, 'queries', 'nested')
+  const alias = join(root, 'z-link')
+  await mkdir(nested, { recursive: true })
+  await symlink(nested, alias, 'dir')
+  await writeFile(config, "export default {schema:'schema.sql',include:['z-link','queries','.','queries/nested']}")
+  await writeFile(join(nested, '猫.typed.sql'), 'select 1')
+  await writeFile(sourcePath, 'select 2')
+  for (const ignored of ['dist', '.hidden']) {
+    await mkdir(join(root, ignored))
+    await writeFile(join(root, ignored, 'ignored.typed.sql'), 'select 3')
+  }
+  await symlink(join(root, 'dist'), join(root, 'linked'), 'dir')
+  await symlink(sourcePath, join(root, 'link.typed.sql'), 'file')
+
+  const project = await openQueryProject(config)
+  try {
+    assert.deepEqual(await project.sources(), [sourcePath, join(alias, '猫.typed.sql')])
+    await rm(sourcePath)
+    await writeFile(join(nested, 'added.typed.sql'), 'select 4')
+    assert.deepEqual(await project.sources(), [join(alias, 'added.typed.sql'), join(alias, '猫.typed.sql')])
+    await rm(alias)
+    await writeFile(alias, 'no longer a directory')
+    await assert.rejects(project.sources(), /ENOTDIR/u)
+  } finally {
+    await project.close()
     await rm(root, { recursive: true, force: true })
   }
 })

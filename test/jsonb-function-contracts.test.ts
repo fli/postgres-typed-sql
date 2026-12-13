@@ -322,8 +322,10 @@ test('project analysis shares contract projections with the same facts as standa
   )
   t.after(() => rm(root, { recursive: true, force: true }))
   await writeFile(join(root, 'queries/second.typed.sql'), sql)
-  await writeFile(join(root, 'queries/r-projected.typed.sql'), 'select :id::int4 as item_id')
-  await writeFile(join(root, 'external.typed.sql'), 'select true as available')
+  const projection = join(root, 'queries/r-projected.typed.sql')
+  const external = join(root, 'external.typed.sql')
+  await writeFile(projection, 'select :id::int4 as item_id')
+  await writeFile(external, 'select true as available')
 
   const configPath = join(root, 'postgres-typed-sql.config.mjs')
   const options = {
@@ -350,20 +352,29 @@ test('project analysis shares contract projections with the same facts as standa
   const project = await openQueryProject(configPath)
   t.after(() => project.close())
 
+  await project.compile(projection, 'select false as draft')
   const snapshot = await project.analyzeProject()
+  const query = snapshot.statements[0]
+  assert.ok(query)
+  assert.match(query.moduleText, /item_id/u)
+  assert.doesNotMatch(query.moduleText, /draft/u)
   assert.deepEqual(
     snapshot.statements.map((statement) => statement.source),
     ['query', 'r-projected', 'second'].map((name) => join(root, `queries/${name}.typed.sql`))
   )
-  assert.ok(
-    snapshot.inputs.some((input) => input.role === 'projection' && input.path === join(root, 'external.typed.sql'))
-  )
+  assert.ok(snapshot.inputs.some((input) => input.role === 'projection' && input.path === external))
   for (const statement of snapshot.statements) {
     assert.deepEqual(statement, await project.analyze(statement.source, await readFile(statement.source, 'utf8')))
   }
+  assert.match(await project.compile(projection, 'select :id::int4 as draftid'), /draftid/u)
+  assert.deepEqual(await project.analyze(query.source, sql), query)
+  await writeFile(external, 'select 1 as available')
+  await assert.rejects(project.compile(query.source, sql), /SQL configuration input changed.*external\.typed\.sql/u)
+  await writeFile(external, 'select true as available')
+  await assert.rejects(project.compile(projection, sql), /Cyclic JSONB contract projections/u)
 })
 
-test('stable catalog reuse still analyzes each JSONB projection for each statement by default', async (t) => {
+async function openProjectWithSingleUseProjection(t: test.TestContext, config: Partial<PostgresTypedSqlConfig>) {
   const sql = 'select public.project_item() as result'
   const root = await createMinimalFixture(
     `create sequence projection_inputs maxvalue 2 start with 2;
@@ -372,27 +383,87 @@ test('stable catalog reuse still analyzes each JSONB projection for each stateme
     sql
   )
   t.after(() => rm(root, { recursive: true, force: true }))
-  await writeFile(join(root, 'queries/second.typed.sql'), sql)
-  await writeFile(join(root, 'external.typed.sql'), "select 1 as item_id from unnest('{1}'::probe_value[])")
+  const projection = join(root, 'queries/second.typed.sql')
+  const saved = 'select true as available'
+  const external = join(root, 'external.typed.sql')
+  await writeFile(projection, saved)
+  await writeFile(external, "select 1 as item_id from unnest('{1}'::probe_value[])")
   const configPath = join(root, 'postgres-typed-sql.config.mjs')
   const options = {
     schema: 'schema.sql',
     include: ['queries'],
-    assumeStableAnalysisCatalog: true,
+    ...config,
     jsonbFunctionContracts: [
       {
         schema: 'public',
         name: 'project_item',
         argumentTypes: [],
-        returns: { projection: 'external.typed.sql' },
+        returns: {
+          object: { item: { projection: 'external.typed.sql' }, stock: { projection: 'queries/second.typed.sql' } },
+        },
       },
     ],
   } satisfies PostgresTypedSqlConfig
   await writeFile(configPath, `export default ${JSON.stringify(options)}`)
   const project = await openQueryProject(configPath)
   t.after(() => project.close())
+  return { project, source: join(root, 'queries/query.typed.sql'), sql, projection, saved, external }
+}
 
+test('stable catalog reuse still analyzes each JSONB projection for each statement by default', async (t) => {
+  const { project, source, sql } = await openProjectWithSingleUseProjection(t, { assumeStableAnalysisCatalog: true })
+  await project.compile(source, sql)
+  await assert.rejects(project.analyze(source, sql), /external\.typed\.sql:.*nextval: reached maximum value/u)
   await assert.rejects(project.analyzeProject(), /external\.typed\.sql:.*nextval: reached maximum value/u)
+})
+
+test('opted-in requests share projections until an analysis error resets the database', async (t) => {
+  const { project, source, sql } = await openProjectWithSingleUseProjection(t, {
+    assumeRepeatableProjectionAnalysis: true,
+  })
+  const text = await project.compile(source, sql)
+  assert.match(text, /item_id/u)
+  assert.equal((await project.analyze(source, sql)).moduleText, text)
+  assert.equal((await project.analyzeProject()).statements[0]?.moduleText, text)
+
+  const probe = "select 1 as id from unnest('{1}'::probe_value[])"
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal(await project.compile(source, sql), text)
+    await assert.rejects(project.analyze(source, probe), /query\.typed\.sql:.*nextval: reached maximum value/u)
+  }
+})
+
+test('only a saved projection can reuse contracts already resolved by a regular statement', async (t) => {
+  const { project, source, sql, projection, saved, external } = await openProjectWithSingleUseProjection(t, {
+    assumeRepeatableProjectionAnalysis: true,
+  })
+  const exhausted = /external\.typed\.sql:.*nextval: reached maximum value/u
+  const initialProjectionText = await project.compile(projection, saved)
+  await assert.rejects(project.compile(source, sql), exhausted)
+
+  await project.compile(source, sql)
+  const projectionWithCachedContracts = await project.analyze(projection, saved)
+  assert.equal(projectionWithCachedContracts.moduleText, initialProjectionText)
+  await assert.rejects(project.compile(projection, 'select true as published'), exhausted)
+
+  await project.compile(source, sql)
+  await assert.rejects(project.analyze(external, await readFile(external, 'utf8')), exhausted)
+})
+
+test('statement reuse checks projection and schema inputs even when all project files match', async (t) => {
+  const { project } = await openProjectWithSingleUseProjection(t, {
+    assumeRepeatableStatementAnalysis: true,
+    assumeRepeatableProjectionAnalysis: true,
+  })
+  const original = await project.analyzeProject()
+  assert.deepEqual(await project.analyzeProject(), original)
+  const projection = join(project.rootDir, 'external.typed.sql')
+  const saved = await readFile(projection, 'utf8')
+  await writeFile(projection, 'select false as changed')
+  await assert.rejects(project.analyzeProject(), /SQL configuration input changed.*external\.typed\.sql/u)
+  await writeFile(projection, saved)
+  await writeFile(join(project.rootDir, 'schema.sql'), 'create table changed (id int)')
+  await assert.rejects(project.analyzeProject(), /SQL configuration input changed.*schema\.sql/u)
 })
 
 test('contract projections infer nested fields and track external SQL inputs', async (t) => {

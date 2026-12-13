@@ -51,6 +51,7 @@ typedef struct PtsParameterUsageContext
   PtsParameterNodeAnalysis *node_analysis;
   const PtsQueryScope *scope;
   HTAB *indirect_scopes;
+  const IndirectScopeEntry *last_indirect_scope;
   HTAB *indirect_queries;
 } PtsParameterUsageContext;
 
@@ -225,6 +226,22 @@ intern_indirect_scope(HTAB *scopes, const PtsQueryScope *scope)
   return hash_search(scopes, &key, HASH_ENTER, NULL);
 }
 
+static const IndirectScopeEntry *
+cached_indirect_scope(PtsParameterUsageContext *usage, const PtsQueryScope *scope)
+{
+  const PtsQueryScope *current = scope;
+  const IndirectScopeEntry *entry = usage->last_indirect_scope;
+
+  while (current != NULL && entry != NULL && current->query == entry->key.query)
+  {
+    current = current->parent;
+    entry = entry->key.parent;
+  }
+  if (current != NULL || entry != NULL)
+    usage->last_indirect_scope = intern_indirect_scope(usage->indirect_scopes, scope);
+  return usage->last_indirect_scope;
+}
+
 static bool
 projection_source_cardinality_independent(const PtsQueryScope *scope, int depth)
 {
@@ -288,11 +305,26 @@ indirect_parameter_walker(Node *node, void *opaque)
   }
   if (IsA(node, Query))
   {
+    enum { WHOLE_QUERY_ATTNUM = 0 };
     const Query *query = (const Query *) node;
     PtsQueryScope child = {query, context->scope};
     IndirectParameterContext nested = {context->usage, &child,
                                       context->depth + 1};
+    IndirectQueryKey key;
+    IndirectQueryEntry *entry;
     ListCell *cell;
+    bool found;
+
+    MemSet(&key, 0, sizeof(key));
+    key.query = query;
+    key.owner = cached_indirect_scope(context->usage, context->scope);
+    key.depth = context->depth;
+    key.output_attnum = WHOLE_QUERY_ATTNUM;
+    entry = hash_search(context->usage->indirect_queries, &key, HASH_ENTER, &found);
+    if (found)
+      return entry->mentions_parameter;
+
+    entry->mentions_parameter = true;
     if (query_tree_walker((Query *) query, indirect_parameter_walker,
                           &nested, QTW_IGNORE_CTE_SUBQUERIES))
       return true;
@@ -312,6 +344,7 @@ indirect_parameter_walker(Node *node, void *opaque)
       producer.depth = nested.depth;
       if (indirect_parameter_walker((Node *) cte->ctequery, &producer)) return true;
     }
+    entry->mentions_parameter = false;
     return false;
   }
   if (IsA(node, Var))
@@ -412,7 +445,7 @@ indirect_parameter_walker(Node *node, void *opaque)
     nested.depth = context->depth + 1;
     MemSet(&key, 0, sizeof(key));
     key.query = source;
-    key.owner = intern_indirect_scope(context->usage->indirect_scopes, owner);
+    key.owner = cached_indirect_scope(context->usage, owner);
     key.depth = nested.depth;
     key.output_attnum = var->varattno;
     entry = hash_search(context->usage->indirect_queries, &key, HASH_FIND, NULL);
@@ -948,8 +981,11 @@ pts_update_parameter_usage_null_admissions(const Query *query,
                                            PtsNullAdmissionAnalysis *null_admission_analysis)
 {
   PtsParameterNodeAnalysis *node_analysis;
+  List *scopes = NIL;
   int index;
 
+  if (param_count == 0)
+    return;
   node_analysis = pts_create_parameter_node_analysis();
 
   for (index = 0; index < param_count; index++)
@@ -965,24 +1001,31 @@ pts_update_parameter_usage_null_admissions(const Query *query,
       node_analysis,
       NULL,
       NULL,
+      NULL,
       NULL
     };
 
+    scope_ctl.hcxt = CurrentMemoryContext;
     scope_ctl.keysize = sizeof(IndirectScopeKey);
     scope_ctl.entrysize = sizeof(IndirectScopeEntry);
     context.indirect_scopes = hash_create("indirect parameter scopes", 32,
-                                          &scope_ctl, HASH_ELEM | HASH_BLOBS);
+                                          &scope_ctl,
+                                          HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+    query_ctl.hcxt = CurrentMemoryContext;
     query_ctl.keysize = sizeof(IndirectQueryKey);
     query_ctl.entrysize = sizeof(IndirectQueryEntry);
     context.indirect_queries = hash_create("indirect parameter queries", 32,
-                                           &query_ctl, HASH_ELEM | HASH_BLOBS);
+                                           &query_ctl,
+                                           HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 
-    pts_execution_reachable_query_walker(
-      query, parameter_usage_null_admission_query, &context);
+    pts_execution_reachable_query_walker_cached(
+      query, parameter_usage_null_admission_query, &context,
+      param_count > 1 ? &scopes : NULL);
     merge_parameter_usage_evidence(&evidence[index], &context.evidence);
     hash_destroy(context.indirect_queries);
     hash_destroy(context.indirect_scopes);
   }
 
+  list_free_deep(scopes);
   pts_destroy_parameter_node_analysis(node_analysis);
 }

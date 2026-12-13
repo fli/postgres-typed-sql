@@ -22,6 +22,7 @@ import {
   singletonPredicateFact,
   unaryFunctionFalseFactKey,
   unaryFunctionNonNullFactKey,
+  type PredicateFactKey,
   type PredicateFacts,
 } from './analyzer-predicate-facts.js'
 import {
@@ -103,23 +104,30 @@ const ANALYZER_SQL_FUNCTION = 'pg_temp.postgres_typed_sql_analyze'
 
 const ANALYSIS_CATALOG_CACHE_LIMIT = 1024
 
+type CatalogRowsByOid<Row> = Map<number, readonly Row[]>
+
 interface AnalysisCatalogCache {
-  readonly checks: Map<string, readonly CheckConstraintLiteralUnionFact[]>
-  readonly columns: Map<string, readonly ColumnCatalogRow[]>
-  readonly equalityOperators: Map<string, readonly UniqueEqualityOperatorCatalogRow[]>
-  readonly indexes: Map<string, readonly UniqueIndexCatalogRow[]>
-  readonly procs: Map<string, readonly ProcCatalogRow[]>
-  readonly types: Map<string, ReadonlyMap<number, PostgresTypeFact>>
+  readonly checks: CatalogRowsByOid<CheckConstraintLiteralUnionFact>
+  readonly columns: CatalogRowsByOid<ColumnCatalogRow>
+  readonly equalityOperators: CatalogRowsByOid<UniqueEqualityOperatorCatalogRow>
+  readonly indexAnalyses?: Map<string, string>
+  readonly indexes: CatalogRowsByOid<UniqueIndexCatalogRow>
+  readonly procs: CatalogRowsByOid<ProcCatalogRow>
+  readonly types: CatalogRowsByOid<PostgresTypeFact>
 }
 
 const analysisCatalogCaches = new WeakMap<PostgresQueryable, AnalysisCatalogCache>()
 
-export function enableAnalysisCatalogReuse(client: PostgresQueryable): void {
+export function enableAnalysisCatalogReuse(
+  client: PostgresQueryable,
+  options?: { readonly reuseIndexAnalysis: boolean }
+): void {
   if (!analysisCatalogCaches.has(client)) {
     analysisCatalogCaches.set(client, {
       checks: new Map(),
       columns: new Map(),
       equalityOperators: new Map(),
+      indexAnalyses: options?.reuseIndexAnalysis ? new Map() : undefined,
       indexes: new Map(),
       procs: new Map(),
       types: new Map(),
@@ -127,22 +135,36 @@ export function enableAnalysisCatalogReuse(client: PostgresQueryable): void {
   }
 }
 
-async function cachedCatalogValue<T>(
-  cache: Map<string, T> | undefined,
+async function cachedCatalogRows<Row>(
+  cache: CatalogRowsByOid<Row> | undefined,
   oids: readonly number[],
-  load: () => Promise<T>
-): Promise<T> {
-  if (!cache) return load()
-  const key = JSON.stringify(oids)
-  const cached = cache.get(key)
-  if (cached !== undefined) return cached
-  const value = await load()
-  if (cache.size >= ANALYSIS_CATALOG_CACHE_LIMIT) {
-    const oldest = cache.keys().next().value
-    if (oldest !== undefined) cache.delete(oldest)
+  rowOid: (row: Row) => number,
+  load: (oids: readonly number[]) => Promise<readonly Row[]>
+): Promise<readonly Row[]> {
+  if (!cache) return load(oids)
+
+  const missing = new Map<number, Row[]>()
+  const groups = oids.map((oid) => {
+    const cached = cache.get(oid)
+    if (cached) return cached
+    const rows: Row[] = []
+    missing.set(oid, rows)
+    return rows
+  })
+
+  if (missing.size > 0) {
+    for (const row of await load([...missing.keys()])) {
+      missing.get(rowOid(row))?.push(row)
+    }
+    for (const [oid, group] of missing) {
+      cache.set(oid, group)
+      if (cache.size > ANALYSIS_CATALOG_CACHE_LIMIT) {
+        const oldest = cache.keys().next().value
+        if (oldest !== undefined) cache.delete(oldest)
+      }
+    }
   }
-  cache.set(key, value)
-  return value
+  return groups.flat()
 }
 
 function dollarQuotedSqlText(sql: string): string {
@@ -268,14 +290,25 @@ type QueryEvaluationPhase = 'input' | 'result'
 
 interface PredicateWork {
   readonly catalog: CatalogFacts
+  readonly caseArms: WeakMap<QueryScope, WeakMap<PgAnalyzerExpr, readonly CaseArm[]>>
   readonly expressionKeys: WeakMap<
     PgAnalyzerQuery,
     Record<QueryEvaluationPhase, WeakMap<PgAnalyzerExpr, string | null>>
+  >
+  readonly rowBounds: WeakMap<
+    QueryScope,
+    { readonly bounds: TypedSqlPostgresIrRowBounds; readonly queries: ReadonlySet<PgAnalyzerQuery> }
   >
   readonly queryScopes: WeakMap<
     PgAnalyzerQuery,
     { root: QueryScope | undefined; parents: WeakMap<QueryScope, QueryScope> }
   >
+}
+
+interface RowBoundPath {
+  readonly query: PgAnalyzerQuery
+  readonly parent?: RowBoundPath
+  readonly queries?: Set<PgAnalyzerQuery>
 }
 
 interface QueryScope {
@@ -1013,7 +1046,7 @@ function uniqueIndexRowBounds(catalog: CatalogFacts, scope: QueryScope): TypedSq
 function uniqueJoinRowBounds(
   catalog: CatalogFacts,
   scope: QueryScope,
-  seen: readonly PgAnalyzerQuery[]
+  path: RowBoundPath
 ): TypedSqlPostgresIrRowBounds | null {
   const { query } = scope
   if (
@@ -1041,7 +1074,7 @@ function uniqueJoinRowBounds(
     let bounds: TypedSqlPostgresIrRowBounds = { max: null, min: 0, proof: 'unbounded' }
     const source = rowBoundSource(scope, rte)
     if (source) {
-      bounds = inferRowBounds(catalog, source.scope, seen)
+      bounds = inferRowBounds(catalog, source.scope, path)
     } else if (rte.kind === 'VALUES' && rte.valuesLists) {
       const count = rte.valuesLists.length
       bounds = { max: count, min: count, proof: `values_${count}_rows` }
@@ -1110,7 +1143,7 @@ function finiteQualAlternatives(
 function finiteKeyAlternativeRowBounds(
   catalog: CatalogFacts,
   scope: QueryScope,
-  seen: readonly PgAnalyzerQuery[]
+  path: RowBoundPath
 ): TypedSqlPostgresIrRowBounds | null {
   const { query } = scope
   if (
@@ -1141,7 +1174,7 @@ function finiteKeyAlternativeRowBounds(
     const branch = { ...query, whereQual }
     const bounds =
       uniqueIndexRowBounds(catalog, queryScope(branch, scope.parent, scope.work)) ??
-      uniqueJoinRowBounds(catalog, queryScope(branch, scope.parent, scope.work), seen)
+      uniqueJoinRowBounds(catalog, queryScope(branch, scope.parent, scope.work), path)
     if (bounds?.max === null || bounds?.max === undefined) return null
     max += bounds.max
     if (!Number.isSafeInteger(max)) return null
@@ -1275,7 +1308,7 @@ function rowBoundSource(
 function projectionSourceRowBounds(
   catalog: CatalogFacts,
   scope: QueryScope,
-  seen: readonly PgAnalyzerQuery[]
+  path: RowBoundPath
 ): TypedSqlPostgresIrRowBounds | null {
   const { query } = scope
   if (query.commandType !== 'SELECT' || !hasSimpleProjection(query) || query.hasHavingQual === true) {
@@ -1287,7 +1320,7 @@ function projectionSourceRowBounds(
     return null
   }
 
-  const sourceBounds = inferRowBounds(catalog, source.scope, seen)
+  const sourceBounds = inferRowBounds(catalog, source.scope, path)
   return {
     max: sourceBounds.max,
     min: query.whereQual ? 0 : (query.distinctClauseCount ?? 0) > 0 ? Math.min(sourceBounds.min, 1) : sourceBounds.min,
@@ -1320,7 +1353,7 @@ function exactValuesRowBounds(query: PgAnalyzerQuery): TypedSqlPostgresIrRowBoun
 function groupedSourceRowBounds(
   catalog: CatalogFacts,
   scope: QueryScope,
-  seen: readonly PgAnalyzerQuery[]
+  path: RowBoundPath
 ): TypedSqlPostgresIrRowBounds | null {
   const { query } = scope
   if (
@@ -1345,7 +1378,7 @@ function groupedSourceRowBounds(
     return null
   }
 
-  const sourceBounds = inferRowBounds(catalog, sourceQuery.scope, seen)
+  const sourceBounds = inferRowBounds(catalog, sourceQuery.scope, path)
   return {
     max: sourceBounds.max,
     min: query.whereQual || query.hasHavingQual === true || sourceBounds.min === 0 ? 0 : 1,
@@ -1365,7 +1398,7 @@ function setOperationRowBounds(
   catalog: CatalogFacts,
   scope: QueryScope,
   operation: PgAnalyzerSetOperation,
-  seen: readonly PgAnalyzerQuery[]
+  path: RowBoundPath
 ): TypedSqlPostgresIrRowBounds {
   const { query } = scope
   if (operation.kind === 'leaf') {
@@ -1375,11 +1408,11 @@ function setOperationRowBounds(
         `internal analyzer envelope inconsistency: set-operation leaf RTE ${operation.rtindex} is missing its query`
       )
     }
-    return inferRowBounds(catalog, queryScope(leafQuery, scope), seen)
+    return inferRowBounds(catalog, queryScope(leafQuery, scope), path)
   }
 
-  const left = setOperationRowBounds(catalog, scope, operation.left, seen)
-  const right = setOperationRowBounds(catalog, scope, operation.right, seen)
+  const left = setOperationRowBounds(catalog, scope, operation.left, path)
+  const right = setOperationRowBounds(catalog, scope, operation.right, path)
   switch (operation.operation) {
     case 'UNION':
       return {
@@ -1406,11 +1439,7 @@ function setOperationRowBounds(
   }
 }
 
-function inferBaseRowBounds(
-  catalog: CatalogFacts,
-  scope: QueryScope,
-  seen: readonly PgAnalyzerQuery[]
-): TypedSqlPostgresIrRowBounds {
+function inferBaseRowBounds(catalog: CatalogFacts, scope: QueryScope, path: RowBoundPath): TypedSqlPostgresIrRowBounds {
   const { query } = scope
   if (resultTargets(query).length === 0 && query.commandType !== 'SELECT') {
     return { max: 0, min: 0, proof: 'no_result_columns' }
@@ -1433,7 +1462,7 @@ function inferBaseRowBounds(
     return { max: null, min: 0, proof: 'target_srf' }
   }
   if (query.setOperation) {
-    return setOperationRowBounds(catalog, scope, query.setOperation, seen)
+    return setOperationRowBounds(catalog, scope, query.setOperation, path)
   }
   if (query.hasSetOperations === true) {
     throw new Error('internal analyzer envelope inconsistency: query has set operations without a set-operation tree')
@@ -1448,17 +1477,17 @@ function inferBaseRowBounds(
   if (uniqueBounds) {
     return uniqueBounds
   }
-  const uniqueJoinBounds = uniqueJoinRowBounds(catalog, scope, seen)
+  const uniqueJoinBounds = uniqueJoinRowBounds(catalog, scope, path)
   if (uniqueJoinBounds) {
     return uniqueJoinBounds
   }
-  const finiteKeyBounds = finiteKeyAlternativeRowBounds(catalog, scope, seen)
+  const finiteKeyBounds = finiteKeyAlternativeRowBounds(catalog, scope, path)
   if (finiteKeyBounds) return finiteKeyBounds
-  const projectionBounds = projectionSourceRowBounds(catalog, scope, seen)
+  const projectionBounds = projectionSourceRowBounds(catalog, scope, path)
   if (projectionBounds) {
     return projectionBounds
   }
-  const groupedBounds = groupedSourceRowBounds(catalog, scope, seen)
+  const groupedBounds = groupedSourceRowBounds(catalog, scope, path)
   if (groupedBounds) {
     return groupedBounds
   }
@@ -1484,21 +1513,26 @@ function inferBaseRowBounds(
   return { max: null, min: 0, proof: 'unbounded' }
 }
 
-function inferRowBounds(
-  catalog: CatalogFacts,
-  scope: QueryScope,
-  seen: readonly PgAnalyzerQuery[] = []
-): TypedSqlPostgresIrRowBounds {
-  const { query } = scope
-  if (seen.includes(query)) {
-    throw new Error('internal analyzer envelope inconsistency: cyclic query row-bound ownership')
+function inferRowBounds(catalog: CatalogFacts, scope: QueryScope, parent?: RowBoundPath): TypedSqlPostgresIrRowBounds {
+  const { query, work } = scope
+  let cachedSubtree = work.rowBounds.get(scope)
+  for (let ancestor = parent; ancestor; ancestor = ancestor.parent) {
+    const closesCycle = ancestor.query === query || cachedSubtree?.queries.has(ancestor.query)
+    if (closesCycle) {
+      throw new Error('internal analyzer envelope inconsistency: cyclic query row-bound ownership')
+    }
   }
-  const nestedSeen = [...seen, query]
-  return applyLimitBounds(
-    catalog,
-    query,
-    finiteDistinctGroupingBounds(catalog, scope, inferBaseRowBounds(catalog, scope, nestedSeen))
-  )
+  if (!cachedSubtree) {
+    const queries = new Set([query])
+    const base = inferBaseRowBounds(catalog, scope, { query, parent, queries })
+    const bounds = applyLimitBounds(catalog, query, finiteDistinctGroupingBounds(catalog, scope, base))
+    cachedSubtree = { bounds, queries }
+    work.rowBounds.set(scope, cachedSubtree)
+  }
+  if (parent?.queries) {
+    for (const dependency of cachedSubtree.queries) parent.queries.add(dependency)
+  }
+  return cachedSubtree.bounds
 }
 
 function isDataModifyingCommand(
@@ -1547,9 +1581,12 @@ function walkDirectQueryExpressions(query: PgAnalyzerQuery, visitExpr: (expr: Pg
   walkExpr(query.limitOffset, visitExpr)
 }
 
+const expressionSubqueries = new WeakMap<PgAnalyzerQuery, readonly PgAnalyzerQuery[]>()
+
 function walkQueryTree(
   query: PgAnalyzerQuery,
   visitQuery: (query: PgAnalyzerQuery) => void,
+  mode: 'validate' | 'collect' = 'collect',
   owners: readonly PgAnalyzerQuery[] = []
 ): void {
   if (owners.includes(query)) {
@@ -1559,19 +1596,29 @@ function walkQueryTree(
   visitQuery(query)
   for (const rte of query.rtable ?? []) {
     if (rte.subquery) {
-      walkQueryTree(rte.subquery, visitQuery, nestedOwners)
+      walkQueryTree(rte.subquery, visitQuery, mode, nestedOwners)
     }
   }
   for (const cte of query.cteList ?? []) {
     if (cte.query) {
-      walkQueryTree(cte.query, visitQuery, nestedOwners)
+      walkQueryTree(cte.query, visitQuery, mode, nestedOwners)
     }
   }
-  walkDirectQueryExpressions(query, (expr) => {
-    if (expr.subquery) {
-      walkQueryTree(expr.subquery, visitQuery, nestedOwners)
+  const cached = mode === 'collect' && expressionSubqueries.get(query)
+  if (cached) {
+    for (const subquery of cached) {
+      walkQueryTree(subquery, visitQuery, mode, nestedOwners)
+    }
+    return
+  }
+  const subqueries: PgAnalyzerQuery[] = []
+  walkDirectQueryExpressions(query, ({ subquery }) => {
+    if (subquery) {
+      walkQueryTree(subquery, visitQuery, mode, nestedOwners)
+      subqueries.push(subquery)
     }
   })
+  expressionSubqueries.set(query, subqueries)
 }
 
 function accessEvidence(queries: readonly PgAnalyzerQuery[]): TypedSqlPostgresIrAccessEvidence {
@@ -1755,10 +1802,11 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
 
   const procs = new Map<number, ProcCatalogRow>()
   if (procOids.size > 0) {
-    const rows = await cachedCatalogValue(
+    const rows = await cachedCatalogRows(
       cache?.procs,
       [...procOids],
-      async () =>
+      (row) => row.oid,
+      async (oids) =>
         (
           await client.query<ProcCatalogRow>(
             `
@@ -1771,7 +1819,7 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
           on namespace.oid = p.pronamespace
         where p.oid = any($1::oid[])
       `,
-            [[...procOids]]
+            [oids]
           )
         ).rows
     )
@@ -1782,10 +1830,11 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
 
   const columns = new Map<string, ColumnCatalogRow>()
   if (relationRelids.size > 0) {
-    const rows = await cachedCatalogValue(
+    const rows = await cachedCatalogRows(
       cache?.columns,
       [...relationRelids],
-      async () =>
+      (row) => row.relid,
+      async (oids) =>
         (
           await client.query<ColumnCatalogRow>(
             `
@@ -1796,7 +1845,7 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
           a.atttypid::int as atttypid,
           a.attname,
           a.attnotnull,
-          case when c.relkind in ('r', 'p')
+          case when not a.attnotnull and c.relchecks > 0 and c.relkind in ('r', 'p')
             then pg_temp.postgres_typed_sql_column_check_not_null(c.oid, a.attnum::integer)
             else false end as check_rejects_null,
           (c.relhastriggers or c.relhassubclass or a.attgenerated <> '') as update_may_change_implicitly
@@ -1807,7 +1856,7 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
           and a.attnum > 0
           and not a.attisdropped
       `,
-            [[...relationRelids]]
+            [oids]
           )
         ).rows
     )
@@ -1820,30 +1869,43 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
   // Whole-row JSON conversions need every visible attribute type, even when
   // the parsed expression only mentions the relation's composite type.
   typeOids.add(25)
-  const typeFacts = await cachedCatalogValue(cache?.types, [...typeOids], () =>
-    loadPostgresTypeFacts(client, [...typeOids])
-  )
-  const types = cache ? structuredClone(typeFacts) : typeFacts
+  let types: ReadonlyMap<number, PostgresTypeFact>
+  if (cache) {
+    const facts = await cachedCatalogRows(
+      cache.types,
+      [...typeOids],
+      (fact) => fact.pgTypeOid,
+      async (oids) => [...(await loadPostgresTypeFacts(client, oids)).values()]
+    )
+    types = new Map(structuredClone(facts).map((fact) => [fact.pgTypeOid, fact]))
+  } else {
+    types = await loadPostgresTypeFacts(client, [...typeOids])
+  }
 
   const uniqueIndexesByRelid = new Map<number, UniqueIndexCatalogRow[]>()
   const uniqueEqualityOperators = new Set<string>()
   if (relationRelids.size > 0) {
-    const rows = await cachedCatalogValue(
+    const rows = await cachedCatalogRows(
       cache?.indexes,
       [...relationRelids],
-      async () =>
+      (row) => row.relid,
+      async (oids) =>
         (
           await client.query<UniqueIndexCatalogRow>(
             `
         select
           i.indrelid::int as relid,
           i.indexrelid::int as indexrelid,
-          index_class.relname as index_name,
+          (select relname from pg_class where oid = i.indexrelid) as index_name,
           i.indisprimary,
           i.indnullsnotdistinct,
           min(pg_get_expr(i.indexprs, i.indrelid)) as expressions_sql,
           min(pg_get_expr(i.indpred, i.indrelid)) as predicate_sql,
-          format('%I.%I', relation_namespace.nspname, relation_class.relname) as qualified_relation,
+          format(
+            '%I.%I',
+            (select nspname from pg_namespace where oid = relation_class.relnamespace),
+            relation_class.relname
+          ) as qualified_relation,
           relation_class.relkind,
           exists (
             select 1
@@ -1854,12 +1916,8 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
           array_agg(key.collation_oid::int order by key.ordinality) as collation_oids,
           array_agg(opclass.opcfamily::int order by key.ordinality) as opfamily_oids
         from pg_index i
-        join pg_class index_class
-          on index_class.oid = i.indexrelid
         join pg_class relation_class
           on relation_class.oid = i.indrelid
-        join pg_namespace relation_namespace
-          on relation_namespace.oid = relation_class.relnamespace
         cross join lateral unnest(
           i.indkey::smallint[],
           i.indclass::oid[],
@@ -1867,9 +1925,7 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
         ) with ordinality as key(attnum, opclass_oid, collation_oid, ordinality)
         join pg_opclass opclass
           on opclass.oid = key.opclass_oid
-        join pg_am access_method
-          on access_method.oid = opclass.opcmethod
-         and access_method.amname = 'btree'
+         and opclass.opcmethod = (select oid from pg_am where amname = 'btree')
         where i.indrelid = any($1::oid[])
           and i.indisunique
           and i.indisvalid
@@ -1879,30 +1935,32 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
         group by
           i.indrelid,
           i.indexrelid,
-          index_class.relname,
           i.indisprimary,
           i.indnullsnotdistinct,
           i.indnkeyatts,
           relation_class.relkind,
-          relation_namespace.nspname,
+          relation_class.relnamespace,
           relation_class.relname
         having count(*) = i.indnkeyatts
       `,
-            [[...relationRelids]]
+            [oids]
           )
         ).rows
     )
-    for (const row of rows) {
+    const orderedIndexes =
+      cache && relationRelids.size > 1 ? rows.toSorted((left, right) => left.indexrelid - right.indexrelid) : rows
+    for (const row of orderedIndexes) {
       let expressions: readonly PgAnalyzerExpr[] = []
       let predicate: PgAnalyzerExpr | null = null
       if (row.expressions_sql || row.predicate_sql) {
         // pg_get_expr supplies PostgreSQL's own deparse, and the native entry
         // point only parses/analyzes this SELECT. Index expressions and
         // predicates are never executed while loading catalog evidence.
-        const analysis = await invokeNativeAnalyzer(
-          client,
-          `select ${row.expressions_sql ?? '1'} from only ${row.qualified_relation}${row.predicate_sql ? ` where ${row.predicate_sql}` : ''}`
-        )
+        const sql = `select ${row.expressions_sql ?? '1'} from only ${row.qualified_relation}${row.predicate_sql ? ` where ${row.predicate_sql}` : ''}`
+        const indexAnalyses = sql.length <= 4096 ? cache?.indexAnalyses : undefined
+        const cached = indexAnalyses?.get(sql)
+        const raw = cached ?? (await readNativeAnalysis(client, sql))
+        const analysis = parseNativeAnalysis(raw)
         validateAnalyzerSchema(analysis)
         const indexQuery = validateSingleStatementAnalyzerEnvelope(analysis, 0).primaryQuery
         expressions = row.expressions_sql
@@ -1910,6 +1968,9 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
           : []
         predicate = indexQuery.whereQual ?? null
         if (expressions.length !== row.attnums.filter((attnum) => attnum === 0).length) continue
+        if (indexAnalyses && !cached && indexAnalyses.size < 256 && typeof raw === 'string' && raw.length <= 32768) {
+          indexAnalyses.set(sql, raw)
+        }
       }
       const entries = uniqueIndexesByRelid.get(row.relid) ?? []
       entries.push({ ...row, expressions, predicate })
@@ -1921,10 +1982,11 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
 
     const opfamilyOids = [...new Set(rows.flatMap((row) => row.opfamily_oids))]
     if (opfamilyOids.length > 0) {
-      const equalityRows = await cachedCatalogValue(
+      const equalityRows = await cachedCatalogRows(
         cache?.equalityOperators,
         opfamilyOids,
-        async () =>
+        (row) => row.amopfamily,
+        async (oids) =>
           (
             await client.query<UniqueEqualityOperatorCatalogRow>(
               `
@@ -1932,19 +1994,17 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
             operator.amopfamily::int as amopfamily,
             operator.amopopr::int as amopopr
           from pg_amop operator
-          join pg_operator definition
-            on definition.oid = operator.amopopr
-          join pg_proc implementation
-            on implementation.oid = definition.oprcode
-          join pg_am access_method
-            on access_method.oid = operator.amopmethod
           where operator.amopfamily = any($1::oid[])
             and operator.amopstrategy = 3
             and operator.amoppurpose = 's'
-            and access_method.amname = 'btree'
-            and implementation.proisstrict
+            and operator.amopmethod = (select oid from pg_am where amname = 'btree')
+            and (
+              select proisstrict
+              from pg_proc
+              where oid = (select oprcode from pg_operator where oid = operator.amopopr)
+            )
         `,
-              [opfamilyOids]
+              [oids]
             )
           ).rows
       )
@@ -1956,8 +2016,11 @@ async function loadCatalog(client: PostgresQueryable, analyses: readonly PgAnaly
 
   const checkConstraintTypesByColumn = new Map<string, CheckConstraintLiteralUnionFact>()
   if (relationRelids.size > 0) {
-    const checks = await cachedCatalogValue(cache?.checks, [...relationRelids], () =>
-      loadCheckConstraintLiteralUnionFacts(client, { relids: [...relationRelids] })
+    const checks = await cachedCatalogRows(
+      cache?.checks,
+      [...relationRelids],
+      (fact) => fact.relid,
+      (relids) => loadCheckConstraintLiteralUnionFacts(client, { relids })
     )
     for (const fact of cache ? structuredClone(checks) : checks) {
       checkConstraintTypesByColumn.set(checkConstraintLiteralUnionColumnKey(fact), fact)
@@ -2231,31 +2294,38 @@ function scopeProvesExpressionNonNull(scope: QueryScope, expr: PgAnalyzerExpr): 
 }
 
 function nonNullPredicateFacts(scope: QueryScope, expression: PgAnalyzerExpr | null | undefined): PredicateFacts {
-  const expr = unwrapValuePreservingExpr(expression)
-  if (!expr || expr.truncated) return noPredicateFacts
-  let facts: PredicateFacts = noPredicateFacts
-  const location = varLocation(scope, expr)
-  if (location) {
-    facts = singletonPredicateFact(location.query, nonNullVarFactKey(location.key))
-    const row = rowLocation(scope, expr)
-    if (row) facts = mergePredicateFacts(facts, singletonPredicateFact(row.query, rowPresentFactKey(row.key)))
+  const facts = new Map<PgAnalyzerQuery, Set<PredicateFactKey>>()
+  const add = (query: PgAnalyzerQuery, key: PredicateFactKey): void => {
+    let keys = facts.get(query)
+    if (!keys) {
+      keys = new Set()
+      facts.set(query, keys)
+    }
+    keys.add(key)
   }
-  const key = predicateExpressionKey(scope, expr)
-  if (key) facts = mergePredicateFacts(facts, singletonPredicateFact(scope.query, nonNullExpressionFactKey(key)))
-  if (expr.tag === 'FuncExpr' && expr.isImmutable === true && expr.funcid && expr.args?.length === 1) {
-    const argument = varLocation(scope, unwrapValuePreservingExpr(targetExprFromAggregateArg(expr.args[0])))
-    if (argument)
-      facts = mergePredicateFacts(
-        facts,
-        singletonPredicateFact(argument.query, unaryFunctionNonNullFactKey(expr.funcid, argument.key))
-      )
-  }
-  if ((expr.tag === 'FuncExpr' || expr.tag === 'OpExpr') && expr.isStrict === true) {
-    for (const arg of expr.args ?? []) {
-      facts = mergePredicateFacts(facts, nonNullPredicateFacts(scope, targetExprFromAggregateArg(arg)))
+
+  const visit = (value: PgAnalyzerExpr | null | undefined): void => {
+    const expr = unwrapValuePreservingExpr(value)
+    if (!expr || expr.truncated) return
+    const location = varLocation(scope, expr)
+    if (location) {
+      add(location.query, nonNullVarFactKey(location.key))
+      const row = rowLocation(scope, expr)
+      if (row) add(row.query, rowPresentFactKey(row.key))
+    }
+    const key = predicateExpressionKey(scope, expr)
+    if (key) add(scope.query, nonNullExpressionFactKey(key))
+    if (expr.tag === 'FuncExpr' && expr.isImmutable === true && expr.funcid && expr.args?.length === 1) {
+      const argument = varLocation(scope, unwrapValuePreservingExpr(targetExprFromAggregateArg(expr.args[0])))
+      if (argument) add(argument.query, unaryFunctionNonNullFactKey(expr.funcid, argument.key))
+    }
+    if ((expr.tag === 'FuncExpr' || expr.tag === 'OpExpr') && expr.isStrict === true) {
+      for (const arg of expr.args ?? []) visit(targetExprFromAggregateArg(arg))
     }
   }
-  return facts
+
+  visit(expression)
+  return facts.size > 0 ? facts : noPredicateFacts
 }
 
 function nullPredicateFacts(scope: QueryScope, expr: PgAnalyzerExpr | null | undefined): PredicateFacts {
@@ -2415,6 +2485,14 @@ function scopeProvesNonNull(scope: QueryScope, expr: PgAnalyzerExpr): boolean {
 }
 
 function caseArms(scope: QueryScope, expr: PgAnalyzerExpr): readonly CaseArm[] {
+  let byExpr = scope.work.caseArms.get(scope)
+  if (!byExpr) {
+    byExpr = new WeakMap()
+    scope.work.caseArms.set(scope, byExpr)
+  }
+  const cached = byExpr.get(expr)
+  if (cached) return cached
+
   const arms: CaseArm[] = []
   let remainingScope = scope
   let canFallThrough = true
@@ -2441,6 +2519,7 @@ function caseArms(scope: QueryScope, expr: PgAnalyzerExpr): readonly CaseArm[] {
   if (expr.defresult && canFallThrough) {
     arms.push({ result: expr.defresult, scope: remainingScope })
   }
+  byExpr.set(expr, arms)
   return arms
 }
 
@@ -2921,7 +3000,7 @@ function aggregateSourceIsNonempty(catalog: CatalogFacts, scope: QueryScope): bo
   const source = query.rtable?.[(node.rtindex ?? 0) - 1]
   if (source?.kind === 'VALUES') return (source.valuesLists?.length ?? 0) > 0
   const rowSource = rowBoundSource(scope, source)
-  return rowSource !== null && inferRowBounds(catalog, rowSource.scope, [query]).min > 0
+  return rowSource !== null && inferRowBounds(catalog, rowSource.scope, { query }).min > 0
 }
 
 function havingProvesAggregateInput(
@@ -4375,7 +4454,13 @@ function exactJsonbFunctionOid(
 
 function normalizeCompiledIr(catalog: CatalogFacts, analyzed: AnalyzedCompiledConfig): TypedSqlPostgresIr {
   const { analysis, config, primaryQuery: query, rewrittenQueries } = analyzed
-  const rootScope = queryScope(query, null, { catalog, expressionKeys: new WeakMap(), queryScopes: new WeakMap() })
+  const rootScope = queryScope(query, null, {
+    catalog,
+    caseArms: new WeakMap(),
+    expressionKeys: new WeakMap(),
+    queryScopes: new WeakMap(),
+    rowBounds: new WeakMap(),
+  })
 
   const resultColumns = resultTargets(query).map((target, outputIndex): TypedSqlPostgresIrColumn => {
     const expr = target.expr
@@ -4491,7 +4576,7 @@ function validNullAdmissionEvidence(admission: unknown, reasons: unknown): boole
 }
 
 function validateDmlQueryEnvelope(query: PgAnalyzerQuery, parameterCount: number): void {
-  walkQueryTree(query, (nested) => {
+  const validate = (nested: PgAnalyzerQuery): void => {
     if (!Array.isArray(nested.dmlDirectAssignments)) {
       throw new Error('analyzer returned a query without required DML direct-assignment facts.')
     }
@@ -4534,7 +4619,8 @@ function validateDmlQueryEnvelope(query: PgAnalyzerQuery, parameterCount: number
         throw new Error('analyzer returned an inconsistent DML parameter NULL-admission fact.')
       }
     }
-  })
+  }
+  walkQueryTree(query, validate, 'validate')
 }
 
 type AnalyzedCompiledConfigAttempt =
@@ -4548,11 +4634,14 @@ interface ValidatedAnalyzerEnvelope {
 
 const nativeAnalyzerProbeSql = 'select 1'
 
-async function invokeNativeAnalyzer(client: PostgresQueryable, sql: string): Promise<PgAnalyzerResult | undefined> {
+async function readNativeAnalysis(client: PostgresQueryable, sql: string): Promise<string | undefined> {
   const result = await client.query<{ readonly analysis: string }>(
     `select ${ANALYZER_SQL_FUNCTION}(${dollarQuotedSqlText(sql)}) as analysis`
   )
-  const analysis = result.rows[0]?.analysis
+  return result.rows[0]?.analysis
+}
+
+function parseNativeAnalysis(analysis: string | undefined): PgAnalyzerResult | undefined {
   return analysis === undefined ? undefined : JSON.parse(analysis)
 }
 
@@ -4658,7 +4747,7 @@ async function assertNativeAnalyzerHealthy(client: PostgresQueryable, rejectedIn
     // Re-establish the same parameter-free boundary before probing the native
     // analyzer itself. This is a continuation gate, not a retry of user SQL.
     await client.query('select 1')
-    const analysis = await invokeNativeAnalyzer(client, nativeAnalyzerProbeSql)
+    const analysis = parseNativeAnalysis(await readNativeAnalysis(client, nativeAnalyzerProbeSql))
     validateAnalyzerSchema(analysis)
     const probe = validateSingleStatementAnalyzerEnvelope(analysis, 0)
     validateNativeAnalyzerProbe(probe)
@@ -4687,7 +4776,7 @@ async function attemptAnalyzeCompiledConfig(
 
   let analysis: PgAnalyzerResult | undefined
   try {
-    analysis = await invokeNativeAnalyzer(client, config.sql)
+    analysis = parseNativeAnalysis(await readNativeAnalysis(client, config.sql))
   } catch (cause) {
     await assertNativeAnalyzerHealthy(client, cause)
     return { cause, kind: 'failure' }

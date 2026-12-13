@@ -241,6 +241,39 @@ function parseLiteralUnionConstraintExpression(expression: string, attname: stri
   return parseDirectLiteralUnion(stripped, attname) ?? parseOrLiteralUnion(stripped, attname)
 }
 
+interface ParsedLiteralUnion {
+  readonly attname: string
+  readonly labels: readonly string[] | null
+}
+
+const LITERAL_UNION_CACHE_LIMIT = 512
+const literalUnionCaches = new WeakMap<PostgresQueryable, Map<string, ParsedLiteralUnion>>()
+
+function cachedLiteralUnionLabels(
+  client: PostgresQueryable,
+  { expression, attname }: CheckConstraintCatalogRow
+): readonly string[] | null {
+  if (expression.length > 2048 || attname.length > 256) {
+    return parseLiteralUnionConstraintExpression(expression, attname)
+  }
+
+  let cache = literalUnionCaches.get(client)
+  if (!cache) {
+    cache = new Map()
+    literalUnionCaches.set(client, cache)
+  }
+  const cached = cache.get(expression)
+  if (cached && cached.attname === attname) return cached.labels
+
+  const labels = parseLiteralUnionConstraintExpression(expression, attname)
+  if (!cached && cache.size >= LITERAL_UNION_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.set(expression, { attname, labels })
+  return labels
+}
+
 function intersectLabels(left: readonly string[], right: readonly string[]): readonly string[] {
   const rightLabels = new Set(right)
   return left.filter((label) => rightLabels.has(label))
@@ -291,14 +324,15 @@ export async function loadCheckConstraintLiteralUnionFacts(
         class.relname,
         attribute.attnum::int as attnum,
         attribute.attname,
-        (attribute.attcollation = 0 or collation_definition.collisdeterministic) as collation_is_deterministic,
+        (attribute.attcollation = 0 or (
+          select collisdeterministic from pg_collation where oid = attribute.attcollation
+        )) as collation_is_deterministic,
         con.conname as constraint_name,
         pg_get_expr(con.conbin, con.conrelid) as expression,
-        not exists (
-          select 1
+        con.oid not in (
+          select operator_dependency.objid
           from pg_depend operator_dependency
           where operator_dependency.classid = 'pg_constraint'::regclass
-            and operator_dependency.objid = con.oid
             and operator_dependency.objsubid = 0
             and operator_dependency.refclassid = 'pg_operator'::regclass
         ) as operators_are_builtin
@@ -307,19 +341,21 @@ export async function loadCheckConstraintLiteralUnionFacts(
         on class.oid = con.conrelid
       join pg_namespace namespace
         on namespace.oid = class.relnamespace
-      join pg_attribute attribute
-        on attribute.attrelid = con.conrelid
-        and attribute.attnum = con.conkey[1]
-      left join pg_collation collation_definition
-        on collation_definition.oid = attribute.attcollation
+      cross join lateral (
+        select attnum, attname, attcollation
+        from pg_attribute
+        where attrelid = con.conrelid
+          and attnum = con.conkey[1]
+          and attnum > 0
+          and not attisdropped
+        limit 1
+      ) attribute
       where ${relationFilter}
         and con.contype = 'c'
         and con.conenforced
         and not con.connoinherit
         and con.convalidated
         and array_length(con.conkey, 1) = 1
-        and attribute.attnum > 0
-        and not attribute.attisdropped
       order by namespace.nspname, class.relname, attribute.attnum, con.conname
     `,
     params
@@ -330,7 +366,7 @@ export async function loadCheckConstraintLiteralUnionFacts(
     if (!row.collation_is_deterministic || !row.operators_are_builtin) {
       continue
     }
-    const labels = parseLiteralUnionConstraintExpression(row.expression, row.attname)
+    const labels = cachedLiteralUnionLabels(client, row)
     if (!labels || labels.length === 0) {
       continue
     }

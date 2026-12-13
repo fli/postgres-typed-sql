@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { open, readFile } from 'node:fs/promises'
 import { fork, type ChildProcess } from 'node:child_process'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
-import type { ProjectAnalysis, ProjectInput, QueryAnalysis } from './project-facts.js'
+import type { ProjectAnalysis, ProjectInput, QueryAnalysis, WorkerProjectReply } from './project-facts.js'
+import { verifyInBatches } from './verify-inputs.js'
 
 export class QueryProjectError extends Error {
   readonly watchedFiles: string[]
@@ -33,6 +34,12 @@ export interface QueryProject {
   close(): Promise<void>
 }
 
+const verifiedByProject = new WeakMap<QueryProject, ReadonlyMap<string, Buffer>>()
+
+export function matchesVerifiedInput(project: QueryProject, hash: string, bytes: Buffer): boolean | undefined {
+  return verifiedByProject.get(project)?.get(hash)?.equals(bytes)
+}
+
 export async function openQueryProject(
   configPath: string,
   options: Pick<QueryProjectOptions, 'configDependencies'> & { readonly signal?: AbortSignal } = {}
@@ -51,8 +58,14 @@ export async function openQueryProject(
     stderr = (stderr + chunk.toString()).slice(-8192)
   })
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>()
+  const verifiedBytes = new Map<string, Buffer>()
+  let remainingBytes = 32 * 1024 * 1024
   let nextId = 0
   let closed = false
+  const markClosed = () => {
+    closed = true
+    verifiedBytes.clear()
+  }
   let ready = false
   let closePromise: Promise<void> | undefined
   let openingFailure: Error | undefined
@@ -66,9 +79,7 @@ export async function openQueryProject(
     const stopStartup = (error: Error): void => {
       if (ready || closed) return
       openingFailure = error
-      closePromise ??= closeWorker(child, () => {
-        closed = true
-      })
+      closePromise ??= closeWorker(child, markClosed)
     }
     const cancel = () => stopStartup(new Error('SQL analysis project opening was canceled.'))
     const timeout = setTimeout(
@@ -82,7 +93,7 @@ export async function openQueryProject(
     }
     child.on('error', fail)
     child.on('exit', (code) => {
-      closed = true
+      markClosed()
       fail(openingFailure ?? new Error(`SQL analysis worker exited (${code}). ${stderr}`))
     })
     child.on('message', (message: unknown) => {
@@ -108,20 +119,34 @@ export async function openQueryProject(
       ) {
         const inputs = parseInputs('inputs' in message ? message.inputs : undefined)
         if (!inputs) return fail(new Error('Invalid SQL worker inputs.'))
-        const verifyInputs = async (): Promise<void> => {
-          for (const [path, hash] of inputs) {
-            let current: string
+        const verifyInputs = (): Promise<void> =>
+          verifyInBatches(inputs, async ([path, hash]) => {
+            let matches: boolean
             try {
-              current = createHash('sha256')
-                .update(await readFile(path))
-                .digest('hex')
+              const original = verifiedBytes.get(hash)
+              if (original) {
+                matches = await matchesVerifiedBytes(path, original)
+              } else {
+                const bytes = await readFile(path)
+                matches = createHash('sha256').update(bytes).digest('hex') === hash
+                const size = bytes.buffer.byteLength
+                if (
+                  matches &&
+                  !closed &&
+                  bytes.length >= 256 * 1024 &&
+                  size <= remainingBytes &&
+                  !verifiedBytes.has(hash)
+                ) {
+                  verifiedBytes.set(hash, bytes)
+                  remainingBytes -= size
+                }
+              }
             } catch (error) {
               if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'ENOENT') throw error
-              current = 'missing'
+              matches = hash === 'missing'
             }
-            if (current !== hash) throw new Error(`SQL configuration input changed. Refresh the project: ${path}`)
-          }
-        }
+            if (!matches) throw new Error(`SQL configuration input changed. Refresh the project: ${path}`)
+          })
         let activeScan = Promise.resolve()
         let queuedScan: Promise<void> | undefined
         const verify = (): Promise<void> => {
@@ -158,14 +183,18 @@ export async function openQueryProject(
             ? message.projectionPaths.filter((path: unknown): path is string => typeof path === 'string')
             : []
         const identity = message.configIdentity
-        const request = async (operation: string, sourcePath?: string, content?: string): Promise<unknown> => {
+        let lastSnapshot: { id: number; analysis: WeakRef<ProjectAnalysis> } | undefined
+        const request = async (
+          operation: string,
+          input?: { sourcePath: string; content: string } | { previousSnapshotId?: number }
+        ): Promise<unknown> => {
           if (closed) throw new Error('SQL analysis project is closed.')
           await verify()
           if (closed) throw new Error('SQL analysis project is closed.')
           const id = nextId++
           const value = await new Promise<unknown>((resolve, reject) => {
             pending.set(id, { resolve, reject })
-            child.send({ id, operation, sourcePath, content }, (error) => {
+            child.send({ id, operation, ...input }, (error) => {
               if (error) {
                 pending.delete(id)
                 reject(error)
@@ -200,28 +229,26 @@ export async function openQueryProject(
             role: 'engine' as const,
           })),
         ]
-        const snapshots = new WeakMap<ProjectAnalysis, string>()
+        const snapshots = new WeakSet<ProjectAnalysis>()
         const verifySnapshot = async (analysis: ProjectAnalysis): Promise<void> => {
-          if (snapshots.get(analysis) !== JSON.stringify(analysis))
+          if (!snapshots.has(analysis))
             throw new Error('SQL project analysis is not an unchanged snapshot from this session.')
           if (analysis.configIdentity !== identity) throw new Error('SQL project identity changed.')
           const paths = (await request('inventory')) as string[]
           const sqlInputs = analysis.inputs.filter((input) => input.role === 'sql')
           if (JSON.stringify(paths) !== JSON.stringify(sqlInputs.map((input) => input.path)))
             throw new Error('SQL inventory changed. Refresh the project analysis.')
-          for (const input of sqlInputs) {
+          await verifyInBatches(sqlInputs, async (input) => {
             const current = createHash('sha256')
               .update(await readFile(input.path))
               .digest('hex')
             if (current !== input.sha256)
               throw new Error(`SQL input changed. Refresh the project analysis: ${input.path}`)
-          }
+          })
           const finalPaths = (await request('inventory')) as string[]
           if (JSON.stringify(paths) !== JSON.stringify(finalPaths))
             throw new Error('SQL inventory changed. Refresh the project analysis.')
           await verify()
-          if (snapshots.get(analysis) !== JSON.stringify(analysis))
-            throw new Error('SQL project analysis is not an unchanged snapshot from this session.')
         }
         ready = true
         accept({
@@ -231,11 +258,11 @@ export async function openQueryProject(
           include,
           async compile(sourcePath, content) {
             if (!isAbsolute(sourcePath)) throw new Error('SQL source path must be absolute.')
-            return (await request('compile', sourcePath, content)) as string
+            return (await request('compile', { sourcePath, content })) as string
           },
           async analyze(sourcePath, content) {
             if (!isAbsolute(sourcePath)) throw new Error('SQL source path must be absolute.')
-            return (await request('analyze', sourcePath, content)) as QueryAnalysis
+            return (await request('analyze', { sourcePath, content })) as QueryAnalysis
           },
           async sources() {
             return (await request('inventory')) as string[]
@@ -244,28 +271,46 @@ export async function openQueryProject(
             return (await request('catalog')) as string
           },
           async analyzeProject() {
-            const snapshot = (await request('project')) as Omit<ProjectAnalysis, 'configIdentity' | 'inputs'>
+            const previous = lastSnapshot?.analysis.deref()
+            const reply = (await request('project', {
+              previousSnapshotId: previous && lastSnapshot?.id,
+            })) as WorkerProjectReply
+            deepFreeze(reply)
+            const { snapshotId, statements: payload, ...snapshot } = reply
+            const frozenStatementsBySource =
+              previous && new Map(previous.statements.map((statement) => [statement.source, statement]))
+            const statements = payload.map((statementOrSource) => {
+              if (typeof statementOrSource !== 'string') return statementOrSource
+              const restored = frozenStatementsBySource?.get(statementOrSource)
+              if (!restored) throw new Error(`Missing previous SQL statement: ${statementOrSource}`)
+              return restored
+            })
             const analysis: ProjectAnalysis = {
               ...snapshot,
+              statements,
               configIdentity: identity,
               inputs: [
                 ...sourceInputs,
-                ...snapshot.statements.map((statement) => ({
+                ...statements.map((statement) => ({
                   path: statement.source,
                   sha256: statement.sourceSha256,
                   role: 'sql' as const,
                 })),
               ],
             }
-            freezeSnapshot(analysis)
-            snapshots.set(analysis, JSON.stringify(analysis))
+            deepFreeze(analysis.inputs)
+            Object.freeze(analysis.statements)
+            Object.freeze(analysis)
+            snapshots.add(analysis)
             await verifySnapshot(analysis)
+            if (snapshotId !== undefined && (!lastSnapshot || snapshotId > lastSnapshot.id))
+              lastSnapshot = { id: snapshotId, analysis: new WeakRef(analysis) }
             return analysis
           },
           verify: verifySnapshot,
           close() {
             closePromise ??= closeWorker(child, () => {
-              closed = true
+              markClosed()
               fail(new Error('SQL analysis project is closed.'))
             })
             return closePromise
@@ -281,17 +326,50 @@ export async function openQueryProject(
     })
   })
   try {
-    return await result
+    const project = await result
+    verifiedByProject.set(project, verifiedBytes)
+    return project
   } catch (error) {
-    await (closePromise ??= closeWorker(child, () => {
-      closed = true
-    }))
+    await (closePromise ??= closeWorker(child, markClosed))
     throw new QueryProjectError(error instanceof Error ? error.message : String(error), [
       ...new Set([...knownInputs, ...(error instanceof QueryProjectError ? error.watchedFiles : [])]),
     ])
   } finally {
     cleanupStartup?.()
   }
+}
+
+async function matchesVerifiedBytes(path: string, original: Buffer): Promise<boolean> {
+  const file = await open(path, 'r')
+  let matches = true
+  try {
+    const stat = await file.stat()
+    if (!stat.isFile() || stat.size !== original.length) {
+      matches = original.equals(stat.isDirectory() ? await readFile(path) : await file.readFile())
+    } else {
+      const block = Buffer.allocUnsafe(Math.min(original.length, 1024 * 1024))
+      const readLimitWithEofProbe = original.length + 1
+      let offset = 0
+      while (offset < readLimitWithEofProbe) {
+        const { bytesRead } = await file.read(block, 0, Math.min(block.length, readLimitWithEofProbe - offset), null)
+        if (bytesRead === 0) break
+        const end = offset + bytesRead
+        matches &&= end <= original.length && block.compare(original, offset, end, 0, bytesRead) === 0
+        offset = end
+      }
+      matches &&= offset === original.length
+    }
+  } catch (error) {
+    try {
+      await file.close()
+    } catch (closeError) {
+      const readError = error as NodeJS.ErrnoException
+      throw Object.assign(new AggregateError([error, closeError], readError.message), { code: readError.code })
+    }
+    throw error
+  }
+  await file.close()
+  return matches
 }
 
 function closeWorker(child: ChildProcess, markClosed: () => void): Promise<void> {
@@ -308,9 +386,9 @@ function closeWorker(child: ChildProcess, markClosed: () => void): Promise<void>
   })
 }
 
-function freezeSnapshot(value: unknown): void {
-  if (!value || typeof value !== 'object' || Object.isFrozen(value)) return
-  for (const child of Object.values(value)) freezeSnapshot(child)
+function deepFreeze(value: unknown): void {
+  if (!value || typeof value !== 'object') return
+  for (const child of Object.values(value)) deepFreeze(child)
   Object.freeze(value)
 }
 

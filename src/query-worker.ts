@@ -7,23 +7,29 @@ import { MessageChannel, type MessagePort } from 'node:worker_threads'
 
 import { jsonbContractProjectionPaths, resolveConfig, type PostgresTypedSqlConfig } from './config.js'
 import { trackConfigImports } from './config-loader-sync.js'
-import { createAnalysisDatabase, type AnalysisDatabase } from './engine.js'
-import { analyzeTypedSqlSource, analyzeTypedSqlSources, findTypedSqlFiles } from './generator.js'
+import { createAnalysisDatabase } from './engine.js'
+import {
+  analyzeTypedSqlSource,
+  analyzeTypedSqlSources,
+  findTypedSqlFiles,
+  type QuerySourceAnalyzerContext,
+} from './generator.js'
 import { buildCatalogTypes } from './catalog-generator.js'
 import { enableAnalysisCatalogReuse } from './analyzer-ir.js'
-import { projectAnalysisVersion } from './project-facts.js'
+import { projectAnalysisVersion, type WorkerProjectReply } from './project-facts.js'
+import { verifyInBatches } from './verify-inputs.js'
 
 const watched = new Set<string>()
 let dependencyPort: MessagePort | undefined
 let syncHooks: ReturnType<typeof trackConfigImports>
-let database: AnalysisDatabase | undefined
+let session: (QuerySourceAnalyzerContext & { previousSnapshotId?: number }) | undefined
 let queue = Promise.resolve()
 
 process.on('disconnect', () => {
   const timer = setTimeout(() => process.exit(1), 5000)
   void queue.finally(async () => {
     try {
-      await database?.close()
+      await session?.database.close()
     } finally {
       clearTimeout(timer)
       process.exit(0)
@@ -136,6 +142,7 @@ async function main(): Promise<void> {
     'message',
     (message: {
       id: number
+      previousSnapshotId?: number
       operation: 'compile' | 'analyze' | 'project' | 'inventory' | 'catalog'
       sourcePath: string
       content: string
@@ -150,8 +157,8 @@ async function main(): Promise<void> {
           if (message.operation === 'inventory') {
             result = await inventory()
           } else {
-            if (!database) {
-              database = await createAnalysisDatabase({
+            if (!session) {
+              const database = await createAnalysisDatabase({
                 extensions: config.extensions,
                 schemaFiles: config.schemaFiles,
                 readSchemaFile: async (path) => {
@@ -160,24 +167,45 @@ async function main(): Promise<void> {
                   return content
                 },
               })
-              if (config.assumeStableAnalysisCatalog) enableAnalysisCatalogReuse(database)
+              session = {
+                database,
+                config,
+                projectionContents,
+                sharedProjections: config.assumeRepeatableProjectionAnalysis ? {} : undefined,
+                previousStatements: config.assumeRepeatableStatementAnalysis ? new Map() : undefined,
+              }
+              if (config.assumeStableAnalysisCatalog) {
+                enableAnalysisCatalogReuse(database, {
+                  reuseIndexAnalysis: config.assumeRepeatableStatementAnalysis === true,
+                })
+              }
             }
+            const { database } = session
             if (message.operation === 'catalog') {
               result = await buildCatalogTypes(database, config)
             } else if (message.operation === 'project') {
               const paths = await inventory()
-              const statements = await analyzeTypedSqlSources({
-                sourcePaths: paths,
-                database,
-                config,
-                projectionContents,
-              })
+              const statements = await analyzeTypedSqlSources({ ...session, sourcePaths: paths })
               if (JSON.stringify(paths) !== JSON.stringify(await inventory()))
                 throw new Error('SQL inventory changed during analysis.')
-              for (const statement of statements) {
+              await verifyInBatches(statements, async (statement) => {
                 const content = await readFile(statement.source)
                 if (createHash('sha256').update(content).digest('hex') !== statement.sourceSha256)
                   throw new Error(`SQL input changed during analysis: ${statement.source}`)
+              })
+              const previous = session.previousStatements
+              const payload =
+                previous &&
+                message.previousSnapshotId !== undefined &&
+                message.previousSnapshotId === session.previousSnapshotId
+                  ? statements.map((statement) =>
+                      previous.get(statement.source) === statement ? statement.source : statement
+                    )
+                  : statements
+              if (previous) {
+                previous.clear()
+                for (const statement of statements) previous.set(statement.source, statement)
+                session.previousSnapshotId = message.id
               }
               result = {
                 version: projectAnalysisVersion,
@@ -186,10 +214,11 @@ async function main(): Promise<void> {
                 rootDir: config.rootDir,
                 include: config.include,
                 extensions: config.extensions,
-                statements,
-              }
+                statements: payload,
+                snapshotId: session.previousSnapshotId,
+              } satisfies WorkerProjectReply
             } else {
-              result = await analyzeTypedSqlSource({ ...message, database, config, projectionContents })
+              result = await analyzeTypedSqlSource({ ...message, ...session })
             }
           }
           syncHooks?.assertNoLateImports()
@@ -199,9 +228,9 @@ async function main(): Promise<void> {
           })
         } catch (error) {
           try {
-            await database?.close()
+            await session?.database.close()
           } finally {
-            database = undefined
+            session = undefined
           }
           process.send?.({ id: message.id, error: error instanceof Error ? error.message : String(error) })
         }

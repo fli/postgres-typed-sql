@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import test from 'node:test'
 
 import {
   buildTypedSqlPostgresIrFromCompiledConfigs,
@@ -7,6 +8,7 @@ import {
   type TypedSqlPostgresIrColumn,
 } from '../src/analyzer-ir.js'
 import type { PostgresQueryable } from '../src/database.js'
+import { analyzerExprChildren } from '../src/postgres-analyzer-model.js'
 
 import { analysisConfig as config, testWithDatabase } from './analyzer-test-support.js'
 
@@ -61,6 +63,89 @@ function firstEnvelopeQuery(analysis: MutableEnvelopeObject): MutableEnvelopeObj
   return envelopeObject(envelopeArray(statement.queries)[0])
 }
 
+test('visits expression children in order and retains repeated arguments across target wrappers', () => {
+  const param = (paramId: number) => ({ tag: 'Param', paramId })
+  const repeated = param(13)
+  const children = analyzerExprChildren({
+    tag: 'UNRECOGNIZED',
+    aggfilter: param(1),
+    arg: param(2),
+    condition: param(3),
+    defresult: param(4),
+    elementExpr: param(5),
+    expr: param(6),
+    result: param(7),
+    testExpr: param(8),
+    elements: [param(9), param(10)],
+    whenClauses: [param(11), param(12)],
+    args: [repeated, { expr: null }, {}, { expr: param(14) }, { expr: repeated }],
+  })
+  assert.deepEqual(
+    children.map((child) => child.paramId),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 13]
+  )
+  assert.deepEqual(analyzerExprChildren({ tag: 'CaseExpr', arg: null, whenClauses: [] }), [])
+})
+
+testWithDatabase('refreshes column nullability as NOT NULL and CHECK constraints change', async (database) => {
+  await database.query('create table public.column_probe (value integer)')
+  const statement = config('columnProbe', 'select value from public.column_probe')
+  const nullability = async () => {
+    const result = await buildTypedSqlPostgresIrFromCompiledConfigs(database, [statement])
+    return result.queries[0]?.resultColumns[0]?.nullability
+  }
+  const nullable = { kind: 'nullable', evidence: 'nullable_column:column_probe.value' }
+  const checked = { kind: 'nonNull', basis: 'check_rejects_null_column:column_probe.value' }
+  assert.deepEqual(await nullability(), nullable)
+  await database.query('alter table public.column_probe add constraint required check (value is not null)')
+  assert.deepEqual(await nullability(), checked)
+  await database.query('alter table public.column_probe alter column value set not null')
+  assert.deepEqual(await nullability(), { kind: 'nonNull', basis: 'not_null_column:column_probe.value' })
+  await database.query('alter table public.column_probe alter column value drop not null')
+  assert.deepEqual(await nullability(), checked)
+  await database.query('alter table public.column_probe drop constraint required')
+  assert.deepEqual(await nullability(), nullable)
+})
+
+testWithDatabase('refreshes CHECK proofs between cursor fetches after changes and rollback', async (database) => {
+  await database.query(`create function public.checked_value(integer) returns integer
+    language sql immutable strict as $$ select $1 $$`)
+  await database.query(`create table public.check_probe (
+    a integer, b integer, c integer, d integer,
+    constraint a_checked check (public.checked_value(a) is not null),
+    constraint pair_checked check (b is not null and c is not null),
+    constraint untrusted check (d is not null) no inherit
+  )`)
+  await database.query('begin')
+  try {
+    await database.query(`declare proofs cursor for
+      select pg_temp.postgres_typed_sql_column_check_not_null(to_regclass('public.check_probe'), i % 4 + 1) as proven
+      from generate_series(0, 19) as n(i)`)
+    const proofs = async () => {
+      const result = await database.query<{ proven: boolean }>('fetch 4 from proofs')
+      return result.rows.map((row) => row.proven)
+    }
+    assert.deepEqual(await proofs(), [true, true, true, false])
+    await database.query('savepoint original_checks')
+    await database.query('alter function public.checked_value(integer) volatile')
+    await database.query(`alter table public.check_probe drop constraint pair_checked,
+      add constraint pair_checked check (b is not null or c is not null)`)
+    assert.deepEqual(await proofs(), [false, false, false, false])
+    await database.query('rollback to original_checks')
+    assert.deepEqual(await proofs(), [true, true, true, false])
+    await database.query('drop table public.check_probe')
+    await database.query(`create table public.check_probe (
+      a integer, b integer, c integer, d integer, constraint impossible check (false)
+    )`)
+    assert.deepEqual(await proofs(), [true, true, true, true])
+    await database.query(`alter table public.check_probe drop constraint impossible,
+      add check (check_probe.* is not null)`)
+    assert.deepEqual(await proofs(), [false, false, false, false])
+  } finally {
+    await database.query('rollback')
+  }
+})
+
 testWithDatabase('reuses successful catalog reads without skipping statement or index analysis', async (database) => {
   await database.query('create table public.catalog_reuse (name text)')
   await database.query('create unique index on public.catalog_reuse (lower(name)) where name is not null')
@@ -98,6 +183,165 @@ testWithDatabase('reuses successful catalog reads without skipping statement or 
   enableAnalysisCatalogReuse(otherClient)
   assert.deepEqual(await buildTypedSqlPostgresIrFromCompiledConfigs(otherClient, [other]), otherBaseline)
   assert.deepEqual(calls, uncachedOtherCalls)
+})
+
+testWithDatabase('preserves native index analysis order across catalog reuse', async (database) => {
+  await database.query('create table public.first_table (name text)')
+  await database.query('create table public.second_table (name text)')
+  await database.query('create unique index on public.first_table (lower(name))')
+  await database.query('create unique index on public.second_table (name) where name is not null')
+  await database.query('create unique index on public.first_table (upper(name))')
+  const first = config('first', 'select name from public.first_table')
+  const second = config('second', 'select name from public.second_table')
+  const indexCalls: string[] = []
+  const client: PostgresQueryable = {
+    query<Row>(text: string, params?: readonly unknown[]) {
+      if (text.includes('pg_temp.postgres_typed_sql_analyze(') && text.includes(' from only ')) indexCalls.push(text)
+      return database.query<Row>(text, params)
+    },
+  }
+  const analyzeBoth = () => buildTypedSqlPostgresIrFromCompiledConfigs(client, [second, first])
+  const baseline = await analyzeBoth()
+  const uncached = indexCalls.splice(0)
+  assert.equal(uncached.length, 3)
+
+  enableAnalysisCatalogReuse(client)
+  await buildTypedSqlPostgresIrFromCompiledConfigs(client, [first])
+  indexCalls.length = 0
+  await analyzeBoth()
+  assert.deepEqual(indexCalls.splice(0), uncached)
+  await analyzeBoth()
+  assert.deepEqual(indexCalls.splice(0), uncached)
+
+  const repeatable = { query: client.query }
+  enableAnalysisCatalogReuse(repeatable, { reuseIndexAnalysis: true })
+  await buildTypedSqlPostgresIrFromCompiledConfigs(repeatable, [second])
+  assert.deepEqual(indexCalls.splice(0), [uncached[1]])
+  assert.deepEqual(await buildTypedSqlPostgresIrFromCompiledConfigs(repeatable, [second, first]), baseline)
+  assert.deepEqual(indexCalls.splice(0), [uncached[0], uncached[2]])
+  assert.deepEqual(await buildTypedSqlPostgresIrFromCompiledConfigs(repeatable, [second, first]), baseline)
+  assert.deepEqual(indexCalls, [])
+})
+
+testWithDatabase('reuses index analysis per client while analyzing identical source SQL', async (database) => {
+  await database.query('create table public.index_source (name text)')
+  await database.query('create unique index on public.index_source (lower(name))')
+  const sql = 'select lower(name) from only public.index_source'
+  const statement = config('names', sql)
+  const baseline = await buildTypedSqlPostgresIrFromCompiledConfigs(database, [statement])
+  const calls: string[] = []
+  const query = <Row>(text: string, params?: readonly unknown[]) => {
+    if (text.includes('pg_temp.postgres_typed_sql_analyze(')) calls.push(text)
+    return database.query<Row>(text, params)
+  }
+  for (const client of [{ query }, { query }]) {
+    enableAnalysisCatalogReuse(client, { reuseIndexAnalysis: true })
+    assert.deepEqual(await buildTypedSqlPostgresIrFromCompiledConfigs(client, [statement]), baseline)
+    const cold = calls.splice(0)
+    assert.equal(cold.length, 2)
+    assert.equal(cold[0], cold[1])
+    assert.deepEqual(await buildTypedSqlPostgresIrFromCompiledConfigs(client, [statement]), baseline)
+    assert.deepEqual(calls.splice(0), [cold[0]])
+  }
+})
+
+testWithDatabase(
+  'retries failed, missing and invalid index analyses without changing diagnostics',
+  async (database) => {
+    await database.query('create table public.index_retry (name text)')
+    await database.query('create unique index on public.index_retry (lower(name))')
+    const statement = config('retry', 'select name from public.index_retry')
+    const baseline = await buildTypedSqlPostgresIrFromCompiledConfigs(database, [statement])
+    const failure = new Error('index analysis failed')
+    let attempts = 0
+    const client: PostgresQueryable = {
+      async query<Row>(text: string, params?: readonly unknown[]) {
+        if (text.includes(' from only public.index_retry')) {
+          attempts++
+          if (attempts === 1) throw failure
+          if (attempts === 2) return { rows: [] }
+          if (attempts === 3) return { rows: [{ analysis: '{' }] as Row[] }
+          if (attempts === 4) return { rows: [{ analysis: '{"schemaVersion":6}' }] as Row[] }
+        }
+        return database.query<Row>(text, params)
+      },
+    }
+    enableAnalysisCatalogReuse(client, { reuseIndexAnalysis: true })
+    const analyze = () => buildTypedSqlPostgresIrFromCompiledConfigs(client, [statement])
+    await assert.rejects(analyze(), failure)
+    await assert.rejects(analyze(), /analyzer returned unsupported schema version missing/u)
+    await assert.rejects(analyze(), SyntaxError)
+    await assert.rejects(analyze(), /analyzer returned unsupported schema version 6/u)
+    assert.deepEqual(await analyze(), baseline)
+    assert.deepEqual(await analyze(), baseline)
+    assert.equal(attempts, 5)
+  }
+)
+
+testWithDatabase('loads only missing catalog OIDs and isolates overlapping results', async (database) => {
+  await database.query('create table public.events (day date primary key)')
+  const account = config('account', 'select role, status from public.accounts where id = $1', ['id'])
+  const event = config('event', 'select day from public.events where day = $1', ['day'])
+  const reads = new Map<string, number[]>()
+  const client: PostgresQueryable = {
+    query<Row>(text: string, params?: readonly unknown[]) {
+      const oids = params?.[0]
+      if (Array.isArray(oids)) reads.set(text, [...(reads.get(text) ?? []), ...oids])
+      return database.query<Row>(text, params)
+    },
+  }
+  const analyzeBoth = () => buildTypedSqlPostgresIrFromCompiledConfigs(client, [account, event])
+  const baseline = await analyzeBoth()
+  const uncachedReads = new Map(reads)
+  assert.ok(uncachedReads.size > 0)
+  reads.clear()
+
+  enableAnalysisCatalogReuse(client)
+  const first = await buildTypedSqlPostgresIrFromCompiledConfigs(client, [account])
+  const [role, status] = first.queries[0]?.resultColumns ?? []
+  assert.ok(role?.checkConstraintType?.kind === 'literalUnion')
+  assert.ok(status?.pgEnumLabels)
+  Object.assign(role.checkConstraintType.labels, { 0: 'mutated' })
+  Object.assign(status.pgEnumLabels, { 0: 'mutated' })
+
+  const missing = new Map<string, number[]>()
+  for (const [sql, oids] of uncachedReads) {
+    const known = reads.get(sql)
+    assert.ok(known?.length)
+    const needed = oids.filter((oid) => !known.includes(oid))
+    if (needed.length > 0) missing.set(sql, needed)
+  }
+  assert.ok(missing.size > 0)
+  reads.clear()
+  assert.deepEqual(await analyzeBoth(), baseline)
+  assert.deepEqual(reads, missing)
+
+  reads.clear()
+  const eventOnly = await buildTypedSqlPostgresIrFromCompiledConfigs(client, [event])
+  assert.deepEqual(eventOnly, await buildTypedSqlPostgresIrFromCompiledConfigs(database, [event]))
+  assert.equal(reads.size, 0)
+})
+
+testWithDatabase('retries a failed catalog read on an overlapping request', async (database) => {
+  const account = config('account', 'select role from public.accounts')
+  const post = config('post', 'select title from public.posts')
+  const failure = new Error('catalog unavailable')
+  let fail = false
+  const client: PostgresQueryable = {
+    async query<Row>(text: string, params?: readonly unknown[]) {
+      if (fail && text.includes('from pg_class c')) throw failure
+      return database.query<Row>(text, params)
+    },
+  }
+  enableAnalysisCatalogReuse(client)
+  await buildTypedSqlPostgresIrFromCompiledConfigs(client, [account])
+  fail = true
+  await assert.rejects(buildTypedSqlPostgresIrFromCompiledConfigs(client, [account, post]), failure)
+  fail = false
+  assert.deepEqual(
+    await buildTypedSqlPostgresIrFromCompiledConfigs(client, [account, post]),
+    await buildTypedSqlPostgresIrFromCompiledConfigs(database, [account, post])
+  )
 })
 
 testWithDatabase('decodes native JSON text to the same values as the legacy jsonb transport', async (database) => {
@@ -906,6 +1150,18 @@ testWithDatabase('throws on malformed scalar EXPR subquery ownership', async (da
       error: /EXPR SubLink query has 0 result outputs; expected exactly 1/u,
       name: 'missingScalarOutput',
     },
+    {
+      corrupt(analysis) {
+        const query = firstEnvelopeQuery(analysis)
+        query.hasSubLinks = false
+        const target = envelopeObject(envelopeArray(query.targetList)[0])
+        const subquery = envelopeObject(envelopeObject(target.expr).subquery)
+        delete subquery.dmlDirectAssignments
+        query.whereQual = { args: 1 }
+      },
+      error: /analyzer returned a query without required DML direct-assignment facts/u,
+      name: 'malformedSubqueryBeforeInvalidWhere',
+    },
   ]
 
   for (const fixture of cases) {
@@ -918,10 +1174,10 @@ testWithDatabase('throws on malformed scalar EXPR subquery ownership', async (da
   }
 })
 
-testWithDatabase('rejects cyclic scalar EXPR subquery ownership', async (database) => {
+testWithDatabase('rejects cyclic scalar EXPR subquery ownership on revalidation', async (database) => {
   const originalParse = JSON.parse
   const sentinel = 'cyclic analyzer envelope'
-  let cyclicAnalysis: unknown
+  let analysis: MutableEnvelopeObject | undefined
   const client: PostgresQueryable = {
     async query<Row>(text: string, params?: readonly unknown[]) {
       const result = await database.query<Row>(text, params)
@@ -929,21 +1185,27 @@ testWithDatabase('rejects cyclic scalar EXPR subquery ownership', async (databas
       const rows = structuredClone(result.rows) as unknown[]
       const firstRow = envelopeObject(rows[0])
       assert.ok(typeof firstRow.analysis === 'string')
-      const analysis = envelopeObject(originalParse(firstRow.analysis))
-      const query = firstEnvelopeQuery(analysis)
-      const target = envelopeObject(envelopeArray(query.targetList)[0])
-      envelopeObject(target.expr).subquery = query
-      cyclicAnalysis = analysis
+      analysis ??= envelopeObject(originalParse(firstRow.analysis))
       firstRow.analysis = sentinel
       return { rows: rows as Row[] }
     },
   }
-  JSON.parse = (text, reviver) => (text === sentinel ? cyclicAnalysis : originalParse(text, reviver))
+  const analyze = () =>
+    buildTypedSqlPostgresIrFromCompiledConfigs(client, [config('cyclicScalarQuery', 'select (select 1) as value')])
+  JSON.parse = (text, reviver) => (text === sentinel ? analysis : originalParse(text, reviver))
   try {
-    await assert.rejects(
-      buildTypedSqlPostgresIrFromCompiledConfigs(client, [config('cyclicScalarQuery', 'select (select 1) as value')]),
-      /cyclic nested-query ownership/u
-    )
+    await analyze()
+    assert.ok(analysis)
+    const query = firstEnvelopeQuery(analysis)
+    const target = envelopeObject(envelopeArray(query.targetList)[0])
+    const expr = envelopeObject(target.expr)
+    const child = envelopeObject(expr.subquery)
+    delete query.hasSubLinks
+    expr.subquery = query
+    await assert.rejects(analyze(), /cyclic nested-query ownership/u)
+    expr.subquery = child
+    child.whereQual = { tag: 'SubLink', subquery: query }
+    await assert.rejects(analyze(), /cyclic nested-query ownership/u)
   } finally {
     JSON.parse = originalParse
   }
@@ -2413,6 +2675,45 @@ testWithDatabase('row-bound traversal retains exact CTE and correlated subquery 
     )
   }
   assert.deepEqual((await database.query(statements[2] as string)).rows, [{ value: 2 }])
+})
+
+testWithDatabase('keeps limits local to each reference to a shared CTE', async (database) => {
+  const sql = `with seed(value) as (values (1), (2))
+    (select value from seed limit 1)
+    union all select value from seed`
+  const { queries } = await buildTypedSqlPostgresIrFromCompiledConfigs(database, [config('sharedSeed', sql)])
+  assert.deepEqual(queries[0]?.rowBounds, {
+    max: 3,
+    min: 3,
+    proof: 'union_all(cte_projection:values_2_rows+constant_limit_1,cte_projection:values_2_rows)',
+  })
+})
+
+testWithDatabase('resolves a correlated CTE under the predicate facts of each CASE arm', async (database) => {
+  const sql = `select (
+    with seed as (select 1 as value where src.n is null)
+    select case when src.n is null then (select value from seed) else (select value from seed) end
+  ) as value from (values (null), (1)) src(n)`
+  const { queries } = await buildTypedSqlPostgresIrFromCompiledConfigs(database, [config('correlatedSeed', sql)])
+  assert.deepEqual(queries[0]?.resultColumns[0]?.nullability, {
+    evidence: 'case:scalar_sublink_empty_query',
+    kind: 'nullable',
+  })
+})
+
+testWithDatabase('rejects a CTE cycle when a prior traversal reached the aggregate as a leaf', async (database) => {
+  const sql = `with seed as (select 1), totals as (select sum(1) as total from seed),
+    projected as (select 1 as value from totals)
+    select (select 1 from totals), (select value from projected), (select total from totals)`
+  const corrupted = corruptAnalyzerEnvelope(database, (analysis) => {
+    const ctes = envelopeArray(firstEnvelopeQuery(analysis).cteList)
+    const totals = envelopeObject(envelopeObject(ctes[1]).query)
+    envelopeObject(envelopeArray(totals.rtable)[0]).cteName = 'projected'
+  })
+  await assert.rejects(
+    buildTypedSqlPostgresIrFromCompiledConfigs(corrupted, [config('cyclicTotals', sql)]),
+    /cyclic query row-bound ownership/u
+  )
 })
 
 testWithDatabase('deep expanded views keep set-operation bodies and nullable output evidence', async (database) => {

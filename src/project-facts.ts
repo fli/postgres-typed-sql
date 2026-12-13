@@ -57,3 +57,8 @@ export interface ProjectAnalysis {
   readonly inputs: readonly ProjectInput[]
   readonly statements: readonly QueryAnalysis[]
 }
+
+export type WorkerProjectReply = Omit<ProjectAnalysis, 'configIdentity' | 'inputs' | 'statements'> & {
+  readonly snapshotId?: number
+  readonly statements: readonly (QueryAnalysis | string)[]
+}
