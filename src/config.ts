@@ -60,9 +60,11 @@ export interface PostgresTypedSqlConfig {
   /** Explicitly opt into trusted local reuse across independent, deterministic analysis sessions. */
   readonly cache?: {
     readonly deterministic: true
+    /** Upper bound on isolated PostgreSQL instances for large cold projects. */
+    readonly workers?: 1 | 2 | 3 | 4 | 'auto'
     readonly directory?: string
     /** Only for schemas whose complete state survives a database restart. */
-    readonly schema?: boolean
+    readonly schema?: boolean | 'blocks'
   }
   /** Runtime-checked JSONB results for direct calls to specific PostgreSQL function overloads. */
   readonly jsonbFunctionContracts?: readonly JsonbFunctionContract[]
@@ -96,7 +98,11 @@ export interface ResolvedPostgresTypedSqlNamingConfig {
 
 export interface ResolvedPostgresTypedSqlConfig {
   readonly native?: NativePostgresOptions
-  readonly cache?: { readonly directory: string; readonly schema: boolean }
+  readonly cache?: {
+    readonly directory: string
+    readonly schema: boolean | 'blocks'
+    readonly workers?: 1 | 2 | 3 | 4 | 'auto'
+  }
   readonly assumeRepeatableProjectionAnalysis?: true
   readonly assumeRepeatableStatementAnalysis?: true
   readonly assumeStableAnalysisCatalog?: true
@@ -140,11 +146,12 @@ export function resolveConfig(config: PostgresTypedSqlConfig): ResolvedPostgresT
     cache !== undefined &&
     (!cache ||
       cache.deterministic !== true ||
+      (cache.workers !== undefined && ![1, 2, 3, 4, 'auto'].includes(cache.workers)) ||
       (cache.directory !== undefined && (typeof cache.directory !== 'string' || !cache.directory.trim())) ||
-      (cache.schema !== undefined && typeof cache.schema !== 'boolean'))
+      (cache.schema !== undefined && cache.schema !== 'blocks' && typeof cache.schema !== 'boolean'))
   ) {
     throw new Error(
-      'cache requires deterministic: true, an optional directory path and an optional boolean schema flag.'
+      'cache requires deterministic: true, optional workers (1 to 4 or auto), a directory path if supplied and an optional schema setting (boolean or blocks).'
     )
   }
   const assumeRepeatableProjectionAnalysis = config.assumeRepeatableProjectionAnalysis
@@ -200,7 +207,8 @@ export function resolveConfig(config: PostgresTypedSqlConfig): ResolvedPostgresT
       ? {
           cache: {
             directory: fromRoot(rootDir, cache.directory ?? 'node_modules/.cache/postgres-typed-sql'),
-            schema: cache.schema === true,
+            schema: cache.schema ?? false,
+            ...(cache.workers ? { workers: cache.workers } : {}),
           },
         }
       : {}),

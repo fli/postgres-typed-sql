@@ -1,3 +1,4 @@
+import { availableParallelism } from 'node:os'
 import { createHash } from 'node:crypto'
 import { open, readFile } from 'node:fs/promises'
 import { fork, type ChildProcess } from 'node:child_process'
@@ -13,6 +14,8 @@ import type {
   WorkerProjectReply,
 } from './project-facts.js'
 import type { ResolvedPostgresTypedSqlConfig } from './config.js'
+import { deepFreeze, readIndex, writeIndex } from './analysis-index.js'
+import { sourceHashes, inventoryReaders, type ScanBoundary } from './project-files.js'
 import { cacheSlot } from './artifact-io.js'
 import { readPrepared, refreshPrepared, createPrepared, type PreparedSnapshot } from './prepared-project.js'
 import { verifyInBatches } from './verify-inputs.js'
@@ -33,7 +36,31 @@ export interface QueryProjectOptions {
   readonly configDependencies?: readonly string[]
 }
 
+/** Structural subset of AbortSignal for projects without ambient DOM or Node types. */
+export interface ProjectSignal {
+  readonly aborted: boolean
+  addEventListener(type: 'abort', listener: () => void, options?: { once?: boolean }): void
+  removeEventListener(type: 'abort', listener: () => void): void
+}
+
+export interface ProjectMetrics {
+  readonly databaseStarts: number
+  readonly databaseQueries: number
+  readonly catalogBuilds: number
+  readonly inventoryScans: number
+  readonly analyzedStatements: number
+  readonly workerRequests: number
+  readonly configurationReads: number
+  readonly analysisIndexHits: number
+  /** Sum of worker process CPU time as sampled at the last successful response. */
+  readonly workerCpuMs: number
+  /** Sum of worker high-water marks. Peaks can occur at different times. */
+  readonly workerPeakRssKiB: number
+}
+
 export interface QueryProject {
+  readonly metrics: ProjectMetrics
+  prewarm(): Promise<void>
   readonly configIdentity: string
   readonly watchedFiles: string[]
   readonly rootDir: string
@@ -50,6 +77,15 @@ export interface QueryProject {
   close(): Promise<void>
 }
 
+// Internal methods are restricted to sessions with the deterministic contract.
+export const incrementalServices = new WeakMap<
+  QueryProject,
+  {
+    changes(paths: readonly string[]): Promise<QueryAnalysis[]>
+    config: ResolvedPostgresTypedSqlConfig
+  }
+>()
+
 const verifiedByProject = new WeakMap<Pick<QueryProject, 'watchedFiles'>, ReadonlyMap<string, Buffer>>()
 
 export function matchesVerifiedInput(
@@ -62,7 +98,7 @@ export function matchesVerifiedInput(
 
 export async function openQueryProject(
   configPath: string,
-  options: Pick<QueryProjectOptions, 'configDependencies'> & { readonly signal?: AbortSignal } = {}
+  options: Pick<QueryProjectOptions, 'configDependencies'> & { readonly signal?: ProjectSignal } = {}
 ): Promise<QueryProject> {
   return startProject(configPath, options)
 }
@@ -74,7 +110,7 @@ export function openGenerationProject(config: ResolvedPostgresTypedSqlConfig) {
 
 async function startProject(
   configPath: string,
-  options: Pick<QueryProjectOptions, 'configDependencies'> & { readonly signal?: AbortSignal },
+  options: Pick<QueryProjectOptions, 'configDependencies'> & { readonly signal?: ProjectSignal },
   inline?: ResolvedPostgresTypedSqlConfig
 ): Promise<QueryProject> {
   const { signal } = options
@@ -105,6 +141,18 @@ async function startProject(
     closed = true
     verifiedBytes.clear()
     preparedSnapshot = undefined
+  }
+  const metrics = {
+    databaseStarts: 0,
+    databaseQueries: 0,
+    catalogBuilds: 0,
+    inventoryScans: 0,
+    analyzedStatements: 0,
+    workerRequests: 0,
+    configurationReads: 0,
+    analysisIndexHits: 0,
+    workerCpuMs: 0,
+    workerPeakRssKiB: 0,
   }
   let databaseOpened = false
   let lastReuse: ProjectReuse | undefined
@@ -145,6 +193,7 @@ async function startProject(
         const request = pending.get(message.id)
         if (!request) return
         pending.delete(message.id)
+        if ('work' in message) Object.assign(metrics, message.work)
         if ('databaseOpened' in message) databaseOpened = message.databaseOpened === true
         if ('reuse' in message && message.reuse) lastReuse = message.reuse as ProjectReuse
         if ('result' in message) request.resolve(message.result)
@@ -165,6 +214,7 @@ async function startProject(
         if (!inputs) return fail(new Error('Invalid SQL worker inputs.'))
         const verifyInputs = (): Promise<void> =>
           verifyInBatches(inputs, async ([path, hash]) => {
+            metrics.configurationReads++
             let matches: boolean
             try {
               const original = verifiedBytes.get(hash)
@@ -231,17 +281,23 @@ async function startProject(
           'cacheDirectory' in message && typeof message.cacheDirectory === 'string'
             ? cacheSlot(message.cacheDirectory, identity, identity, 'modules')
             : undefined
+        const index =
+          'cacheDirectory' in message && typeof message.cacheDirectory === 'string'
+            ? cacheSlot(message.cacheDirectory, identity, identity, 'facts')
+            : undefined
         let lastSnapshot: { id: number; analysis: WeakRef<ProjectAnalysis> } | undefined
         const request = async (
           operation: string,
           input?:
             | { sourcePath: string; content: string }
             | { previousSnapshotId?: number }
-            | { paths: readonly string[] }
+            | { paths: readonly string[] },
+          boundary?: ScanBoundary
         ): Promise<unknown> => {
           if (closed) throw new Error('SQL analysis project is closed.')
-          await verify()
+          if (boundary !== 'end') await verify()
           if (closed) throw new Error('SQL analysis project is closed.')
+          metrics.workerRequests++
           const id = nextId++
           const value = await new Promise<unknown>((resolve, reject) => {
             pending.set(id, { resolve, reject })
@@ -252,10 +308,11 @@ async function startProject(
               }
             })
           })
-          await verify()
+          if (boundary !== 'start') await verify()
           if (closed) throw new Error('SQL analysis project is closed.')
           return value
         }
+        const inventory = async (phase: ScanBoundary) => (await request('inventory', undefined, phase)) as string[]
         const hashes = new Map(inputs)
         const hashForPath = (path: string): string => {
           const hash = hashes.get(path)
@@ -285,7 +342,7 @@ async function startProject(
           if (!snapshots.has(analysis))
             throw new Error('SQL project analysis is not an unchanged snapshot from this session.')
           if (analysis.configIdentity !== identity) throw new Error('SQL project identity changed.')
-          const paths = (await request('inventory')) as string[]
+          const paths = await inventory('start')
           const sqlInputs = analysis.inputs.filter((input) => input.role === 'sql')
           if (JSON.stringify(paths) !== JSON.stringify(sqlInputs.map((input) => input.path)))
             throw new Error('SQL inventory changed. Refresh the project analysis.')
@@ -296,10 +353,66 @@ async function startProject(
             if (current !== input.sha256)
               throw new Error(`SQL input changed. Refresh the project analysis: ${input.path}`)
           })
-          const finalPaths = (await request('inventory')) as string[]
+          const finalPaths = await inventory('end')
           if (JSON.stringify(paths) !== JSON.stringify(finalPaths))
             throw new Error('SQL inventory changed. Refresh the project analysis.')
-          await verify()
+        }
+        const totals = { ...metrics }
+        const metadata =
+          'projectMetadata' in message
+            ? (message.projectMetadata as Pick<
+                WorkerProjectReply,
+                'version' | 'producer' | 'postgresVersionNum' | 'extensions'
+              >)
+            : undefined
+        // Only fan out cold requests. Each helper owns an independent session,
+        // and the parent verifies the combined ordered snapshot before export.
+        async function parallelCold(): Promise<WorkerProjectReply | undefined> {
+          const cache = incrementalServices.get(project)?.config.cache
+          if (!metadata || !cache?.workers || cache.workers === 1) return
+          const concurrency =
+            cache.workers === 'auto'
+              ? Math.min(availableParallelism(), 4, Math.floor((process.availableMemory() / 1024 ** 3 - 1) / 2))
+              : cache.workers
+          if (concurrency < 2 || (await cacheSlot(cache.directory, identity, identity, 'validated').read())) return
+          const paths = await project.sources()
+          const size = Math.min(concurrency, Math.floor(paths.length / 128))
+          if (size < 2) return
+          const length = Math.ceil(paths.length / size)
+          const partitions = await Promise.allSettled(
+            Array.from({ length: size }, async (_, i) => {
+              const peer = i === 0 ? project : await startProject(config, options, inline)
+              try {
+                const api = incrementalServices.get(peer)
+                if (!api || peer.configIdentity !== identity)
+                  throw new Error('Configuration differed across SQL workers.')
+                const statements = await api.changes(paths.slice(i * length, (i + 1) * length))
+                return { statements, reuse: peer.lastReuse }
+              } finally {
+                if (i !== 0) {
+                  const observed = peer.metrics
+                  for (const key of Object.keys(totals) as (keyof typeof totals)[]) totals[key] += observed[key]
+                  await peer.close()
+                }
+              }
+            })
+          )
+          const statements: QueryAnalysis[] = []
+          let hits = 0,
+            opened = false
+          for (const batch of partitions) {
+            if (batch.status === 'rejected') throw batch.reason
+            statements.push(...batch.value.statements)
+            hits += batch.value.reuse?.hits ?? 0
+            opened ||= batch.value.reuse?.databaseOpened === true
+          }
+          return {
+            ...metadata,
+            rootDir,
+            include: [...include],
+            statements,
+            reuse: { hits, misses: statements.length - hits, databaseOpened: opened },
+          }
         }
         ready = true
         const project: QueryProject = {
@@ -307,6 +420,14 @@ async function startProject(
           watchedFiles: message.watchedFiles,
           rootDir,
           include,
+          get metrics() {
+            const combined = { ...metrics }
+            for (const key of Object.keys(totals) as (keyof typeof totals)[]) combined[key] += totals[key]
+            return combined
+          },
+          async prewarm() {
+            await request('prewarm')
+          },
           get lastReuse() {
             return lastReuse
           },
@@ -356,9 +477,62 @@ async function startProject(
           },
           async analyzeProject() {
             const previous = lastSnapshot?.analysis.deref()
-            const reply = (await request('project', {
-              previousSnapshotId: previous && lastSnapshot?.id,
-            })) as WorkerProjectReply
+            if (index && !previous) {
+              const cached = await readIndex(index, rootDir, include)
+              if (cached) {
+                const paths = await inventory('start')
+                const byPath = new Map(cached.statements.map((s) => [s.source, s]))
+                const hashes = await sourceHashes(paths)
+                const changed = paths.filter((p) => hashes.get(p) !== byPath.get(p)?.sourceSha256)
+                const services = incrementalServices.get(project)
+                if (services && changed.length <= Math.max(32, paths.length / 8)) {
+                  // Reuse unchanged binary ranges. Only changed source paths and
+                  // their new analyses cross the process boundary.
+                  let misses = 0
+                  if (changed.length) {
+                    const delta = (await request('changes', { paths: changed })) as {
+                      statements: QueryAnalysis[]
+                      reused: number
+                    }
+                    deepFreeze(delta.statements)
+                    misses = changed.length - delta.reused
+                    for (const q of delta.statements) byPath.set(q.source, q)
+                  }
+                  const statements = paths.map((path) => {
+                    const q = byPath.get(path)
+                    if (!q || q.sourceSha256 !== hashes.get(path))
+                      throw new Error('SQL input changed during analysis: ' + path)
+                    return q
+                  })
+                  const inputs = [
+                    ...sourceInputs,
+                    ...statements.map((s) => ({ path: s.source, role: 'sql' as const, sha256: s.sourceSha256 })),
+                  ]
+                  deepFreeze(inputs)
+                  const hit = Object.freeze({
+                    ...cached,
+                    configIdentity: identity,
+                    inputs,
+                    statements: Object.freeze(statements),
+                  })
+                  snapshots.add(hit)
+                  if (changed.length) {
+                    await verifySnapshot(hit)
+                  } else if (JSON.stringify(paths) !== JSON.stringify(await inventory('end'))) {
+                    throw new Error('SQL inventory changed. Refresh the project analysis.')
+                  }
+                  if (changed.length || paths.length !== cached.statements.length) await writeIndex(index, hit)
+                  metrics.analysisIndexHits++
+                  lastReuse = { hits: paths.length - misses, misses, databaseOpened }
+                  return hit
+                }
+              }
+            }
+            const reply =
+              (!previous ? await parallelCold() : undefined) ??
+              ((await request('project', {
+                previousSnapshotId: previous && lastSnapshot?.id,
+              })) as WorkerProjectReply)
             deepFreeze(reply)
             const { snapshotId, reuse, statements: payload, ...snapshot } = reply
             const frozenStatementsBySource =
@@ -389,6 +563,8 @@ async function startProject(
             await verifySnapshot(analysis)
             if (snapshotId !== undefined && (!lastSnapshot || snapshotId > lastSnapshot.id))
               lastSnapshot = { id: snapshotId, analysis: new WeakRef(analysis) }
+            if (index && (!previous || !reuse || reuse.misses > 0 || previous.statements.length !== statements.length))
+              await writeIndex(index, analysis)
             lastReuse = reuse
             return analysis
           },
@@ -400,6 +576,23 @@ async function startProject(
             })
             return closePromise
           },
+        }
+        inventoryReaders.set(project, inventory)
+        if (modules && 'resolvedConfig' in message) {
+          const resolved = message.resolvedConfig as ResolvedPostgresTypedSqlConfig
+          deepFreeze(resolved)
+          incrementalServices.set(project, {
+            config: resolved,
+            async changes(paths) {
+              const { statements, reused } = (await request('changes', { paths })) as {
+                statements: QueryAnalysis[]
+                reused: number
+              }
+              deepFreeze(statements)
+              lastReuse = { hits: reused, misses: statements.length - reused, databaseOpened }
+              return statements
+            },
+          })
         }
         accept(project)
       } else if ('error' in message && typeof message.error === 'string') {
@@ -470,12 +663,6 @@ function closeWorker(child: ChildProcess, markClosed: () => void): Promise<void>
     if (child.connected) child.disconnect()
     else child.kill()
   })
-}
-
-function deepFreeze(value: unknown): void {
-  if (!value || typeof value !== 'object') return
-  for (const child of Object.values(value)) deepFreeze(child)
-  Object.freeze(value)
 }
 
 function parseInputs(value: unknown): [string, string][] | undefined {

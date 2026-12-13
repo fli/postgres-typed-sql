@@ -1,0 +1,155 @@
+--- a/postgres_typed_sql_analyzer.c
++++ b/postgres_typed_sql_analyzer.c
+@@ -1,4 +1,5 @@
+ #include "postgres.h"
++#include "libpq/pqformat.h"
+
+ #include "access/hash.h"
+ #include "access/htup_details.h"
+@@ -4581,7 +4582,7 @@
+ }
+
+ static text *
+-analyze_statement(text *sql_text)
++analyze_statement(text *sql_text, StringInfo frame)
+ {
+   char *sql = text_to_cstring(sql_text);
+   int param_count = 0;
+@@ -4593,15 +4594,22 @@
+   StringInfoData out;
+   ListCell *raw_cell;
+   bool first_raw = true;
++  List *relations = NIL;
+
+   usage_null_admission_analysis = pts_create_null_admission_analysis();
+
+   initStringInfo(&out);
++  if (frame)
++    appendStringInfoString(&out, "{\"statements\":[");
++  else
++  {
+   appendStringInfoString(&out, "{\"schemaVersion\":13,\"postgresVersionNum\":");
+   appendStringInfo(&out, "%d", PG_VERSION_NUM);
+   appendStringInfoString(&out, ",\"rawStatementCount\":");
+   appendStringInfo(&out, "%d", list_length(raw_trees));
+   appendStringInfoString(&out, ",\"statements\":[");
++
++  }
+
+   foreach(raw_cell, raw_trees)
+   {
+@@ -4644,6 +4652,16 @@
+     {
+       Query *query = lfirst_node(Query, query_cell);
+
++      if (frame)
++      {
++        ListCell *cell;
++        foreach(cell, query->rtable)
++        {
++          RangeTblEntry *rte = lfirst_node(RangeTblEntry, cell);
++          if (rte->rtekind == RTE_RELATION)
++            relations = list_append_unique_oid(relations, rte->relid);
++        }
++      }
+       pts_update_parameter_usage_null_admissions(query, param_usage_evidence,
+                                                  param_count,
+                                                  usage_null_admission_analysis);
+@@ -4661,6 +4679,20 @@
+     appendStringInfoString(&out, "]}");
+   }
+
++  if (frame)
++  {
++    ListCell *cell;
++    appendStringInfoChar(&out, ']');
++    pq_sendint32(frame, list_length(raw_trees));
++    pq_sendint32(frame, param_count);
++    for (int i = 0; i < param_count; i++)
++      pq_sendint32(frame, param_types[i]);
++    pq_sendint32(frame, list_length(relations));
++    foreach(cell, relations)
++      pq_sendint32(frame, lfirst_oid(cell));
++  }
++  else
++  {
+   appendStringInfoString(&out, "],\"paramTypeOids\":[");
+   for (int index = 0; index < param_count; index++)
+   {
+@@ -4671,6 +4703,7 @@
+     appendStringInfo(&out, "%u", param_types[index]);
+   }
+   appendStringInfoChar(&out, ']');
++  }
+   append_param_type_null_admissions(&out, param_types, param_count);
+   append_param_usage_null_admissions(&out, param_usage_evidence,
+                                      param_count);
+@@ -4682,13 +4715,19 @@
+     pfree(param_usage_evidence);
+   }
+
++  if (frame)
++  {
++    pq_sendint32(frame, out.len);
++    pq_sendbytes(frame, out.data, out.len);
++    return NULL;
++  }
+   return cstring_to_text_with_len(out.data, out.len);
+ }
+
+ Datum
+ postgres_typed_sql_analyze(PG_FUNCTION_ARGS)
+ {
+-  PG_RETURN_TEXT_P(analyze_statement(PG_GETARG_TEXT_PP(0)));
++  PG_RETURN_TEXT_P(analyze_statement(PG_GETARG_TEXT_PP(0), NULL));
+ }
+
+ /* Each source has its own parameter namespace and scratch memory. Keep only
+@@ -4716,7 +4755,7 @@
+
+     CHECK_FOR_INTERRUPTS();
+     parent = MemoryContextSwitchTo(scratch);
+-    result = analyze_statement(DatumGetTextPP(values[i]));
++    result = analyze_statement(DatumGetTextPP(values[i]), NULL);
+     MemoryContextSwitchTo(parent);
+     values[i] = PointerGetDatum(PG_DETOAST_DATUM_COPY(PointerGetDatum(result)));
+     MemoryContextReset(scratch);
+@@ -4724,3 +4763,38 @@
+   MemoryContextDelete(scratch);
+   PG_RETURN_ARRAYTYPE_P(construct_array(values, count, TEXTOID, -1, false, TYPALIGN_INT));
+ }
++
++/* Experimental framed metadata with variable query trees left in UTF-8.
++ * Relation IDs cover the immediate range table only, never cache validity. */
++PG_FUNCTION_INFO_V1(postgres_typed_sql_frames);
++Datum
++postgres_typed_sql_frames(PG_FUNCTION_ARGS)
++{
++  ArrayType *sources = PG_GETARG_ARRAYTYPE_P(0);
++  Datum *values;
++  int count;
++  MemoryContext scratch;
++  StringInfoData frame;
++
++  deconstruct_array(sources, TEXTOID, -1, false, TYPALIGN_INT,
++                    &values, NULL, &count);
++  pq_begintypsend(&frame);
++  pq_sendint32(&frame, 1);
++  pq_sendint32(&frame, 13);
++  pq_sendint32(&frame, PG_VERSION_NUM);
++  pq_sendint32(&frame, count);
++  scratch = AllocSetContextCreate(CurrentMemoryContext, "typed SQL frame",
++                                  ALLOCSET_DEFAULT_SIZES);
++  for (int i = 0; i < count; i++)
++  {
++    MemoryContext parent;
++
++    CHECK_FOR_INTERRUPTS();
++    parent = MemoryContextSwitchTo(scratch);
++    analyze_statement(DatumGetTextPP(values[i]), &frame);
++    MemoryContextSwitchTo(parent);
++    MemoryContextReset(scratch);
++  }
++  MemoryContextDelete(scratch);
++  PG_RETURN_BYTEA_P(pq_endtypsend(&frame));
++}

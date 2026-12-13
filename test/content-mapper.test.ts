@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { watch } from 'node:fs'
+import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
+import { requestPreparation } from '../src/compiler-server.js'
+import { openImmutableProject } from '../src/reader.js'
+import { workerMarker } from './worker-test-support.js'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -30,8 +34,8 @@ function mapper() {
         error?: unknown
       }
       buffer = buffer.subarray(end + 4 + size)
-      assert.equal(response.error, undefined)
-      pending.get(response.id)?.(response.result)
+      if (response.error) assert.match(JSON.stringify(response.error), /"code":-32800/u)
+      pending.get(response.id)?.(response.error ?? response.result)
       pending.delete(response.id)
     }
   })
@@ -46,6 +50,19 @@ function mapper() {
       process.stdin.write(header.slice(0, 7))
       process.stdin.write(header.slice(7) + body)
       return result
+    },
+    cancelTransform(params: unknown) {
+      const id = nextId++
+      const reply = new Promise<unknown>((resolve) => pending.set(id, resolve))
+      const frame = (packet: unknown) => {
+        const text = JSON.stringify(packet)
+        return 'Content-Length: ' + Buffer.byteLength(text) + '\r\n\r\n' + text
+      }
+      process.stdin.write(
+        frame({ jsonrpc: '2.0', id, method: 'transform', params }) +
+          frame({ jsonrpc: '2.0', method: '$/cancelRequest', params: { id } })
+      )
+      return reply
     },
     async close() {
       process.stdin.end()
@@ -125,15 +142,6 @@ test(
 for (const action of ['EOF then signal', 'close then signal', 'two signals', 'broken output'] as const) {
   test(`mapper waits for retiring workers during ${action}`, { timeout: 20000 }, async () => {
     const root = await mkdtemp(join(tmpdir(), 'typed-sql-shutdown-'))
-    const watcher = watch(root)
-    const marker = (name: string) =>
-      new Promise<void>((accept) =>
-        watcher.on('change', (_event, file) => {
-          if (file === name) accept()
-        })
-      )
-    const started = marker('started')
-    const retiring = marker('retiring')
     const config = join(root, 'config.mjs')
     await writeFile(
       config,
@@ -153,8 +161,7 @@ await new Promise(()=>{}); export default {}`
         configFileName: join(root, 'tsconfig.json'),
         options: { config },
       })
-      await started
-      pid = Number(await readFile(join(root, 'started'), 'utf8'))
+      pid = Number(await workerMarker(root, 'started'))
       assert.ok(Number.isSafeInteger(pid) && pid > 0)
       if (action === 'EOF then signal') client.process.stdin.end()
       else if (action === 'close then signal') void client.request('closeProject', { projectHandle: 'pending' })
@@ -163,7 +170,7 @@ await new Promise(()=>{}); export default {}`
         client.process.stdout.destroy()
         void client.request('initialize', {})
       }
-      await retiring
+      await workerMarker(root, 'retiring')
       if (action !== 'broken output') client.process.kill('SIGTERM')
       await client.exited
       const workerPid = pid
@@ -177,7 +184,6 @@ await new Promise(()=>{}); export default {}`
           assert.ok(error && typeof error === 'object' && 'code' in error && error.code === 'ESRCH')
         }
       }
-      watcher.close()
       await rm(root, { recursive: true, force: true })
     }
   })
@@ -250,3 +256,98 @@ test('prepared mapper watches the artifact, rejects stale buffers and reopens in
   await open(false)
   assert.equal((await transform()).text, prepared.compile(fileName, content))
 })
+
+test(
+  'watch compiler repairs its output and mapper handles saved, superseded and cancelled requests',
+  {
+    timeout: 60000,
+    skip: process.platform === 'win32',
+  },
+  async (t) => {
+    const root = await mkdtemp('/tmp/pts-live-')
+    const socket = join(root, 'server.sock')
+    const output = join(root, 'cache.pts')
+    const config = join(root, 'postgres-typed-sql.config.mjs')
+    const fileName = join(root, 'get.typed.sql')
+    const content = 'select id from widget'
+    await writeFile(config, "export default {schema:'schema.sql',cache:{deterministic:true}}")
+    await writeFile(join(root, 'schema.sql'), 'create table widget(id integer primary key)')
+    await writeFile(fileName, content)
+    const server = spawn(
+      process.execPath,
+      [
+        new URL('../src/cli.js', import.meta.url).pathname,
+        'serve',
+        '--root',
+        root,
+        '--socket',
+        socket,
+        '--output',
+        output,
+        '--watch',
+        '--prewarm',
+      ],
+      { stdio: ['ignore', 'pipe', 'inherit'] }
+    )
+    const done = once(server, 'exit')
+    const client = mapper()
+    t.after(async () => {
+      await client.close()
+      if (server.exitCode === null) server.kill('SIGTERM')
+      await done
+      await rm(root, { recursive: true, force: true })
+    })
+    await Promise.race([
+      once(server.stdout, 'data'),
+      done.then(() => {
+        throw new Error('Compiler startup failed.')
+      }),
+    ])
+    const request = () => requestPreparation(socket, config, output)
+    const initial = await request()
+    assert.match(initial.revision, /^[a-f0-9]{64}$/u)
+    await writeFile(output, 'truncated')
+    const restored = await request()
+    assert.equal(restored.sha256, initial.sha256)
+    const saved = await openImmutableProject(root, restored)
+    const projectHandle = 'live'
+    const opened = await client.request('openProject', {
+      projectHandle,
+      configFileName: join(root, 'tsconfig.json'),
+      compilerOptions: { noEmit: true },
+      options: { compiler: { socket, output }, latestOnly: true },
+    })
+    assert.ok(
+      opened &&
+        typeof opened === 'object' &&
+        'watchedFiles' in opened &&
+        Array.isArray(opened.watchedFiles) &&
+        opened.watchedFiles.includes(output)
+    )
+    const transform = (text: string) =>
+      client.request('transform', { projectHandle, fileName, content: text }).then(result)
+    assert.equal((await transform(content)).text, saved.declarations(fileName, content))
+    assert.match(
+      JSON.stringify(await client.cancelTransform({ projectHandle, fileName, content: 'select 42 as answer' })),
+      /-32800/u
+    )
+    const edit = 'select id as edited from widget'
+    const [prior, next, twin] = await Promise.all([
+      transform('select id as prior from widget'),
+      transform(edit),
+      transform(edit),
+    ])
+    assert.match(JSON.stringify(prior.diagnostics), /superseded/u)
+    assert.match(next.text, /edited/u)
+    assert.deepEqual(next, twin)
+    assert.equal(await readFile(fileName, 'utf8'), content)
+    await writeFile(fileName, edit)
+    let fresh = await request()
+    for (let i = 0; i < 70 && fresh.revision === initial.revision; i++) {
+      await delay(50)
+      fresh = await request()
+    }
+    assert.notEqual(fresh.revision, initial.revision)
+    assert.equal((await openImmutableProject(root, fresh)).declarations(fileName, edit), next.text)
+  }
+)

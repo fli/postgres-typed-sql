@@ -10,7 +10,7 @@ export function digest(data: string | Uint8Array): string {
   return createHash('sha256').update(data).digest('hex')
 }
 
-export async function publish(path: string, bytes: Buffer): Promise<void> {
+export async function publish(path: string, bytes: Uint8Array): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 })
   const temporary = path + '.' + randomUUID() + '.tmp'
   try {
@@ -28,7 +28,7 @@ export function cacheSlot(
   directory: string,
   scope: string,
   identity: string,
-  kind: 'schema' | 'queries' | 'modules' | 'catalog' | 'validated'
+  kind: 'schema' | 'queries' | 'modules' | 'catalog' | 'validated' | 'facts' | 'outputs' | 'relations' | 'block'
 ) {
   const path = join(directory, `${digest(scope)}.${kind}`)
   const prefix = Buffer.from(`pts-1 ${identity} `)
@@ -75,11 +75,16 @@ export async function pruneCache(directory: string, olderThanDays: number) {
       const path = join(current, entry.name)
       if (
         entry.isDirectory() &&
-        ((depth === 0 && entry.name === 'statements') || (depth === 1 && /^[0-9a-f]{2}$/u.test(entry.name)))
+        ((depth === 0 && (entry.name === 'statements' || entry.name === 'blocks')) ||
+          (depth === 1 && /^[0-9a-f]{2}$/u.test(entry.name)))
       ) {
         await visit(path, depth + 1)
       }
-      if (!entry.isFile() || !/^[0-9a-f]{64}\.(?:queries|schema|modules|catalog|validated)$/u.test(entry.name)) continue
+      if (
+        !entry.isFile() ||
+        !/^[0-9a-f]{64}\.(?:queries|schema|modules|catalog|validated|facts|outputs|relations|block)$/u.test(entry.name)
+      )
+        continue
       const handle = await open(path, 'r').catch((error: NodeJS.ErrnoException) => {
         if (error.code !== 'ENOENT') throw error
         return undefined

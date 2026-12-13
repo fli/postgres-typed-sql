@@ -115,10 +115,12 @@ entries include a content hash, so reverting a query can reuse its previous resu
   ranges from the previous artifact without sending those statements through the worker.
 - The generator records direct and transitive JSONB projection dependencies. Changing one
   invalidates its readers. The complete prepared artifact must be refreshed.
-- Changes to the schema invalidate the catalog. Simple lookups on independent tables can
-  survive changes to other tables in a schema consisting only of supported scalar
-  `CREATE TABLE` declarations. More complex DDL, extensions and unrecognized queries use
-  the complete schema fingerprint. The new schema must still load successfully.
+- Changes to the schema invalidate the catalog. For simple scalar tables, simple indexes and
+  `ADD COLUMN`, the compiler reads PostgreSQL's column and index metadata. A simple
+  `SELECT id FROM widget` can survive adding an unrelated column. `SELECT *` depends on
+  every column. Changes to a selected or filtered column, or to a relevant index, invalidate
+  the lookup. Complex DDL, extensions and unrecognized queries use the full schema fingerprint.
+  The new schema must load successfully.
 - Changes to the compiler, engine or configuration invalidate incompatible entries.
 
 Use `project.lastReuse` or the `reuse` field returned by `generateTypedSql()` to inspect
@@ -130,7 +132,17 @@ compiler restores the longest matching checkpoint and applies the remaining file
 It retains up to four checkpoints per schema sequence. Only enable this option if every
 checkpoint can survive a database restart without changing analysis. Temporary tables,
 session-local settings and unlogged data can break this assumption. Images consume additional
-disk space and add work to the initial build.
+disk space and add work to the initial build. Use `cache.schema: 'blocks'` for compressed
+512 KiB blocks shared across checkpoints. Restores reassemble the whole image. A missing
+or damaged block forces an earlier checkpoint or schema replay.
+
+For large cold projects, `cache.workers` accepts 1 (the default), 2, 3, 4 or `'auto'`.
+Each worker has its own database. Automatic selection caps the count at four, available
+parallelism and one worker per 2 GiB of available memory after reserving 1 GiB.
+This is a scheduling estimate. Actual memory use depends on the workload. The compiler
+also limits the count to one per 128 statements. Extra workers can increase memory and database work or slow
+down builds on busy machines. Benchmark this setting with the CPU and memory limits of
+your build environment.
 
 Use a private, trusted cache directory. Its contents can include SQL, schema data and executable
 module text. Checksums detect accidental corruption. Anyone who can write the cache can also
@@ -181,6 +193,77 @@ and Vite plugins and the Turbopack loader accept `{ config, prepared: { file, sh
 The adapter resolves the file relative to the SQL config and verifies it on opening.
 Omit `prepared` to compile live buffers.
 
+### Read a previously verified revision
+
+A coordinator that has already verified an immutable input revision can pass the pack
+digest **and** the expected `configIdentity` to consumers. Get the identity from the CLI
+receipt or `prepared.configIdentity`. Keep both values independently of the file.
+
+```js
+import { openImmutableProject } from 'postgres-typed-sql/reader'
+
+const saved = await openImmutableProject(checkoutRoot, { file, sha256, configIdentity })
+const declarations = saved.declarations(absoluteQueryPath, sourceText)
+```
+
+This entry point loads no configuration or database. It checks the pack digest, identity,
+path and supplied SQL bytes. It cannot discover new files, schema edits or changed dependencies
+in a working tree. Use `openPreparedProject` for independent checkout validation.
+
+### Update a live project
+
+For a deterministic project, an editor or build coordinator can send a complete list of
+changed inputs. Pass normalized absolute paths, including changes to configuration dependencies,
+schema files and projections. Call `update` before reading or generating an updated revision.
+
+```js
+import { openIncrementalProject } from 'postgres-typed-sql/project'
+
+const project = await openIncrementalProject(configPath, { prewarm: true })
+try {
+  await project.generate()
+  // After saving a file, provide every change since the previous update.
+  const next = await project.update({ changed: [absoluteQueryPath], removed: [] })
+  const declarations = next.declarations(absoluteQueryPath, sourceText)
+  const writtenFiles = await project.generate()
+  const revision = await next.archive(archiveDirectory, { appendOnly: true })
+} finally {
+  await project.close()
+}
+```
+
+`update({})` asserts there were no changes. A missing change can leave a stale result.
+With no watcher, `update()` checks the full project. `refresh()` always reopens and checks it.
+`project.watchedFiles` lists tracked configuration inputs. `project.metrics` reports work in
+the active session, including inventory scans, configuration reads, worker requests, database
+queries and analyzed statements. Refreshing replaces that session. `prewarm` starts the
+database and prepares shared projections in advance.
+
+The first successful generation checks the entire output tree. Later calls stage changed
+modules only, assuming the session exclusively owns generated files and destinations.
+Inventory changes trigger full generation. For independent output verification, use
+`project.generate({ check: true })`, `generateTypedSql(config, { check: true })` or
+`npx postgres-typed-sql generate --check`. A stale, missing or modified output fails the
+check without installing or removing generated files. Compiler caches may still be populated.
+A saved output manifest lets a matching build verify the input and output bytes without
+rebuilding the catalog or decoding complete statements.
+
+Each `project.current` is immutable. Old revisions stay readable after edits or closing
+the project. `next.write(file)` exports a complete pack. `next.archive(directory)` stores
+content-addressed records, publishes the root last and returns the revision digest.
+Use `appendOnly: true` only if published objects are guaranteed to remain intact. Otherwise
+the writer checks and repairs existing objects. Keep the root digest with your build records.
+
+```js
+import { openAnalysisSnapshot } from 'postgres-typed-sql/reader'
+
+const saved = await openAnalysisSnapshot(archiveDirectory, revision, checkoutRoot)
+const evidence = (await saved.analysis(absoluteQueryPath)).accessEvidence
+```
+
+The reader verifies the root and loads and checks the requested bucket and statement on
+demand. Keep the archive private. The cache prune command leaves archived revisions alone.
+
 ### Keep a compiler running
 
 For repeated builds on Unix, start the local compiler in a terminal. Choose a short socket
@@ -199,7 +282,16 @@ npx postgres-typed-sql prepare --socket .build/sql.sock --output .build/queries.
 The server serializes requests and reuses the worker, loaded schema and catalog. It refreshes
 the project when tracked configuration inputs change. Stop it with Ctrl+C and restart it
 after updating the package or Node. The client receives a receipt only after the output is
-published successfully.
+published successfully. Concurrent requests already waiting at the start of a scan share
+the result. The server rechecks the destination before returning a cached receipt.
+
+For interactive development, add `--watch --prewarm` to the server command. File events
+are advisory. A request immediately after saving can still receive the preceding revision
+until the event is delivered. Use an explicit change list with `openIncrementalProject` when
+a host knows which files it just saved. Events can be delayed or dropped. A rename may cause a full inventory check,
+watcher errors force a rescan, and the next update after 30 seconds reconciles all inputs.
+Use the default server mode or an independent fresh verification for CI. The same development
+watcher is available through `openIncrementalProject(configPath, { watch: true })`.
 
 ### Optional native implementations
 
@@ -216,7 +308,9 @@ export POSTGRES_TYPED_SQL_READER="$PWD/.build/native/pts_reader.node"
 ```
 
 The reader checks the pack index, verifies source hashes and returns declarations and
-runtime modules in-process. Project and receipt validation stay in JavaScript. Unset
+runtime modules in-process. It can also discover Unix source files and hash large batches
+of SQL files using up to four threads. The host verifies project identity and receipt digests.
+The benefit depends on the filesystem. Unset
 `POSTGRES_TYPED_SQL_READER` to return to the portable reader.
 
 **Native PostgreSQL.** On macOS or Linux, install PostgreSQL 18.3 with its server headers,
@@ -276,7 +370,15 @@ only in a trusted project because the mapper executes configuration code.
 pnpm exec tsrs --project tsconfig.json --runExternalCode
 ```
 
-Omit `prepared` for live editing so unsaved SQL buffers can be analyzed. Paths in mapper options
+Omit `prepared` for live editing so unsaved SQL buffers can be analyzed. To reuse a running
+compiler, set `options.compiler` to `{ "socket": ".build/sql.sock", "output": ".build/queries.pts" }`.
+The mapper requests and checks a pack when opening the project, then uses live analysis
+for unsaved buffers. Choose either `compiler` or `prepared`. Identical concurrent transforms
+share work. Clients supporting cancellation can use `$/cancelRequest`. Setting
+`options.latestOnly` to true reports superseded requests as diagnostics. Cancellation
+suppresses a stale response and lets any database operation already in progress finish.
+
+Paths in mapper options
 are relative to the tsconfig file. For the [tsrs language server](https://github.com/oxc-project/tsrs/blob/main/docs/LSP.md#editor-setup),
 open a trusted workspace that includes the installed mapper in `node_modules`. In a monorepo
 with hoisted dependencies this may mean opening the repository root.

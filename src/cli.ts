@@ -14,12 +14,13 @@ import { generateTypedSql } from './generator.js'
 const usage = `Postgres Typed SQL
 
 Usage:
-  postgres-typed-sql generate [options]
+  postgres-typed-sql generate [--check] [options]
   postgres-typed-sql prune --older-than-days <days> [--config <file>] [--root <directory>]
   postgres-typed-sql prepare --output <file> [--socket <path>] [--config <file>] [--root <directory>]
-  postgres-typed-sql serve --output <file> --socket <path> [--config <file>] [--root <directory>]
+  postgres-typed-sql serve --output <file> --socket <path> [--watch] [--prewarm] [--config <file>] [--root <directory>]
 
 Options:
+  --check                Fail if generated files would change
   --config <file>       JavaScript configuration module
   --root <directory>    Project root
   --schema <file>       Schema SQL file; repeat for ordered files
@@ -27,6 +28,8 @@ Options:
   --extension <name>    Supported PostgreSQL extension; repeat as needed
   --types-output <file> Generated catalog types path
   --output <file>        Prepared artifact path
+  --watch                Track local development changes using filesystem events
+  --prewarm              Start the database before the first request
   --socket <path>       Persistent compiler Unix socket
   --help                Show this help
 `
@@ -66,6 +69,8 @@ async function main(): Promise<void> {
     allowPositionals: false,
     options: {
       config: { type: 'string' },
+      ...(command === 'generate' ? { check: { type: 'boolean' as const } } : {}),
+      ...(command === 'serve' ? { watch: { type: 'boolean' as const }, prewarm: { type: 'boolean' as const } } : {}),
       ...(command === 'prune' ? { 'older-than-days': { type: 'string' as const } } : {}),
       ...(command === 'serve' || command === 'prepare'
         ? { socket: { type: 'string' as const }, output: { type: 'string' as const } }
@@ -106,13 +111,17 @@ async function main(): Promise<void> {
     if (
       typeof output !== 'string' ||
       !output ||
-      Object.keys(parsed.values).some((k) => !['root', 'config', 'output', 'socket'].includes(k))
+      Object.keys(parsed.values).some((k) => !['root', 'config', 'output', 'socket', 'watch', 'prewarm'].includes(k))
     )
       throw new Error(`${command} requires --output and accepts only --socket, --root and --config overrides.`)
     const file = resolve(rootDir, output)
     if (typeof socket === 'string' && socket) {
       const address = resolve(rootDir, socket)
-      if (command === 'serve') return serveProject(address, configPath, file)
+      if (command === 'serve')
+        return serveProject(address, configPath, file, {
+          watch: parsed.values.watch === true,
+          prewarm: parsed.values.prewarm === true,
+        })
       process.stdout.write(JSON.stringify(await requestPreparation(address, configPath, file)) + '\n')
       return
     }
@@ -131,15 +140,23 @@ async function main(): Promise<void> {
     throw new Error('No schema was provided. Configure schema or pass --schema.')
   }
 
-  const result = await generateTypedSql({
-    ...fileConfig,
-    extensions: (parsed.values.extension as PostgresTypedSqlConfig['extensions'] | undefined) ?? fileConfig.extensions,
-    include: parsed.values.include ?? fileConfig.include,
-    rootDir:
-      fileConfig.cache && !parsed.values.root ? resolve(dirname(configPath), fileConfig.rootDir ?? '.') : rootDir,
-    schema,
-    typesOutput: parsed.values['types-output'] ?? fileConfig.typesOutput,
-  })
+  const result = await generateTypedSql(
+    {
+      ...fileConfig,
+      extensions:
+        (parsed.values.extension as PostgresTypedSqlConfig['extensions'] | undefined) ?? fileConfig.extensions,
+      include: parsed.values.include ?? fileConfig.include,
+      rootDir:
+        fileConfig.cache && !parsed.values.root ? resolve(dirname(configPath), fileConfig.rootDir ?? '.') : rootDir,
+      schema,
+      typesOutput: parsed.values['types-output'] ?? fileConfig.typesOutput,
+    },
+    { check: parsed.values.check === true }
+  )
+  if (parsed.values.check) {
+    process.stdout.write(`Verified ${result.statementCount} typed SQL statements.\n`)
+    return
+  }
 
   const removed = result.removedFiles > 0 ? `; removed ${result.removedFiles} stale files` : ''
   process.stdout.write(`Generated ${result.statementCount} typed SQL statements${removed}.\n`)

@@ -1,3 +1,4 @@
+import { schemaFacts } from './schema-facts.js'
 import { isUtf8 } from 'node:buffer'
 import { readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -26,37 +27,9 @@ interface SavedStatement {
   dependencies: [string, string][]
 }
 
-// Closed subset: independent tables of built-in scalars, with no views,
-// user code, custom types, name resolution changes or cross-table constraints.
-// Unrecognized DDL anywhere in the schema disables this optimization.
-function independentTables(schemas: ReadonlyMap<string, string>) {
-  const tables = new Map<string, string>()
-  for (const source of schemas.values()) {
-    if (Buffer.byteLength(source) !== source.length) return
-    for (const sql of source.split(';')) {
-      if (!sql.trim()) continue
-      const create = /^\s*create\s+table\s+(?:public\.)?([a-z_]\w{0,62})\s*\(([^()]+)\)\s*$/iu.exec(sql)
-      if (!create?.[1] || !create[2]) return
-      const name = create[1].toLowerCase()
-      if (tables.has(name)) return
-      const columns = create[2].split(',')
-      if (
-        !columns.every((column) =>
-          /^\s*[a-z_]\w{0,62}\s+(?:smallint|int|int4|integer|bigint|text|boolean|bool|uuid|date)(?:\s+(?:not\s+null|primary\s+key|unique))*\s*$/iu.test(
-            column
-          )
-        )
-      )
-        return
-      tables.set(name, digest(sql))
-    }
-  }
-  return tables
-}
-
 export function statementCache(inputs: Inputs) {
   const { root, directory, compiler, schema, identity, projections } = inputs
-  const tables = inputs.plain ? independentTables(inputs.schemas) : undefined
+  const facts = schemaFacts(inputs)
   const memory = new Map<string, QueryAnalysis>()
   const validation = cacheSlot(directory, identity, identity, 'validated')
   let validated: boolean | undefined
@@ -70,15 +43,7 @@ export function statementCache(inputs: Inputs) {
     await validation.write(Buffer.from('ok'))
   }
   function slot(source: string, sha: string, content: string) {
-    // Only simple lookups can depend on one relation. A new schema must still
-    // successfully load before any matching subset is accepted.
-    const table =
-      tables &&
-      Buffer.byteLength(content) === content.length &&
-      /^\s*select\s+(?:\*|[a-z_]\w*(?:\s*,\s*[a-z_]\w*)*)\s+from\s+(?:public\.)?([a-z_]\w*)(?:\s+where\s+[a-z_]\w*\s*=\s*:[a-z_]\w*)?\s*;?\s*$/iu.exec(
-        content
-      )?.[1]
-    const relation = table && tables?.get(table.toLowerCase())
+    const relation = facts?.fingerprint(content)
     const key = digest(
       JSON.stringify([compiler, relation ? ['table', relation] : ['schema', schema], portablePath(root, source), sha])
     )
@@ -125,7 +90,8 @@ export function statementCache(inputs: Inputs) {
     memory.set(query.source, query)
   }
   return {
-    async lookup(source: string, content: string) {
+    async lookup(source: string, content: string, getSession: () => Promise<QuerySourceAnalyzerContext>) {
+      await facts?.load(getSession)
       return (await valid()) ? read(source, content) : undefined
     },
     async remember(query: QueryAnalysis, content: string) {
@@ -138,6 +104,7 @@ export function statementCache(inputs: Inputs) {
       await markValid()
     },
     async project(paths: readonly string[], getSession: () => Promise<QuerySourceAnalyzerContext>, partial = false) {
+      await facts?.load(getSession)
       const result: QueryAnalysis[] = []
       let reused = 0
       // Overlap publishing one batch with reading and analyzing the next.

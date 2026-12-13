@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdtemp, writeFile, rm, realpath } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -46,6 +47,16 @@ export default defineConfig(${JSON.stringify(settings)})`
   assert.equal(js.compile(source, sql), native.compile(source, sql))
   const receipt = await native.write(join(root, 'queries.pts'))
   process.env.POSTGRES_TYPED_SQL_READER = reader
+  const { openImmutableProject } = await import(pathToFileURL(require.resolve('postgres-typed-sql/reader')).href)
+  const immutable = await openImmutableProject(root, { ...receipt, configIdentity: native.configIdentity })
+  assert.equal(immutable.compile(source, sql), native.compile(source, sql))
+  const binding = require(reader)
+  assert.deepEqual(binding.inventory([root], ['node_modules', 'built']).sort(), [
+    join(root, 'second.typed.sql'),
+    source,
+  ])
+  const hash = createHash('sha256').update(sql).digest('hex')
+  assert.deepEqual(await binding.hashSources(Array(257).fill(source)), Array(257).fill(hash))
   const loaded = await openPreparedProject(config, receipt)
   assert.equal(loaded.compile(source, sql), js.compile(source, sql))
   assert.equal(loaded.declarations(source, sql), js.declarations(source, sql))

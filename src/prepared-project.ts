@@ -1,9 +1,8 @@
-import { isUtf8 } from 'node:buffer'
+import { storedModules, storedDeclarations } from './analysis-index.js'
 import { readFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
-import { isAbsolute, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import { digest, portablePath, publish, type CacheSlot } from './artifact-io.js'
-import { verifyInBatches } from './verify-inputs.js'
+import { nativeReader, sourceHashes, inventoryAt, type ScanBoundary, type Reader } from './project-files.js'
 import type { ProjectAnalysis, PreparedProject, PreparedFile, QueryAnalysis } from './project-facts.js'
 import type { QueryProject } from './query-project.js'
 
@@ -16,33 +15,24 @@ interface Header {
 
 export type PreparedSnapshot = ReturnType<typeof decode>
 
-export async function createPrepared(analysis: ProjectAnalysis, slot: CacheSlot): Promise<PreparedSnapshot> {
+export async function createPrepared(
+  analysis: Pick<ProjectAnalysis, 'configIdentity' | 'rootDir' | 'statements'>,
+  slot?: CacheSlot
+): Promise<PreparedSnapshot> {
   const chunks: Buffer[] = []
   const files = analysis.statements.map((s) => appendEntry(analysis.rootDir, s, chunks))
   const header: Header = { version: 2, configIdentity: analysis.configIdentity, files }
   const bytes = Buffer.concat([Buffer.from(JSON.stringify(header) + '\n'), ...chunks])
   const snapshot = decode(bytes, analysis.configIdentity, analysis.rootDir)
-  await slot.write(bytes)
+  await slot?.write(bytes)
   return snapshot
 }
 
-interface Reader {
-  paths(): string[]
-  verify(index: number, content: Uint8Array): void
-  read(index: number, content: string, declarations: boolean): string
-}
-
-function openReader(bytes: Buffer, identity: string): Reader {
-  const addon = process.env.POSTGRES_TYPED_SQL_READER
-  if (addon) {
-    if (!isAbsolute(addon) || !addon.endsWith('.node'))
-      throw new Error('POSTGRES_TYPED_SQL_READER requires an absolute .node path.')
-    const binding: { Reader: new (bytes: Buffer, identity: string) => Reader } = createRequire(import.meta.url)(addon)
-    return new binding.Reader(bytes, identity)
-  }
+function openReader(bytes: Buffer, identity: string, header: Header): Reader {
+  const binding = nativeReader()
+  if (binding) return new binding.Reader(bytes, identity)
   const end = bytes.indexOf(10)
   if (end < 0) throw new Error('Invalid prepared SQL header.')
-  const header: Header = JSON.parse(bytes.toString('utf8', 0, end))
   if (header.version !== 2 || header.configIdentity !== identity || !Array.isArray(header.files))
     throw new Error('Prepared SQL project identity changed.')
   const entries = [] as { hash: string; start: number; middle: number; end: number }[]
@@ -80,7 +70,10 @@ function openReader(bytes: Buffer, identity: string): Reader {
 }
 
 function decode(bytes: Buffer, identity: string, root: string) {
-  const reader = openReader(bytes, identity)
+  const end = bytes.indexOf(10)
+  if (end < 0) throw new Error('Invalid prepared SQL header.')
+  const header: Header = JSON.parse(bytes.toString('utf8', 0, end))
+  const reader = openReader(bytes, identity, header)
   const entries = new Map<string, number>()
   for (const [index, path] of reader.paths().entries()) {
     const source = resolve(root, path)
@@ -109,7 +102,15 @@ function decode(bytes: Buffer, identity: string, root: string) {
       return { file: path, sha256 }
     },
   })
-  return { prepared, bytes, lookup: (source: string, content: Uint8Array) => reader.verify(indexOf(source), content) }
+  return {
+    prepared,
+    bytes,
+    header,
+    matches: (source: string, hash: string) => {
+      const index = entries.get(source)
+      return index !== undefined && header.files[index]?.[1] === hash
+    },
+  }
 }
 
 export async function readPrepared(project: QueryProject, options: PreparedFile): Promise<PreparedProject> {
@@ -120,25 +121,24 @@ export async function readPrepared(project: QueryProject, options: PreparedFile)
 
 async function validatePrepared(project: QueryProject, bytes: Buffer) {
   const snapshot = decode(bytes, project.configIdentity, project.rootDir)
-  const { prepared, lookup } = snapshot
-  const verifyInventory = async () => {
-    if (JSON.stringify((await project.sources()).toSorted()) !== JSON.stringify(prepared.sources.toSorted()))
+  const { prepared, matches } = snapshot
+  const expected = JSON.stringify(prepared.sources.toSorted())
+  const verifyInventory = async (phase: ScanBoundary) => {
+    if (JSON.stringify((await inventoryAt(project, phase)).toSorted()) !== expected)
       throw new Error('Prepared SQL inventory changed.')
   }
-  await verifyInventory()
-  await verifyInBatches(prepared.sources, async (path) => {
-    const original = await readFile(path)
-    if (!isUtf8(original)) throw new Error(`Invalid UTF-8 SQL input: ${path}`)
-    lookup(path, original)
-  })
-  await verifyInventory()
+  await verifyInventory('start')
+  const hashes = await sourceHashes(prepared.sources)
+  for (const path of prepared.sources)
+    if (!matches(path, hashes.get(path) ?? '')) throw new Error('Prepared SQL source does not match: ' + path)
+  await verifyInventory('end')
   return snapshot
 }
 
 function appendEntry(root: string, s: QueryAnalysis, chunks: Buffer[]): Entry {
-  if (!s.declarationText) throw new Error('SQL analysis has no declarations.')
-  const runtime = Buffer.from(s.moduleText)
-  const types = Buffer.from(s.declarationText)
+  const runtime = storedModules.get(s) ?? Buffer.from(s.moduleText)
+  const types = storedDeclarations.get(s) ?? (s.declarationText && Buffer.from(s.declarationText))
+  if (!types) throw new Error('SQL analysis has no declarations.')
   chunks.push(runtime, types)
   return [portablePath(root, s.source), s.sourceSha256, runtime.length, types.length]
 }
@@ -158,26 +158,19 @@ export async function refreshPrepared(
     return
   }
   const { bytes } = existing
-  const paths = await project.sources()
+  const paths = await inventoryAt(project, 'start')
   const changed = new Set<string>()
-  await verifyInBatches(paths, async (path) => {
-    const original = await readFile(path)
-    if (!isUtf8(original)) throw new Error('Invalid UTF-8 SQL input: ' + path)
-    try {
-      existing.lookup(path, original)
-    } catch {
-      changed.add(path)
-    }
-  })
+  const hashes = await sourceHashes(paths)
+  for (const path of paths) if (!existing.matches(path, hashes.get(path) ?? '')) changed.add(path)
   if (!changed.size && paths.length === existing.prepared.sources.length) {
-    if (JSON.stringify(paths) !== JSON.stringify(await project.sources()))
+    if (JSON.stringify(paths) !== JSON.stringify(await inventoryAt(project, 'end')))
       throw new Error('Prepared SQL inventory changed.')
     return { snapshot: existing, misses: 0 }
   }
   const delta = changed.size ? await analyze(paths.filter((path) => changed.has(path))) : { statements: [], reused: 0 }
   const replacements = new Map(delta.statements.map((s) => [s.source, s]))
   const end = bytes.indexOf(10)
-  const header: Header = JSON.parse(bytes.toString('utf8', 0, end))
+  const header = { ...existing.header }
   const original = new Map<string, { entry: Entry; bytes: Buffer }>()
   let offset = end + 1
   for (const entry of header.files) {
@@ -198,4 +191,22 @@ export async function refreshPrepared(
   const snapshot = await validatePrepared(project, packed)
   await slot.write(packed)
   return { snapshot, misses: changed.size - delta.reused }
+}
+
+/**
+ * A build coordinator has already admitted this exact immutable revision.
+ * Require its expected identity and digest independently of the payload.
+ * This deliberately does not claim the working tree still matches.
+ */
+export async function openImmutableProject(
+  rootDir: string,
+  receipt: PreparedFile & { readonly configIdentity: string }
+): Promise<PreparedProject> {
+  const { file, configIdentity, sha256 } = receipt
+  if (!/^[a-f0-9]{64}$/u.test(configIdentity))
+    throw new Error('An immutable SQL project requires the expected config identity.')
+  const root = resolve(rootDir)
+  const bytes = await readFile(file)
+  if (digest(bytes) !== sha256) throw new Error('Prepared SQL artifact digest mismatch.')
+  return decode(bytes, configIdentity, root).prepared
 }
