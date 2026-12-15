@@ -1,9 +1,9 @@
-import type { Client } from 'pg'
+import { types, type Client } from 'pg'
 import { indexState, requireIndex, stamp } from './catalog.js'
 import { quote, withClient, type Scratch } from './database.js'
 import { verifyProbes, type Probe } from './probes.js'
 import { flow } from './flow.js'
-import type { History, Step } from './history.js'
+import type { History, Step, Source } from './history.js'
 import { MigrationError, reason, requireThat } from './io.js'
 import { currentTarget, initialize, lock, prefix, record, transaction, type Attempt } from './ledger.js'
 
@@ -24,8 +24,13 @@ export interface VerifiedPlan {
   readonly proof: Proof
   readonly digest: string
   readonly queries: readonly Probe[]
-  readonly starts: readonly { position: number; release: string; writers: readonly string[] }[]
-  readonly checks: readonly { file: string; sql: string }[]
+  readonly starts: readonly {
+    position: number
+    release: string
+    writers: readonly string[]
+    checks: readonly Source[]
+  }[]
+  readonly checks: readonly Source[]
 }
 
 type Checkpoint = (client: Client, step: Step) => Promise<void>
@@ -34,23 +39,56 @@ type Mode =
   | { kind: 'qualify' }
   | { kind: 'status' | 'apply'; plan: VerifiedPlan; target: string }
 
-export async function assertions(client: Client, checks: VerifiedPlan['checks']) {
-  if (!checks.length) return
-  await transaction(client, async () => {
-    await client.query('SET TRANSACTION READ ONLY')
-    for (const { file, sql } of checks) {
-      const command = { text: sql, rowMode: 'array' as const, queryMode: 'extended' }
-      const result = await client.query(command)
-      requireThat(
-        result.rowCount === 1 && result.fields.length === 1 && result.rows[0]?.[0] === true,
-        'ASSERTION_FAILED',
-        file + ' must return one row with one true boolean.'
-      )
-    }
-  })
+async function checkReadOnly(client: Client, checks: readonly Source[]) {
+  await client.query('SET LOCAL transaction_read_only = on')
+  for (const { file, sql } of checks) {
+    const command = { text: sql, rowMode: 'array' as const, queryMode: 'extended' }
+    const result = await client.query(command)
+    requireThat(
+      result.rowCount === 1 &&
+        result.fields.length === 1 &&
+        result.fields[0]?.dataTypeID === types.builtins.BOOL &&
+        result.rows[0]?.[0] === true,
+      'ASSERTION_FAILED',
+      file + ' must return one row with one true boolean.'
+    )
+  }
 }
 
-async function executeAtomic(client: Client, step: Step, release: string, expected?: Boundary, inspect = false) {
+export async function assertions(client: Client, checks: readonly Source[]) {
+  if (checks.length) await transaction(client, () => checkReadOnly(client, checks))
+}
+
+// The consumers explicitly retained by the builder must keep working from
+// their supported position onwards. The new app starts at the final step.
+function checksAt(plan: VerifiedPlan, position: number) {
+  const checks = new Map<string, Source>()
+  for (const start of plan.starts)
+    if (start.position <= position) for (const check of start.checks) checks.set(check.sql, check)
+  if (position === plan.history.steps.length) for (const check of plan.checks) checks.set(check.sql, check)
+  return [...checks.values()]
+}
+
+interface Execution {
+  readonly release: string
+  readonly expected?: Boundary
+  readonly inspect: boolean
+  readonly attempt?: Attempt
+  readonly plan?: VerifiedPlan
+}
+
+// Last operation in the write transaction. PostgreSQL sees our uncommitted
+// changes, including deferred triggers, but forbids writes by the checks.
+// A refusal rolls back this transaction, including the ledger update.
+async function beforeCommit(client: Client, plan: VerifiedPlan | undefined, position: number) {
+  if (!plan) return
+  const checks = checksAt(plan, position)
+  if (!checks.length) return
+  await client.query('SET CONSTRAINTS ALL IMMEDIATE')
+  await checkReadOnly(client, checks)
+}
+
+async function executeAtomic(client: Client, step: Step, { release, expected, inspect, plan }: Execution) {
   return transaction(client, async () => {
     await client.query(step.sql)
     await client.query('SET LOCAL search_path TO public')
@@ -61,18 +99,12 @@ async function executeAtomic(client: Client, step: Step, release: string, expect
       step.file + ' produced a different catalog. Transaction rolled back.'
     )
     await record(client, step, release)
+    await beforeCommit(client, plan, step.position)
     return { key: step.key, catalog }
   })
 }
 
-async function executeIndex(
-  client: Client,
-  step: Step,
-  release: string,
-  attempt?: Attempt,
-  expected?: Boundary,
-  inspect = false
-) {
+async function executeIndex(client: Client, step: Step, { release, expected, inspect, attempt, plan }: Execution) {
   const op = step.execution
   requireThat(op.kind === 'concurrent-index', 'INDEX_SHAPE', 'Expected an index')
   const state = flow('ConcurrentIndex', 'observed', {
@@ -121,6 +153,7 @@ async function executeIndex(
       ])
       requireThat(cleared.rowCount === 1, 'ATTEMPT_CONFLICT', 'Index attempt changed.')
       await record(client, step, release)
+      await beforeCommit(client, plan, step.position)
       return { key: step.key, catalog, index }
     })
     state.go('commit')
@@ -131,14 +164,7 @@ async function executeIndex(
   }
 }
 
-async function executeBackfill(
-  client: Client,
-  step: Step,
-  release: string,
-  attempt?: Attempt,
-  expected?: Boundary,
-  inspect = false
-) {
+async function executeBackfill(client: Client, step: Step, { release, expected, inspect, attempt, plan }: Execution) {
   const op = step.execution
   requireThat(op.kind === 'backfill-default', 'BACKFILL_SHAPE', 'Expected a default backfill.')
   const state = flow('Backfill', 'new', {
@@ -163,7 +189,10 @@ async function executeBackfill(
           rows: [progress],
         } = await client.query('SELECT batch FROM _pts_migrate.attempt WHERE step_key=$1', [step.key])
         requireThat(progress, 'ATTEMPT_CONFLICT', 'Batch ownership changed.')
-        if (progress.batch > 0) return
+        if (progress.batch > 0) {
+          await beforeCommit(client, plan, step.position - 1)
+          return
+        }
         const remaining = await client.query(
           `SELECT 1 FROM ${quote(op.schema)}.${quote(op.table)} WHERE ${quote(op.column)} IS NULL LIMIT 1`
         )
@@ -176,6 +205,7 @@ async function executeBackfill(
         )
         await client.query('DELETE FROM _pts_migrate.attempt WHERE step_key=$1', [step.key])
         await record(client, step, release)
+        await beforeCommit(client, plan, step.position)
         return { key: step.key, catalog }
       })
       if (boundary) {
@@ -250,6 +280,7 @@ async function run(client: Client, history: History, mode: Mode) {
         `Observed structure differs from qualified position ${before.count}. Inspect the target before retrying.`
       )
     }
+    if (qualified && next) await assertions(client, checksAt(qualified, before.count))
     if (mode.kind === 'status' && next) {
       state.go('missing')
       return {
@@ -279,27 +310,19 @@ async function run(client: Client, history: History, mode: Mode) {
       state.go('apply')
       const expected = qualified?.proof.boundaries[step.position - 1]
       requireThat(!qualified || expected?.key === step.key, 'UNQUALIFIED_STEP', 'No matching evidence for ' + step.file)
-      const release = qualified?.digest ?? history.digest
+      const execution = {
+        release: qualified?.digest ?? history.digest,
+        expected,
+        inspect: inspecting,
+        attempt: step === next ? before.attempt : undefined,
+        plan: qualified,
+      }
       const boundary =
         step.execution.kind === 'transaction'
-          ? await executeAtomic(client, step, release, expected, inspecting)
+          ? await executeAtomic(client, step, execution)
           : step.execution.kind === 'concurrent-index'
-            ? await executeIndex(
-                client,
-                step,
-                release,
-                step === next ? before.attempt : undefined,
-                expected,
-                inspecting
-              )
-            : await executeBackfill(
-                client,
-                step,
-                release,
-                step === next ? before.attempt : undefined,
-                expected,
-                inspecting
-              )
+            ? await executeIndex(client, step, execution)
+            : await executeBackfill(client, step, execution)
       state.go('committed')
       boundaries.push(boundary)
       if (mode.kind === 'preview') await mode.checkpoint?.(client, step)
@@ -320,7 +343,7 @@ async function run(client: Client, history: History, mode: Mode) {
         'Final catalog did not match.'
       )
       await verifyProbes(client, qualified.queries)
-      await assertions(client, qualified.checks)
+      await assertions(client, checksAt(qualified, after.count))
     }
     state.go('verified')
     return {

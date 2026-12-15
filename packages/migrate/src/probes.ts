@@ -1,4 +1,4 @@
-import type { Client } from 'pg'
+import { Query, type Client, type FieldDef } from 'pg'
 import { checkWriters } from './effects.js'
 import type { Source } from './history.js'
 import { identity, MigrationError, reason, requireThat } from './io.js'
@@ -7,15 +7,35 @@ export interface Probe extends Source {
   readonly signature: string
 }
 
-/** Prepare the actual program text. Use the native protocol to reject
- * trailing statements even when the query contains semicolons in literals. */
+// Ask PostgreSQL to Parse and Describe the statement, without Bind or
+// Execute. A SELECT * rename preserves the type list but changes the names
+// returned by the driver. Object IDs vary across otherwise identical databases.
+function describe(client: Client, name: string, text: string) {
+  return new Promise<FieldDef[]>((resolve, reject) => {
+    const request = new Query('')
+    request.submit = (connection) => {
+      connection.parse({ name, text, types: [] }, true)
+      connection.describe({ type: 'S', name }, true)
+      connection.sync()
+    }
+    request.on('end', (result) => resolve(result.fields))
+    request.on('error', reject)
+    client.query(request)
+  })
+}
+
 export async function probe(client: Client, queries: readonly Source[]): Promise<Probe[]> {
   if (!queries.length) return []
   const prepared: Probe[] = []
+  const descriptions = new Map<string, [string, number][]>()
   for (const [i, { file, sql }] of queries.entries()) {
+    const name = 'pts_probe_' + i
     try {
-      const command = { text: 'PREPARE pts_probe_' + i + ' AS ' + sql, queryMode: 'extended' }
-      await client.query(command)
+      const fields = await describe(client, name, sql)
+      descriptions.set(
+        name,
+        fields.map((field) => [field.name, field.dataTypeModifier])
+      )
     } catch (error) {
       throw new MigrationError('NATIVE_QUERY', file + ' failed native preparation — ' + reason(error), error)
     }
@@ -23,7 +43,12 @@ export async function probe(client: Client, queries: readonly Source[]): Promise
   const signatures = await client.query(
     `SELECT name,parameter_types::text,result_types::text FROM pg_catalog.pg_prepared_statements WHERE name LIKE 'pts_probe_%'`
   )
-  const found = new Map(signatures.rows.map((row) => [row.name, identity([row.parameter_types, row.result_types])]))
+  const found = new Map(
+    signatures.rows.map((row) => [
+      row.name,
+      identity([row.parameter_types, row.result_types, descriptions.get(row.name)]),
+    ])
+  )
   await client.query('DEALLOCATE ALL')
   for (const [i, query] of queries.entries()) {
     const signature = found.get('pts_probe_' + i)
@@ -40,7 +65,7 @@ export async function verifyProbes(client: Client, queries: readonly Probe[]) {
     requireThat(
       observed[i]?.signature === query.signature,
       'CHANGED_RESULT',
-      query.file + ' changed its native parameter or result types.'
+      query.file + ' changed its native parameters, result names, types or modifiers.'
     )
 }
 

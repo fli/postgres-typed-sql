@@ -5,6 +5,7 @@ import test from 'node:test'
 import { startCluster, withClient } from '../src/database.js'
 import { hash } from '../src/io.js'
 import { inspectTarget } from '../src/ledger.js'
+import { probe, verifyProbes } from '../src/probes.js'
 import { withPreview } from '../src/preview.js'
 import { activate, apply, qualify, type Serving, type Controller } from '../src/release.js'
 import { failure, fixture } from './fixtures.js'
@@ -137,4 +138,55 @@ test('recompile retired typed consumers and preserve non-null guarantees through
   await withPreview(root, async () => {})
   commit('remove query safely')
   await qualify(root, { application: hash('new'), from: [previous] })
+})
+
+test('native query descriptions preserve column labels and modifiers without executing the supplied programs', async (t) => {
+  const cluster = await startCluster()
+  t.after(() => cluster.close())
+  const { url } = await cluster.database()
+  await withClient(url, async (client) => {
+    await client.query('CREATE TABLE tags(id integer, label varchar(20));')
+    const programs = await probe(client, [
+      { file: 'raw reader', sql: 'SELECT * FROM tags WHERE id=$1' },
+      { file: 'raw write', sql: "INSERT INTO tags VALUES(10,'new') RETURNING *" },
+    ])
+    await verifyProbes(client, programs)
+    assert.equal((await client.query('SELECT * FROM tags')).rowCount, 0)
+    await client.query('ALTER TABLE tags RENAME label TO name')
+    await assert.rejects(verifyProbes(client, programs), failure('CHANGED_RESULT'))
+    await client.query('ALTER TABLE tags RENAME name TO label; ALTER TABLE tags ALTER label TYPE varchar(12)')
+    await assert.rejects(verifyProbes(client, programs), failure('CHANGED_RESULT'))
+    await assert.rejects(
+      probe(client, [{ file: 'extra', sql: 'SELECT 1; INSERT INTO tags VALUES(3)' }]),
+      failure('NATIVE_QUERY')
+    )
+    await assert.rejects(probe(client, [{ file: 'ddl', sql: 'DROP TABLE tags' }]), failure('NATIVE_QUERY'))
+    assert.equal((await client.query('SELECT * FROM tags')).rowCount, 0)
+  })
+})
+
+test('native writer admission checks positional values, CTEs, explicit DEFAULT and MERGE inserts', async (t) => {
+  const cluster = await startCluster()
+  t.after(() => cluster.close())
+  const { url } = await cluster.database()
+  await withClient(url, async (client) => {
+    await client.query(
+      'CREATE TABLE tags(old int,id integer, label text); ALTER TABLE tags DROP old; ALTER TABLE tags ADD CONSTRAINT filled CHECK(label IS NOT NULL) NOT VALID'
+    )
+    const checks = [
+      'INSERT INTO tags VALUES($1)',
+      'INSERT INTO tags(label,id) VALUES(DEFAULT,1)',
+      "INSERT INTO tags VALUES(1,'a'),(2,DEFAULT)",
+      'WITH inserted AS (INSERT INTO tags(id) VALUES(1) RETURNING *) SELECT * FROM inserted',
+      'MERGE INTO tags USING (SELECT 2 AS id) AS incoming ON tags.id=incoming.id WHEN NOT MATCHED THEN INSERT (id) VALUES(incoming.id)',
+    ]
+    for (const sql of checks) await assert.rejects(probe(client, [{ file: 'writer', sql }]), failure('MISSING_WRITE'))
+    await probe(client, [{ file: 'complete', sql: 'INSERT INTO tags VALUES($1,$2)' }])
+    await client.query("ALTER TABLE tags ALTER label SET DEFAULT 'ready'")
+    await probe(
+      client,
+      checks.map((sql, i) => ({ file: 'writer ' + i, sql }))
+    )
+    assert.equal((await client.query('SELECT * FROM tags')).rowCount, 0)
+  })
 })

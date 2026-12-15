@@ -284,3 +284,49 @@ test('a lost backend at COMMIT requires fresh ledger observation before retrying
   assert.deepEqual((await apply(input)).applied, [])
   assert.deepEqual(await withClient(url, async (c) => (await c.query('SELECT id FROM work')).rows), [{ id: 21 }])
 })
+
+test('live data checks see each pending write and can still roll back its completion', async (t) => {
+  const { root, write, git, commit } = await fixture(t)
+  const cluster = await startCluster()
+  t.after(() => cluster.close())
+  const { url } = await cluster.database()
+  const target = (await inspectTarget(url)).key
+  await write('db/migrations/000001_tags.sql', 'CREATE TABLE tags(price integer);')
+  await write(
+    'db/checks/retained.sql',
+    "SELECT current_setting('transaction_read_only')='on' AND NOT EXISTS(SELECT FROM tags WHERE price>10)"
+  )
+  await withPreview(root, async () => {})
+  commit('worker requires the price cap')
+  const prior = await qualify(root, { application: hash('prior') })
+  await apply({ url, target, artifact: prior })
+  git('rm', '-q', 'db/checks/retained.sql')
+  await write('db/migrations/000002_adjust.sql', 'UPDATE tags SET price=price+2;')
+  await write('db/migrations/000003_finish.sql', 'UPDATE tags SET price=price-1;')
+  await write(
+    'db/checks/current.sql',
+    "SELECT current_setting('transaction_read_only')='on' AND NOT EXISTS(SELECT FROM tags WHERE price=5)"
+  )
+  await withPreview(root, async () => {})
+  commit('two steps and a new assertion')
+  const artifact = await qualify(root, { application: hash('next'), from: [prior] })
+  const input = { url, target, artifact }
+  const inspect = () =>
+    withClient(
+      url,
+      async (c) =>
+        (await c.query('SELECT price, (SELECT max(position) FROM _pts_migrate.applied) AS step FROM tags')).rows
+    )
+  await withClient(url, (c) => c.query('INSERT INTO tags VALUES(9)'))
+  // The final value would be 10. The old worker can still see 11 between files.
+  await assert.rejects(apply(input), /retained\.sql/u)
+  assert.deepEqual(await inspect(), [{ price: 9, step: 1 }])
+  await withClient(url, (c) => c.query('UPDATE tags SET price=4'))
+  await assert.rejects(apply(input), /current\.sql/u)
+  assert.deepEqual(await inspect(), [{ price: 6, step: 2 }])
+  await withClient(url, (c) => c.query('UPDATE tags SET price=7'))
+  assert.deepEqual((await apply(input)).applied, ['000003_finish.sql'])
+  assert.deepEqual(await inspect(), [{ price: 6, step: 3 }])
+  await withClient(url, (c) => c.query('UPDATE tags SET price=22'))
+  await assert.rejects(status(input), /retained\.sql/u)
+})

@@ -34,7 +34,7 @@ interface Payload {
   contracts?: Contracts
   queries: Probe[]
   proof: Proof
-  starts: { position: number; release: string; writers: string[] }[]
+  starts: { position: number; release: string; writers: string[]; checks: Source[] }[]
 }
 
 export interface Qualification extends ProjectOptions {
@@ -98,7 +98,19 @@ async function open(artifact: Artifact, requireProducer = true) {
     'ARTIFACT_PROOF',
     'Missing or invalid migration proof.'
   )
-  for (const source of data.checks) {
+  for (const start of data.starts) {
+    requireThat(
+      Number.isSafeInteger(start.position) &&
+        start.position >= 0 &&
+        start.position <= current.steps.length &&
+        digestPattern.test(start.release) &&
+        start.writers.includes(start.release) &&
+        Array.isArray(start.checks),
+      'ARTIFACT_PROOF',
+      'Invalid retained release.'
+    )
+  }
+  for (const source of [...data.checks, ...data.starts.flatMap((start) => start.checks)]) {
     const nodes = await statements(source)
     requireThat(
       nodes.length === 1 && nodes[0] && 'SelectStmt' in nodes[0],
@@ -184,7 +196,7 @@ async function rehearse(
         ...data.starts.filter((start) => start.position === position).flatMap((s) => s.writers),
       ]),
     ].sort()
-    return { position, release: plan.digest, writers }
+    return { position, release: plan.digest, writers, checks: data.checks }
   } finally {
     await database.dispose()
   }
@@ -279,7 +291,7 @@ export async function describeRelease(artifact: Artifact) {
     history: plan.history.digest,
     revision: data.revision,
     schema: data.schema,
-    starts: data.starts,
+    starts: data.starts.map(({ position, release, writers }) => ({ position, release, writers })),
   }
 }
 

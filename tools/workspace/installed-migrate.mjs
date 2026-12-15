@@ -54,6 +54,11 @@ const observed = await trace('migrate', [compiler, archive], async () => {
   await writeFile(join(app, file), sql)
   const lookup = run(['new', 'lookup'])
   await writeFile(join(app, lookup.file), 'CREATE INDEX CONCURRENTLY tags_position ON tags(position);')
+  await mkdir(join(app, 'db/checks'))
+  await writeFile(
+    join(app, 'db/checks/legacy.sql'),
+    "SELECT current_setting('transaction_read_only')='on' AND NOT EXISTS(SELECT FROM tags WHERE position=100)"
+  )
   const source = join(app, 'read.typed.sql')
   const query = 'SELECT position FROM tags WHERE id=:id'
   await writeFile(source, query)
@@ -200,6 +205,29 @@ const observed = await trace('migrate', [compiler, archive], async () => {
     }
     assert.deepEqual(await api.activate(input, 1, controller), selected)
     assert.deepEqual(await controller.serving(), selected)
+    // The retired file still protects a live, retained worker. Its real
+    // rows differ from the clean database used for qualification.
+    git('rm', '-q', 'db/checks/legacy.sql')
+    const change = run(['new', 'adjust'])
+    await writeFile(join(app, change.file), 'UPDATE tags SET position=position+1')
+    git('add', '.')
+    git('commit', '-qm', 'adjust prices')
+    const adjusted = await api.qualify(app, { application, from: [next] })
+    const writer = new Client({ connectionString: url })
+    await writer.connect()
+    try {
+      await writer.query('UPDATE tags SET position=99 WHERE id=1')
+      await assert.rejects(api.apply({ ...input, artifact: adjusted }), (error) => error.code === 'ASSERTION_FAILED')
+      const state = await writer.query(
+        'SELECT position,(SELECT max(position) FROM _pts_migrate.applied) AS step FROM tags WHERE id=1'
+      )
+      assert.deepEqual(state.rows, [{ position: 99, step: 4 }])
+      await writer.query('UPDATE tags SET position=42 WHERE id=1')
+      assert.deepEqual((await api.apply({ ...input, artifact: adjusted })).applied, ['000005_adjust.sql'])
+      assert.deepEqual((await writer.query('SELECT position FROM tags WHERE id=1')).rows, [{ position: 43 }])
+    } finally {
+      await writer.end()
+    }
   } finally {
     await db.close()
   }
@@ -215,6 +243,7 @@ for (const expected of [
   'ConcurrentIndex.checking.commit.recorded',
   'Target.verifying.verified.complete',
   'Target.observing.stop.held',
+  'Target.executing.stop.held',
   'Submission.reconciling.confirmed.accepted',
   'Submission.reconciling.duplicate.accepted',
   'Backfill.working.batch.ready',
