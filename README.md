@@ -24,6 +24,10 @@ pnpm test:all
 
 For focused changes, run `pnpm typecheck`, `pnpm lint`, or `pnpm --filter postgres-typed-sql test:build` followed by `pnpm --filter postgres-typed-sql test`. After `pnpm build`, `pnpm --filter @postgres-typed-sql/migrate test:build` and `pnpm --filter @postgres-typed-sql/migrate test` run the focused migration suite on isolated clusters. See [compiler benchmarks](docs/compiler-benchmarks.md) for performance work.
 
+## Pull requests and main
+
+The [scope selector](tools/workspace/ci-scope.mjs) compares a PR merge candidate with its recorded first parent. Documentation-only edits get formatting and repository checks. Changes confined to the private migration package get `pnpm test:migrate`, including the native PostgreSQL and Git tests. The compiler, shared build inputs, an unavailable comparison, and every main push get `pnpm test:all`. Only the full path produces the package and the Node 20 compatibility result. The manual publication job accepts a successful main push for exactly the requested commit.
+
 ## Packaging
 
 `pnpm pack:check` creates a compiler tarball under `artifacts/npm-pack/postgres-typed-sql` and installs it in a temporary directory. `pnpm pack:check:direct` reuses that archive. `pnpm pack:check:migrate` installs it with the private migration tarball, type-checks an external consumer, and exercises both packages against Git and native PostgreSQL. [Runtime diagrams](docs/runtime-evidence.md) come from the installed code. CI binds it to the tested commit through [the package receipt](tools/release/package-receipt.mjs) and uses the same bytes for Node compatibility and publication. The manual release workflow checks the registry before and after a publish attempt. It holds a conflicting version and accepts an exact existing digest on retry. To test the optional native paths with PostgreSQL 18 development files and Rust installed, run

@@ -10,6 +10,8 @@ permissions:
 
 jobs:
   validate:
+    outputs:
+      scope: ${{ steps.scope.outputs.scope }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     services:
@@ -29,13 +31,22 @@ jobs:
       POSTGRES_TYPED_SQL_TEST_URL: postgres://postgres:postgres@localhost:5432/typed_sql_test
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: pnpm
+      - id: scope
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node tools/workspace/ci-scope.mjs >> "$GITHUB_OUTPUT"
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      - if: steps.scope.outputs.scope == 'docs'
+        run: pnpm scan:independence && pnpm format:check
       - name: Install the PostgreSQL 18 tools for disposable clusters
+        if: steps.scope.outputs.scope != 'docs'
         run: |
           if [[ ! -x /usr/lib/postgresql/18/bin/initdb ]]; then
             sudo apt-get update
@@ -46,8 +57,10 @@ jobs:
           fi
           echo 'PTS_PG_BIN=/usr/lib/postgresql/18/bin' >> "$GITHUB_ENV"
       - id: engine
+        if: steps.scope.outputs.scope != 'docs'
         run: sh packages/engine-build/scripts/prepare-engine.sh --print-identity | sed -n '1p' >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
+        if: steps.scope.outputs.scope != 'docs'
         with:
           key: engine-v1-${{ steps.engine.outputs.key }}-${{ hashFiles('packages/engine-build/scripts/**', 'packages/engine-build/patches/**') }}
           path: |
@@ -56,15 +69,22 @@ jobs:
             packages/engine-build/source/pglite/postgres-pglite/COPYRIGHT
             packages/engine-build/source/pglite/postgres-pglite/dist/extensions/other/postgres_typed_sql_analyzer.tar.gz
             packages/engine-build/source/pglite/packages/pglite/dist
-      - run: pnpm --filter @postgres-typed-sql/engine-build verify || pnpm build:engine
-      - run: pnpm test:all
+      - if: steps.scope.outputs.scope != 'docs'
+        run: pnpm --filter @postgres-typed-sql/engine-build verify || pnpm build:engine
+      - if: steps.scope.outputs.scope == 'migrate'
+        run: pnpm test:migrate
+      - if: steps.scope.outputs.scope == 'full'
+        run: pnpm test:all
       - uses: actions/upload-artifact@v4
+        if: steps.scope.outputs.scope == 'full'
         with:
           name: observed-lifecycles
           path: artifacts/lifecycles
           if-no-files-found: error
-      - run: node tools/release/package-receipt.mjs create artifacts/npm-pack/postgres-typed-sql "$GITHUB_SHA"
+      - if: steps.scope.outputs.scope == 'full'
+        run: node tools/release/package-receipt.mjs create artifacts/npm-pack/postgres-typed-sql "$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
+        if: steps.scope.outputs.scope == 'full'
         with:
           name: npm-package
           path: |
@@ -74,6 +94,7 @@ jobs:
 
   node-20-compatibility:
     needs: validate
+    if: needs.validate.outputs.scope == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
