@@ -53,7 +53,7 @@ const help = `pts-migrate <command> [--root project] [--json]
   apply  <archive> --sha256 digest --target key
 
 Only apply and adopt mutate a shared database. Capture and prepare never publish a Git ref.
-A pending status exits with 2. A refused or failed operation exits with 1.`
+A pending status or adoption exits with 2. A refused or failed operation exits with 1.`
 
 const argv = process.argv.slice(2)
 const split = argv.indexOf('--')
@@ -244,16 +244,12 @@ async function run() {
       return { sha256: await writeArtifact(required('out'), artifact) }
     }
     case 'adopt':
-      return adopt({
-        url: database(),
-        target: required('target'),
-        artifact: await readArtifact(arg(), required('sha256')),
-      })
     case 'apply':
     case 'status': {
       const target = required('target')
       const artifact = await readArtifact(arg(), required('sha256'))
-      const result = await (command === 'apply' ? apply : status)({ url: database(), target, artifact })
+      const operation = { adopt, apply, status }[command]
+      const result = await operation({ url: database(), target, artifact })
       if (result.status === 'pending') process.exitCode = 2
       return result
     }

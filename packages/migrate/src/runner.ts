@@ -34,6 +34,7 @@ export interface VerifiedPlan {
   readonly version: number
   readonly proof: Proof
   readonly digest: string
+  readonly earlierMinor: (writer: string) => boolean
   readonly scope: string
   readonly emptyBaseline?: boolean
   /** Release IDs supplied by the host while its deployment fence is held. */
@@ -64,7 +65,7 @@ export async function verifyConsumers(plan: VerifiedPlan, position: number) {
 type Checkpoint = (client: Client, step: Step) => Promise<void>
 type Mode =
   | { kind: 'preview'; checkpoint?: Checkpoint }
-  | { kind: 'qualify'; externalSchemas?: readonly string[] }
+  | { kind: 'qualify'; checkpoint?: Checkpoint; externalSchemas?: readonly string[] }
   | { kind: 'status' | 'apply'; plan: VerifiedPlan; target: string }
 
 export async function checkReadOnly(client: Client, checks: readonly Source[]) {
@@ -274,9 +275,9 @@ async function run(client: Client, history: History, mode: Mode) {
     if (inspecting) requireThat(!before.count, 'NONEMPTY_START', 'Qualification requires clean replay.')
     if (qualified && before.attempt)
       requireThat(
-        before.attempt.release === qualified.digest,
+        before.attempt.release === qualified.digest || qualified.earlierMinor(before.attempt.release),
         'ATTEMPT_CONFLICT',
-        'Resume the pending operation with its original release.'
+        'Resume with the original release. After a PostgreSQL minor update, requalify the identical inputs.'
       )
     const next = history.steps[before.count]
     const ignore = before.attempt && next?.execution.kind === 'concurrent-index' ? next.execution : undefined
@@ -305,7 +306,9 @@ async function run(client: Client, history: History, mode: Mode) {
     const unbound = qualified && before.initialized && !(await projectBinding(client, qualified.scope))
     if (qualified && before.count > 0 && before.lastRelease !== qualified.digest) {
       requireThat(
-        qualified.bases.includes(before.count) || qualified.starts.some((start) => start.position === before.count),
+        qualified.bases.includes(before.count) ||
+          qualified.starts.some((start) => start.position === before.count) ||
+          (next && before.lastRelease && qualified.earlierMinor(before.lastRelease)),
         'UNQUALIFIED_START',
         'Rehearse this database prefix with --base or retain a release at this position.'
       )
@@ -366,7 +369,7 @@ async function run(client: Client, history: History, mode: Mode) {
       }
       state.go('committed')
       boundaries.push(boundary)
-      if (mode.kind === 'preview') await mode.checkpoint?.(client, step)
+      if ('checkpoint' in mode) await mode.checkpoint?.(client, step)
       applied.push(step.file)
       active = undefined
     }
@@ -422,7 +425,7 @@ export async function replay(
   externalSchemas?: readonly string[]
 ) {
   return withClient(database.url, (client) =>
-    run(client, history, mode === 'qualify' ? { kind: mode, externalSchemas } : { kind: mode, checkpoint })
+    run(client, history, mode === 'qualify' ? { kind: mode, checkpoint, externalSchemas } : { kind: mode, checkpoint })
   )
 }
 

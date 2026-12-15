@@ -221,7 +221,7 @@ export async function qualify(root: string, options: Qualification): Promise<Art
   requireThat(
     !('enrollment' in options),
     'REMOVED_ENROLLMENT',
-    'Use beta.3 to finish an existing enrollment or qualify a separate first migration for adopt.'
+    'Use beta.3 to finish an existing enrollment or adopt a schema-only first migration.'
   )
   // Resolve the candidate and each distinct starting ref once. A moving
   // branch or caller-owned buffer must not change inputs during replay.
@@ -243,12 +243,21 @@ export async function qualify(root: string, options: Qualification): Promise<Art
     return await withCluster(async (cluster) => {
       state.go('freeze')
       const db = await cluster.database()
-      const { proof } = await replay(db, current, 'qualify', undefined, externalSchemas)
+      let schemaOnly = false
+      const first = current.steps[0]
+      const inspect = async (client: Client, step: Step) => {
+        if (step === first && step.execution.kind === 'transaction') schemaOnly = await emptyBaseline(client)
+      }
+      const { proof } = await replay(db, current, 'qualify', inspect, externalSchemas)
       requireThat(proof, 'ARTIFACT_PROOF', 'Missing clean replay proof.')
       state.go('replayed')
       const revision = await evaluate(directory.dir, db, current, 'check', project)
       const version = await withClient(db.url, serverVersion)
       state.go('checked')
+      // With no older release or committed base, use the adopted boundary
+      // for a populated fixture. This does not authorize other ledgers.
+      if (schemaOnly && first && current.steps.length > 1 && !groups.length && source.files.has('db/upgrade/seed.sql'))
+        groups.push({ history: through(current, first), consumers: [] })
       const starts: Payload['starts'] = []
       const callers = new Map(groups.map((group) => [group.history.steps.length, group.consumers]))
       for (const group of groups)
@@ -257,7 +266,7 @@ export async function qualify(root: string, options: Qualification): Promise<Art
         format: 2,
         externalSchemas: externalSchemas.length ? externalSchemas : undefined,
         bases,
-        emptyBaseline: current.steps.length === 1 && !revision.checks.length ? await emptyBaseline(db) : undefined,
+        emptyBaseline: schemaOnly || undefined,
         producer: await producer(),
         source: { commit: source.commit, tree: source.tree, project: source.project },
         application,
@@ -298,7 +307,7 @@ async function run({ url, target, artifact, consumers }: Deployment, mode: 'appl
   return reconcile(url, target, { ...plan, consumers }, mode)
 }
 
-/** Explicit adoption checks a separately qualified one-step baseline. */
+/** Record only the verified schema boundary. Use apply for any pending suffix. */
 export async function adopt({ url, target, artifact, consumers }: Deployment) {
   const { plan } = await open(artifact)
   return adoptBaseline(url, target, { ...plan, consumers })
