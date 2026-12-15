@@ -34,6 +34,7 @@ export interface VerifiedPlan {
   readonly version: number
   readonly proof: Proof
   readonly digest: string
+  readonly earlierMinor: (writer: string) => boolean
   readonly scope: string
   readonly emptyBaseline?: boolean
   /** Release IDs supplied by the host while its deployment fence is held. */
@@ -274,9 +275,9 @@ async function run(client: Client, history: History, mode: Mode) {
     if (inspecting) requireThat(!before.count, 'NONEMPTY_START', 'Qualification requires clean replay.')
     if (qualified && before.attempt)
       requireThat(
-        before.attempt.release === qualified.digest,
+        before.attempt.release === qualified.digest || qualified.earlierMinor(before.attempt.release),
         'ATTEMPT_CONFLICT',
-        'Resume the pending operation with its original release.'
+        'Resume with the original release. After a PostgreSQL minor update, requalify the identical inputs.'
       )
     const next = history.steps[before.count]
     const ignore = before.attempt && next?.execution.kind === 'concurrent-index' ? next.execution : undefined
@@ -305,7 +306,9 @@ async function run(client: Client, history: History, mode: Mode) {
     const unbound = qualified && before.initialized && !(await projectBinding(client, qualified.scope))
     if (qualified && before.count > 0 && before.lastRelease !== qualified.digest) {
       requireThat(
-        qualified.bases.includes(before.count) || qualified.starts.some((start) => start.position === before.count),
+        qualified.bases.includes(before.count) ||
+          qualified.starts.some((start) => start.position === before.count) ||
+          (next && before.lastRelease && qualified.earlierMinor(before.lastRelease)),
         'UNQUALIFIED_START',
         'Rehearse this database prefix with --base or retain a release at this position.'
       )

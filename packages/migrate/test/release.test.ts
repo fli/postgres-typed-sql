@@ -20,6 +20,7 @@ import {
   writeArtifact,
   type Deployment,
 } from '../src/release.js'
+import { encode, open } from '../src/artifact.js'
 import { failure, fixture } from './fixtures.js'
 
 function interrupt(input: Deployment, archive: string, edge: string) {
@@ -45,6 +46,79 @@ function interrupt(input: Deployment, archive: string, edge: string) {
   })
   assert.equal(child.signal, 'SIGKILL', child.stderr)
 }
+
+test('only an identical requalification can resume an interrupted release across PostgreSQL minors', async (t) => {
+  const { root, write, commit } = await fixture(t)
+  await write(
+    'db/migrations/000001_seed.sql',
+    `
+    CREATE TABLE item(id int primary key, cost int, issued int NOT NULL);
+    INSERT INTO item SELECT i,NULL,1 FROM generate_series(1,1003) i;
+    ALTER TABLE item ALTER cost SET DEFAULT 7;
+    ALTER TABLE item ADD CONSTRAINT priced CHECK (cost IS NOT NULL) NOT VALID;`
+  )
+  await write('db/migrations/000002_search.sql', 'CREATE INDEX CONCURRENTLY item_search ON item(issued)')
+  await write('db/migrations/000003_fill.sql', "CALL _pts_migrate.backfill_default('public','item','cost')")
+  await write('db/migrations/000004_correct.sql', 'UPDATE item SET issued=issued+1')
+  await withPreview(root, async () => {})
+  commit('issue items')
+  const artifact = await qualify(root, { application: hash('candidate') })
+  const other = await qualify(root, { application: hash('different app') })
+  const file = join(root, 'candidate.json')
+  await writeArtifact(file, artifact)
+  const cluster = await startCluster()
+  t.after(() => cluster.close())
+  const { data } = await open(artifact)
+  const previous = encode({ ...data, version: 180000 })
+  for (const [edge, position] of [
+    ['Target.executing.committed.verifying', 1],
+    ['ConcurrentIndex.building.inspect.checking', 2],
+    ['Backfill.working.batch.ready', 3],
+  ] as const) {
+    const { url } = await cluster.database()
+    const input = { url, target: (await inspectTarget(url)).key, artifact }
+    interrupt(input, file, edge)
+    const ledger = () =>
+      withClient(
+        url,
+        async (client) =>
+          (await client.query('SELECT position, release FROM _pts_migrate.applied ORDER BY position')).rows
+      )
+    // Single-server CI. The real killed subprocess left a committed prefix
+    // and possibly an outstanding attempt. Model the recorded writer at 18.0.
+    await withClient(url, async (client) => {
+      await client.query('UPDATE _pts_migrate.applied SET release=$1', [previous.sha256])
+      await client.query('UPDATE _pts_migrate.attempt SET release=$1', [previous.sha256])
+    })
+    const before = await ledger()
+    const conflict = position === 1 ? 'UNQUALIFIED_START' : 'ATTEMPT_CONFLICT'
+    await assert.rejects(apply({ ...input, artifact: other }), failure(conflict))
+    if (data.version > 180000) await assert.rejects(apply({ ...input, artifact: previous }), failure('SERVER_VERSION'))
+    await assert.rejects(apply({ ...input, consumers: async () => [previous.sha256] }), failure('UNQUALIFIED_CONSUMER'))
+    const pending = await status(input)
+    assert.equal(pending.status, 'pending')
+    assert.equal(pending.attempt, position === 1 ? undefined : position)
+    if (position === 3) assert.equal(pending.processed, '1000')
+    assert.deepEqual(await ledger(), before)
+    const results = await Promise.all([apply(input), apply(input)])
+    assert.deepEqual(
+      results.flatMap((r) => r.applied),
+      pending.remaining
+    )
+    assert.deepEqual((await ledger()).slice(0, before.length), before)
+    assert.equal((await status(input)).status, 'complete')
+    await withClient(url, async (client) => {
+      assert.deepEqual((await client.query('SELECT count(*)::int AS n FROM item WHERE cost=7 AND issued=2')).rows, [
+        { n: 1003 },
+      ])
+      assert.equal((await client.query('TABLE _pts_migrate.attempt')).rowCount, 0)
+      if (data.version > 180000) {
+        await client.query('UPDATE _pts_migrate.applied SET release=$1', [previous.sha256])
+        await assert.rejects(status(input), failure('UNQUALIFIED_START'))
+      }
+    })
+  }
+})
 
 test('freeze committed bytes, serialize concurrent index builds, reconcile killed runners and fail closed on drift', async (t) => {
   const { root, write, commit } = await fixture(t)

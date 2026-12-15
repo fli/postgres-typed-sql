@@ -77,6 +77,25 @@ export function encode(data: Payload | RecordData): Artifact {
   return { bytes, sha256: hash(bytes) }
 }
 
+// The ledger already pins *all* the bytes of the unfinished release. On
+// a provider minor update, test whether changing just server_version_num
+// reproduces that SHA-256. Never project caller IDs or normal upgrade bases.
+// Called only after checking the actual server against the new qualification.
+function earlierMinor(data: Payload) {
+  const seen = new Set<string>()
+  let version = data.version
+  return (writer: string) => {
+    if (seen.has(writer)) return true
+    if (!digestPattern.test(writer)) return false
+    while (version > 180000) {
+      const id = encode({ ...data, version: --version }).sha256
+      seen.add(id)
+      if (id === writer) return true
+    }
+    return false
+  }
+}
+
 function decode(artifact: Artifact) {
   // Copy before awaiting so a buffer retained by the caller cannot rewrite a
   // qualified command between its digest check and its execution.
@@ -156,6 +175,7 @@ async function verifyRelease({ data, digest }: ReturnType<typeof decode>, requir
   const externalSchemas = scope(data.externalSchemas)
   const plan: VerifiedPlan = {
     digest,
+    earlierMinor: earlierMinor(data),
     scope: identity([data.source.project, externalSchemas]),
     emptyBaseline: data.emptyBaseline === true,
     bases,
