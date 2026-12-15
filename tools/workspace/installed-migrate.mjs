@@ -181,7 +181,7 @@ const observed = await trace('migrate', [compiler, archive], async () => {
     // Compile the actual output with the consumer's module settings. The
     // minimum supported Node release does not load .mts files by default.
     execFileSync(
-      join(import.meta.dirname, '../../node_modules/.bin/tsc'),
+      join(import.meta.dirname, '../../packages/migrate/node_modules/.bin/tsrs'),
       ['--strict', '--noEmitOnError', '--target', 'ES2022', '--module', 'nodenext', module],
       { cwd: root, stdio: 'inherit' }
     )
