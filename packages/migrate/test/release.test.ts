@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import test from 'node:test'
 import { inspectCleanup, reconcileCleanup } from '../src/cleanup.js'
@@ -244,7 +247,7 @@ test('upgrade selection distinguishes different releases at the same height and 
   await assert.rejects(apply({ url, target, artifact: initial }), failure('DIVERGENT_HISTORY'))
 })
 
-test('a lost backend at COMMIT requires fresh ledger observation before retrying', async (t) => {
+test('a lost COMMIT response is reconciled after both a rollback and a successful commit', async (t) => {
   const { root, write, commit } = await fixture(t)
   const cluster = await startCluster()
   t.after(() => cluster.close())
@@ -259,6 +262,7 @@ test('a lost backend at COMMIT requires fresh ledger observation before retrying
     CREATE FUNCTION disconnect_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
       IF NEW.id=9 THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
+      IF NEW.id=21 THEN PERFORM pg_advisory_xact_lock(288021); END IF;
       RETURN NEW;
     END $$;
     CREATE CONSTRAINT TRIGGER disconnect_on_commit AFTER UPDATE ON work
@@ -280,7 +284,49 @@ test('a lost backend at COMMIT requires fresh ledger observation before retrying
     assert.deepEqual((await c.query('SELECT id FROM work')).rows, [{ id: 8 }])
     await c.query('UPDATE work SET id=20')
   })
-  await apply(input)
+  // Hold COMMIT inside its deferred trigger until the CLI has been killed.
+  // The backend can finish, but its caller cannot possibly see the reply.
+  const archive = join(root, 'next.json')
+  await writeArtifact(archive, artifact)
+  await withClient(url, async (gate) => {
+    await gate.query('SELECT pg_advisory_lock(288021)')
+    const child = spawn(
+      process.execPath,
+      [
+        fileURLToPath(new URL('../src/cli.js', import.meta.url)),
+        'apply',
+        archive,
+        '--target',
+        target,
+        '--sha256',
+        artifact.sha256,
+      ],
+      { env: { ...process.env, PTS_MIGRATE_URL: url }, timeout: 20000 }
+    )
+    const closed = once(child, 'close')
+    let log = ''
+    child.stderr.on('data', (chunk) => {
+      log += chunk
+    })
+    try {
+      const deadline = Date.now() + 15000
+      for (;;) {
+        const waiting = await gate.query(`SELECT 1 FROM pg_stat_activity
+          WHERE datname = current_database() AND query='COMMIT'
+            AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`)
+        if (waiting.rowCount === 1) break
+        assert.ok(child.exitCode === null && Date.now() < deadline, log || 'The CLI did not reach the deferred commit')
+        await delay(15)
+      }
+      assert.ok(child.kill('SIGKILL'))
+      assert.equal((await closed)[1], 'SIGKILL', log)
+    } finally {
+      if (child.exitCode === null && !child.killed) child.kill('SIGKILL')
+      await gate.query('SELECT pg_advisory_unlock(288021)')
+      await closed
+    }
+  })
+  assert.equal((await status(input)).status, 'complete')
   assert.deepEqual((await apply(input)).applied, [])
   assert.deepEqual(await withClient(url, async (c) => (await c.query('SELECT id FROM work')).rows), [{ id: 21 }])
 })
