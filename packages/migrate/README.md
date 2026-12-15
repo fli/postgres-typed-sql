@@ -89,6 +89,10 @@ Keep the session open between updates to reuse the private PostgreSQL template. 
 
 The template and application clone share one disposable PostgreSQL cluster. Use trusted project SQL and config in an isolated job without deployment credentials. This tool runs real SQL and JavaScript. It does not sandbox them.
 
+## Landing a serialized change
+
+If the host already serializes updates, run `pts-migrate check --base "$accepted_parent"` on the exact clean candidate. This adds an immutable prefix check against the accepted Git commit, including data-only migrations whose schema is unchanged. The host must still compare that parent when publishing the candidate. Plain `check` has no basis for deciding what has landed. Use the contribution path below when the original proposals must be combined on a moving head.
+
 ## Landing with concurrent contributors
 
 Capture the original base **before** a rebase or an ordinary merge can combine two drafts with the same name. Keep the request and its ID in the host's durable submission record. For the local example, `base` still names the accepted commit.

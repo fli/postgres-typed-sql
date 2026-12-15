@@ -100,6 +100,7 @@ function queries(revision: Revision) {
 async function retain(db: Scratch, revision: Revision) {
   await withClient(db.url, async (client) => {
     await verifyProbes(client, revision.probes)
+    await assertions(client, revision.checks)
   })
 }
 
@@ -175,13 +176,18 @@ export async function prepare(root: string, request: Contribution, options: Admi
     async function candidate(assigned: Candidate['assigned'], selected?: Revision) {
       const tree = await storeTree(root, files)
       const revision = selected?.revision
-      const evidence = identity([checked, parent, tree, revision, assigned, fixture])
+      const evidence = identity([checked, parent, tree, revision, assigned, fixture, options.retainedPrograms])
       life.go(selected ? 'checked' : 'inherit')
       return { request: checked, parent, tree, revision, assigned, evidence }
     }
     // The host can reuse the parent's database result for documentation.
     // Unknown files take the checked path.
-    if (!fixture && changed(original, submitted).every((path) => /^(README\.md|docs\/.+\.md)$/u.test(path)))
+    if (
+      !fixture &&
+      !options.programs?.length &&
+      !options.retainedPrograms?.length &&
+      changed(original, submitted).every((path) => /^(README\.md|docs\/.+\.md)$/u.test(path))
+    )
       return await candidate([])
     const currentDir = await copy(latest.files)
     const sourceDir = await copy(submitted.files)

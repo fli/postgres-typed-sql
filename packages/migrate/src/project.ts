@@ -86,6 +86,7 @@ export async function compile(root: string, schemaHash: string, write: boolean, 
     outputs: {
       analysis: true,
       provenance: true,
+      catalog: generate,
       prepared: true,
       generate: generate ? (write ? true : 'check') : false,
     },
@@ -103,6 +104,19 @@ export async function compile(root: string, schemaHash: string, write: boolean, 
         relative(root, file) + ' was omitted by the compiler configuration.'
       )
   return result
+}
+
+// Bind the bytes the compiler actually produced, even if a second process
+// replaces or creates outputs between generation and filesystem verification.
+function expectedOutputs(root: string, compilation?: Compilation) {
+  if (compilation?.catalog === undefined) return identity([])
+  const entries = new Map<string, string>()
+  entries.set('postgres-typed-sql.types.ts', hash(compilation.catalog))
+  for (const query of compilation.analysis?.statements ?? []) {
+    const path = relative(root, query.source).replace(/\.typed\.sql$/u, '.typed-sql.ts')
+    entries.set(path, hash(query.moduleText))
+  }
+  return identity([...entries.keys()].sort().map((path) => [path, entries.get(path)]))
 }
 
 async function outputDigest(root: string, files: string[]) {
@@ -200,7 +214,7 @@ export async function evaluate(
     await assertions(client, assertionsSql)
     return { catalog: await stamp(client), probes }
   })
-  const outputs = await outputDigest(root, await sources(root))
+  const outputs = expectedOutputs(root, compilation)
   const revision = identity([history.digest, expected, catalog, outputs, compilation?.revision, probes, assertionsSql])
   const result = { outputs, history, probes, schema: expected, catalog, revision, compilation, checks: assertionsSql }
   await verifyFiles(root, result)

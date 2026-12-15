@@ -243,3 +243,44 @@ test('upgrade selection distinguishes different releases at the same height and 
   assert.deepEqual((await apply({ url, target, artifact: supported })).applied, ['000002_tags.sql'])
   await assert.rejects(apply({ url, target, artifact: initial }), failure('DIVERGENT_HISTORY'))
 })
+
+test('a lost backend at COMMIT requires fresh ledger observation before retrying', async (t) => {
+  const { root, write, commit } = await fixture(t)
+  const cluster = await startCluster()
+  t.after(() => cluster.close())
+  const { url } = await cluster.database()
+  const target = (await inspectTarget(url)).key
+  // Only this disposable database's own session exits. Deferring the trigger
+  // moves the failure beyond the SQL and completion-row writes to COMMIT.
+  await write(
+    'db/migrations/000001_fixture.sql',
+    `
+    CREATE TABLE work(id integer PRIMARY KEY);
+    CREATE FUNCTION disconnect_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.id=9 THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
+      RETURN NEW;
+    END $$;
+    CREATE CONSTRAINT TRIGGER disconnect_on_commit AFTER UPDATE ON work
+      DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION disconnect_fixture();`
+  )
+  await withPreview(root, async () => {})
+  commit('fault fixture')
+  const first = await qualify(root, { application: hash('prior') })
+  await apply({ url, target, artifact: first })
+  await withClient(url, (c) => c.query('INSERT INTO work VALUES (8)'))
+  await write('db/migrations/000002_update.sql', 'UPDATE work SET id=id+1;')
+  await withPreview(root, async () => {})
+  commit('batch')
+  const artifact = await qualify(root, { application: hash('new'), from: [first] })
+  const input = { url, target, artifact }
+  await assert.rejects(apply(input), failure('OUTCOME_UNKNOWN'))
+  assert.deepEqual((await status(input)).remaining, ['000002_update.sql'])
+  await withClient(url, async (c) => {
+    assert.deepEqual((await c.query('SELECT id FROM work')).rows, [{ id: 8 }])
+    await c.query('UPDATE work SET id=20')
+  })
+  await apply(input)
+  assert.deepEqual((await apply(input)).applied, [])
+  assert.deepEqual(await withClient(url, async (c) => (await c.query('SELECT id FROM work')).rows), [{ id: 21 }])
+})

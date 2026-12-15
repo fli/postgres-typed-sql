@@ -22,7 +22,7 @@ export {
   type LegacyPolicy,
   type LegacyRow,
 } from './legacy.js'
-export { check, openPreview, withPreview, type Selection } from './preview.js'
+export { check, openPreview, withPreview, type CheckOptions, type Selection } from './preview.js'
 export { writeReader, type Revision, type ProjectOptions } from './project.js'
 export {
   activate,

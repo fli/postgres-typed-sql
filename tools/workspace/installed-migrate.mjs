@@ -59,7 +59,7 @@ const observed = await trace('migrate', [compiler, archive], async () => {
   await writeFile(source, query)
   const draft = run(['refresh', '--reader', join(root, 'snapshot.pts')])
   assert.equal(draft.queries, 1)
-  assert.equal(run(['check']).revision, draft.revision)
+  assert.equal(run(['check', '--base', base]).revision, draft.revision)
   assert.match(run(['show', 'tags']).definitions.join('\n'), /CREATE INDEX tags_position/u)
   const dev = spawnSync(
     cli,
@@ -204,6 +204,7 @@ const observed = await trace('migrate', [compiler, archive], async () => {
     await db.close()
   }
   await writeFile(join(app, file), sql + ' ALTER TABLE tags ADD unexpected int;')
+  assert.equal(run(['check', '--base', 'HEAD'], { status: 1 }).code, 'HISTORY_CHANGED')
   assert.equal(run(['check'], { status: 1 }).code, 'STALE_SCHEMA')
   await assert.rejects(api.check(app), /differs from PostgreSQL/u)
 })

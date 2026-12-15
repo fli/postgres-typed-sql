@@ -2,22 +2,40 @@ import { realpath } from 'node:fs/promises'
 import { stamp } from './catalog.js'
 import { startCluster, withClient, withCluster, type Scratch } from './database.js'
 import { flow } from './flow.js'
-import { readHistory, type History } from './history.js'
+import { materialize, snapshot } from './git.js'
+import { migrations, readHistory, suffix, type History } from './history.js'
 import { requireThat } from './io.js'
 import { prefix } from './ledger.js'
-import { evaluate, verifyFiles, type Revision, type ProjectOptions } from './project.js'
+import { evaluate, generated, verifyFiles, type Revision, type ProjectOptions } from './project.js'
 import { replay } from './runner.js'
 
 export interface Selection extends Revision {
   readonly url: string
 }
 
-export async function check(root: string, options: ProjectOptions = {}) {
+export interface CheckOptions extends ProjectOptions {
+  /** Accepted Git revision supplied by the host for a serialized integration. */
+  readonly base?: string
+}
+
+export async function check(root: string, options: CheckOptions = {}) {
+  const history = await readHistory(root)
+  let generatedFiles = options.generatedFiles
+  if (options.base !== undefined) {
+    const accepted = await snapshot(root, options.base)
+    const files = new Map([...accepted.files].filter(([file]) => file.startsWith(migrations + '/')))
+    const copy = await materialize(root, files)
+    try {
+      suffix(await readHistory(copy.dir), history)
+      generatedFiles ||= [...accepted.files.keys()].some(generated)
+    } finally {
+      await copy.close()
+    }
+  }
   return withCluster(async (cluster) => {
     const database = await cluster.database()
-    const history = await readHistory(root)
     await replay(database, history)
-    return evaluate(root, database, history, 'check', options)
+    return evaluate(root, database, history, 'check', { ...options, generatedFiles })
   })
 }
 

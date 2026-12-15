@@ -148,3 +148,15 @@ test('a matching tree on the wrong parent or a rebased request cannot impersonat
     failure('EMPTY_SUBMISSION')
   )
 })
+
+test('deleting an old assertion does not hide that the proposed change breaks it', async (t) => {
+  const { root, commit, git, write } = await fixture(t)
+  await write('db/migrations/000001_tags.sql', 'CREATE TABLE tags(id integer); INSERT INTO tags VALUES (1)')
+  await write('db/checks/worker.sql', 'SELECT EXISTS(SELECT 1 FROM tags WHERE id=1)')
+  await withPreview(root, async () => {})
+  const base = commit('worker still needs a tag')
+  git('rm', '-q', 'db/checks/worker.sql')
+  await write('db/migrations/000002_remove.sql', 'DELETE FROM tags;')
+  const request = await capture(root, { base, source: commit('remove both') })
+  await assert.rejects(prepare(root, request, { head: base }), failure('ASSERTION_FAILED'))
+})

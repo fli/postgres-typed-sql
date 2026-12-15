@@ -38,7 +38,7 @@ const help = `pts-migrate <command> [--root project] [--json]
   new <slug>                         Allocate a provisional SQL file
   history                            Show ordered SQL digests and execution modes
   refresh [--reader path]            Replay drafts and refresh schema and typed outputs
-  check                              Verify generated files and queries without rewriting
+  check [--base ref]                 Verify accepted prefix, generated files and queries
   dev -- <executable> [args...]      Run with an isolated DATABASE_URL and verified reader
   show <table> [--at ref]            Read a table from a schema snapshot
   diff <table> --from ref [--to ref] Compare snapshots
@@ -62,7 +62,7 @@ const flags: Record<string, string[]> = {
   new: [],
   history: [],
   refresh: ['reader'],
-  check: [],
+  check: ['base'],
   dev: [],
   show: ['at'],
   diff: ['from', 'to'],
@@ -157,7 +157,7 @@ async function run() {
     case 'diff':
       return diff(root, arg(), required('from'), option('to'))
     case 'check':
-      return summary(await check(root))
+      return summary(await check(root, { base: option('base') }))
     case 'refresh':
       return withPreview(root, async (selection) => {
         const output = option('reader')

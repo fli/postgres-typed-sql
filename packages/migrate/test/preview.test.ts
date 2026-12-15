@@ -169,3 +169,22 @@ test('quoted SQL bodies are revalidated, and data-dependent PL/pgSQL runs throug
   await write('db/checks/branch.sql', 'SELECT true; SELECT true;')
   await assert.rejects(session.refresh(), failure('INVALID_CHECK'))
 })
+
+test('the serial check guards accepted data-only steps even when the generated snapshot is identical', async (t) => {
+  const { root, write, commit } = await fixture(t)
+  const file = 'db/migrations/000001_tags.sql'
+  const base = 'CREATE TABLE tags(id integer); INSERT INTO tags VALUES(1);'
+  await write(file, base)
+  const session = await openPreview(root)
+  t.after(() => session.close())
+  const accepted = await session.refresh()
+  const head = commit('accepted')
+  await write(file, base.replace('VALUES(1)', 'VALUES(2)'))
+  assert.equal((await session.refresh()).schema, accepted.schema)
+  await assert.rejects(check(root, { base: head }), failure('HISTORY_CHANGED'))
+  await write(file, base)
+  await write('db/migrations/000002_update.sql', 'UPDATE tags SET id=id+1;')
+  const current = await check(root, { base: head })
+  assert.equal(current.schema, accepted.schema)
+  assert.notEqual(current.history.digest, accepted.history.digest)
+})
