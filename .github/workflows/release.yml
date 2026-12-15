@@ -57,7 +57,7 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-      - name: Install the pinned TypeScript compiler for the generated query
+      - name: Install the pinned tsrs compiler for the generated query
         if: inputs.packages == 'migrate'
         run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Test the migration archive against the published compiler

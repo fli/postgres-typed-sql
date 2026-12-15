@@ -4,6 +4,7 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$root"
 manager=$(node -p "require('./package.json').packageManager")
 packs="$root/artifacts/npm-pack/migrate"
+tsrs="$root/packages/migrate/node_modules/.bin/tsrs"
 rm -rf "$packs"
 mkdir -p "$packs"
 (cd packages/migrate && pnpm pack --pack-destination "$packs")
@@ -33,7 +34,7 @@ export async function inspect(root:string,input:Deployment,controller:Controller
   } finally { await session.close() }
 }
 TYPES
-"$root/node_modules/.bin/tsc" --strict --noEmit --target ES2022 --module nodenext consumer.mts
+"$tsrs" --strict --noEmit --target ES2022 --module nodenext consumer.mts
 node "$root/tools/workspace/installed-migrate.mjs" "$consumer" "$1" "$2"
 
 # pnpm isolates dependencies. A regular semver dependency can silently
@@ -54,7 +55,7 @@ cat >package.json <<MANIFEST
 }
 MANIFEST
 pnpm install --ignore-scripts --strict-peer-dependencies --prefer-offline
-"$root/node_modules/.bin/tsc" --strict --noEmit --target ES2022 --module nodenext consumer.mts
+"$tsrs" --strict --noEmit --target ES2022 --module nodenext consumer.mts
 node --input-type=module <<'PAIR'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
