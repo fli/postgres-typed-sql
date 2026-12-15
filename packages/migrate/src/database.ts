@@ -45,6 +45,7 @@ export async function withClient<T>(url: string, work: (client: Client) => Promi
 export interface Scratch {
   readonly url: string
   readonly dump: () => Promise<string>
+  readonly clone: () => Promise<Scratch>
   readonly dispose: () => Promise<void>
 }
 
@@ -145,6 +146,7 @@ export async function startCluster(): Promise<Cluster> {
       await withClient(url('postgres'), (c) => c.query(`CREATE DATABASE ${quote(name)} TEMPLATE ${quote(source)}`))
       const db: Scratch = {
         url: url(name),
+        clone: () => database(db),
         async dump() {
           const { stdout } = await run(
             executable('pg_dump'),

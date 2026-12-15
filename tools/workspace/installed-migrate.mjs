@@ -59,11 +59,16 @@ const observed = await trace('migrate', [compiler, archive], async () => {
     join(app, 'db/checks/legacy.sql'),
     "SELECT current_setting('transaction_read_only')='on' AND NOT EXISTS(SELECT FROM tags WHERE position=100)"
   )
+  const testWrite = join(app, 'db/exercises/insert.sql')
+  const exercise = 'INSERT INTO tags (id) VALUES (42); SELECT position=0 FROM tags WHERE id=42;'
+  await mkdir(join(app, 'db/exercises'))
+  await writeFile(testWrite, exercise)
   const source = join(app, 'read.typed.sql')
   const query = 'SELECT position FROM tags WHERE id=:id'
   await writeFile(source, query)
   const draft = run(['refresh', '--reader', join(root, 'snapshot.pts')])
   assert.equal(draft.queries, 1)
+  assert.equal(draft.exercises, 1)
   assert.equal(run(['check', '--base', base]).revision, draft.revision)
   assert.match(run(['show', 'tags']).definitions.join('\n'), /CREATE INDEX tags_position/u)
   const dev = spawnSync(
@@ -104,6 +109,9 @@ const observed = await trace('migrate', [compiler, archive], async () => {
   assert.deepEqual(JSON.parse(dev.stdout), [1, 10, draft.revision])
   git('add', '.')
   git('commit', '-qm', 'draft')
+  await writeFile(testWrite, exercise.replace('position=0', 'position=7'))
+  await assert.rejects(api.check(app), (error) => error.code === 'EXERCISE_FAILED')
+  await writeFile(testWrite, exercise)
   const request = await api.capture(app, { base })
   const prepared = await api.prepare(app, request, { head: base })
   assert.equal(prepared.tree, git('rev-parse', 'HEAD^{tree}'))
@@ -161,11 +169,16 @@ const observed = await trace('migrate', [compiler, archive], async () => {
       )
       const row = await execute(nodePostgres({ client }), { id: 1 })
       assert.equal(row.position, 10)
+      assert.equal((await client.query('SELECT 1 FROM tags WHERE id=42')).rowCount, 0)
     } finally {
       await client.end()
     }
     const { suggestions } = await api.inspectCleanup(url, target)
     assert.equal(suggestions.length, 1)
+    assert.deepEqual(
+      await api.cleanupSubject(options, 'constraint', 'public', 'tags', 'required'),
+      suggestions[0].subject
+    )
     const task = {
       origin: artifact.sha256,
       owner: 'team',
@@ -240,6 +253,7 @@ const observed = await trace('migrate', [compiler, archive], async () => {
       await writer.query('UPDATE tags SET position=42 WHERE id=1')
       assert.deepEqual((await api.apply({ ...input, artifact: adjusted })).applied, ['000005_adjust.sql'])
       assert.deepEqual((await writer.query('SELECT position FROM tags WHERE id=1')).rows, [{ position: 43 }])
+      assert.equal((await api.reconcileCleanup(accepted, [{ ...input, artifact: adjusted }], next)).phase, 'verified')
     } finally {
       await writer.end()
     }
@@ -285,6 +299,8 @@ for (const expected of [
   'Preview.planning.rebuild.replaying',
   'Preview.replaying.failed.stale',
   'Qualification.upgrades.freeze.qualified',
+  'WriterExercise.discarding.discarded.passed',
+  'WriterExercise.checking.reject.held',
   'ConcurrentIndex.checking.commit.recorded',
   'Target.verifying.verified.complete',
   'Target.observing.stop.held',

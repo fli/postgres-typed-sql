@@ -5,7 +5,7 @@ import { readHistory } from './history.js'
 import { identity, reason, requireThat } from './io.js'
 import { currentTarget, lock } from './ledger.js'
 import type { Client } from 'pg'
-import { observeRelease, type Deployment } from './release.js'
+import { observeRelease, type Artifact, type Deployment } from './release.js'
 import { replay } from './runner.js'
 
 /** A suggestion is a fresh catalog observation, never authorization to drop an object. */
@@ -26,6 +26,17 @@ export async function inspectCleanup(url: string, target: string) {
   })
 }
 
+/** Capture a known temporary object without treating its existence as a reason to drop it. */
+export async function cleanupSubject(deployment: Deployment, kind: string, ...path: string[]) {
+  return observeRelease(deployment, async (client) => {
+    const subject = (await catalog(client)).find(
+      (item) => item.kind === kind && JSON.stringify(item.path) === JSON.stringify(path)
+    )
+    requireThat(subject, 'MISSING_SUBJECT', 'No such catalog object on the selected release.')
+    return subject
+  })
+}
+
 export interface Obligation {
   readonly origin: string
   readonly owner: string
@@ -39,7 +50,7 @@ export interface Obligation {
 
 // Tasks live in the application's durable work store. A later release with
 // changed definitions or a returning consumer requires another evaluation.
-export async function reconcileCleanup(task: Obligation, deployments: readonly Deployment[]) {
+export async function reconcileCleanup(task: Obligation, deployments: readonly Deployment[], accepted?: Artifact) {
   const { subject } = task
   requireThat(
     task.targets.length &&
@@ -91,8 +102,13 @@ export async function reconcileCleanup(task: Obligation, deployments: readonly D
         }
       }
       if (task.release) {
-        requireThat(entry.artifact.sha256 === task.release, 'WRONG_RELEASE', 'Awaiting the accepted cleanup release.')
-        await observeRelease(entry, inspect)
+        const later = entry.artifact.sha256 !== task.release
+        requireThat(
+          !later || accepted?.sha256 === task.release,
+          'WRONG_RELEASE',
+          'Awaiting the accepted cleanup release.'
+        )
+        await observeRelease(entry, inspect, later ? accepted : undefined)
       } else
         await withClient(entry.url, async (client) => {
           await lock(client)

@@ -4,6 +4,7 @@ import { compatible, retainContracts, verifyContracts } from './contracts.js'
 import { catalog } from './catalog.js'
 import { withClient, withCluster, type Scratch } from './database.js'
 import { compareEffects, writtenTables } from './effects.js'
+import { exercise } from './exercises.js'
 import { flow } from './flow.js'
 import {
   ancestor,
@@ -108,6 +109,7 @@ async function retain(db: Scratch, revision: Revision) {
     await verifyProbes(client, revision.probes)
     await assertions(client, revision.checks)
   })
+  await exercise(db, revision.exercises)
 }
 
 async function compareQueries(prior: Revision, after: Revision, db: Scratch) {

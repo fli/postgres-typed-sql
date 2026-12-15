@@ -96,6 +96,7 @@ function summary(result: Revision) {
     schema: result.schema,
     queries: result.compilation?.analysis?.statements.length ?? 0,
     checks: result.checks.length,
+    exercises: result.exercises.length,
   }
 }
 

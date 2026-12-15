@@ -40,17 +40,38 @@ export function filename(position: number, slug: string) {
   return file
 }
 
-export async function statements({ sql, file }: Source): Promise<Node[]> {
+async function parsed({ sql, file }: Source) {
   try {
     const result = await parse(sql)
     requireThat(Math.trunc((result.version ?? 0) / 10000) === 18, 'PARSER_VERSION', 'Expected PostgreSQL 18 grammar')
     return (result.stmts ?? []).map((record) => {
       requireThat(record.stmt, 'PARSE', 'Statement is missing')
-      return record.stmt
+      return { node: record.stmt, offset: record.stmt_location ?? 0 }
     })
   } catch (error) {
     throw new MigrationError('PARSE', file + ' — ' + reason(error), error)
   }
+}
+
+export async function statements(source: Source): Promise<Node[]> {
+  return (await parsed(source)).map(({ node }) => node)
+}
+
+// PostgreSQL returns byte offsets. A semicolon inside a quoted routine,
+// comment or multibyte string must never split a writer from its assertion.
+export async function splitExercise(source: Source) {
+  const records = await parsed(source)
+  const last = records.at(-1)
+  const { file } = source
+  requireThat(
+    records.length > 1 && last && 'SelectStmt' in last.node && last.offset > 0,
+    'INVALID_EXERCISE',
+    file + ' needs transactional SQL followed by a SELECT assertion.'
+  )
+  const bytes = Buffer.from(source.sql)
+  const writer = { file, sql: utf8(bytes.subarray(0, last.offset), file) }
+  requireThat((await classify(writer)).kind === 'transaction', 'INVALID_EXERCISE', file + ' needs transactional SQL.')
+  return { writer, expect: { file, sql: utf8(bytes.subarray(last.offset), file) } }
 }
 
 export async function classify(source: Source): Promise<Execution> {
@@ -146,7 +167,17 @@ export async function history(sources: readonly Source[]): Promise<History> {
     const key = identity(['pts/1', file, sha256, execution])
     steps.push(Object.freeze({ position, file, sql, sha256, execution, key }))
   }
+  return sealed(steps)
+}
+
+function sealed(steps: readonly Step[]): History {
   return Object.freeze({ steps: Object.freeze(steps), digest: identity(steps.map((step) => step.key)) })
+}
+
+/** A committed boundary to reproduce on an isolated database during qualification. */
+export function through(history: History, step: Step) {
+  requireThat(history.steps[step.position - 1] === step, 'HISTORY_ORDER', 'Missing rehearsal boundary.')
+  return sealed(history.steps.slice(0, step.position))
 }
 
 export function suffix(base: History, current: History) {

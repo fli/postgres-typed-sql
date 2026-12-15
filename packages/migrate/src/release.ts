@@ -4,9 +4,20 @@ import { fileURLToPath } from 'node:url'
 import { serverVersion, withClient, withCluster, type Cluster } from './database.js'
 import { verifyProbes, verifyRoutines, type Probe } from './probes.js'
 import { retainContracts, verifyContracts, type Contracts } from './contracts.js'
+import { exercise } from './exercises.js'
 import { flow } from './flow.js'
 import { materialize, snapshot } from './git.js'
-import { classify, history, readHistory, statements, suffix, type History, type Source } from './history.js'
+import {
+  classify,
+  history,
+  readHistory,
+  statements,
+  suffix,
+  through,
+  type History,
+  type Source,
+  type Step,
+} from './history.js'
 import { hash, identity, MigrationError, optionalFile, requireThat, utf8 } from './io.js'
 import { stamp } from './catalog.js'
 import { evaluate, projectInputs, type ProjectOptions } from './project.js'
@@ -29,6 +40,7 @@ interface Payload {
   revision: string
   files: Source[]
   checks: Source[]
+  exercises?: Source[]
   contracts?: Contracts
   queries: Probe[]
   proof: Proof
@@ -170,10 +182,12 @@ async function rehearse(
   const plan = group[0]?.plan
   requireThat(plan, 'ARTIFACT_PROOF', 'Missing retained starting point.')
   const checks = new Map<string, Source>()
+  const exercises = new Map<string, Source>()
   const programs = new Map<string, Probe>()
   const contracts = new Map<string, Contracts>()
   for (const { data } of group) {
     for (const check of data.checks) checks.set(check.sql, check)
+    for (const writer of data.exercises ?? []) exercises.set(writer.sql, writer)
     for (const query of data.queries) programs.set(identity([query.sql, query.signature]), query)
     if (data.contracts) contracts.set(identity(data.contracts), data.contracts)
   }
@@ -204,7 +218,7 @@ async function rehearse(
       await compatibility(client)
     })
     let lastCatalog = plan.proof.boundaries.at(-1)?.catalog ?? plan.proof.initial
-    await replay(database, current, 'preview', async (client, step) => {
+    const checkpoint = async (client: Client, step: Step) => {
       const catalog = await stamp(client)
       requireThat(
         catalog === proof.boundaries[step.position - 1]?.catalog,
@@ -220,7 +234,18 @@ async function rehearse(
         }
       }
       lastCatalog = catalog
-    })
+    }
+    if (!exercises.size) await replay(database, current, 'preview', checkpoint)
+    else {
+      // CREATE DATABASE ... TEMPLATE needs a disconnected source. Keep
+      // the common path on one session. Only pause for retained writers.
+      const writers = [...exercises.values()]
+      await exercise(database, writers, 'the populated starting state')
+      for (const step of suffix(plan.history, current)) {
+        await replay(database, through(current, step), 'preview', checkpoint)
+        await exercise(database, writers, step.file)
+      }
+    }
     const result = await evaluate(root, database, current, 'check', options)
     requireThat(
       result.catalog === (proof.boundaries.at(-1)?.catalog ?? proof.initial),
@@ -277,6 +302,7 @@ export async function qualify(root: string, options: Qualification): Promise<Art
         contracts: await retainContracts(revision.compilation),
         queries: [...revision.probes],
         checks: [...revision.checks],
+        exercises: revision.exercises.length ? [...revision.exercises] : undefined,
         proof,
         starts,
       }
@@ -344,8 +370,25 @@ export function apply(input: Deployment) {
   return run(input, 'apply')
 }
 
-export async function observeRelease<T>({ url, target, artifact }: Deployment, work: (client: Client) => Promise<T>) {
-  const { plan } = await open(artifact)
+export async function observeRelease<T>(
+  { url, target, artifact }: Deployment,
+  work: (client: Client) => Promise<T>,
+  required?: Artifact
+) {
+  const [{ plan, data }, earlier] = await Promise.all([open(artifact), required ? open(required, false) : undefined])
+  if (earlier) {
+    // A later deployment can include the cleanup without ever serving the
+    // intermediate application. Match the original SQL and catalog boundary.
+    suffix(earlier.plan.history, plan.history)
+    const count = earlier.plan.history.steps.length
+    requireThat(
+      count > 0 &&
+        earlier.data.source.project === data.source.project &&
+        earlier.plan.proof.boundaries[count - 1]?.catalog === plan.proof.boundaries[count - 1]?.catalog,
+      'WRONG_RELEASE',
+      'The cleanup boundary differs from the accepted release.'
+    )
+  }
   return withReconciled(url, target, plan, work)
 }
 

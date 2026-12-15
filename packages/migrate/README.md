@@ -48,7 +48,8 @@ db/
     000001_create-tags.sql
     000002_add-position.sql
   schema.sql
-  checks/                  optional SELECT assertions
+  checks/                  optional read-only SELECT assertions
+  exercises/               optional writes tested on disposable clones
   upgrade/seed.sql         optional populated-upgrade fixture
 colour.typed.sql
 ```
@@ -139,7 +140,23 @@ Qualification materializes the committed files directly from Git, replays the co
 - Disposable replay revalidates SQL and PL/pgSQL function definitions inside a rolled-back transaction. Add `db/checks/*.sql` for application invariants and executable probes. Each must be one read-only `SELECT` returning exactly one row, one column and boolean `true`. The runner carries the checks of each selected retained release as well as those of the new app. Removing a check from the current Git tree does not remove it from a retained release. A hidden procedural branch needs a test that actually enters it.
 - Run application integration tests, representative reads and writes, worker or message replay, and large-data lock rehearsals against the selected candidate as appropriate. A successful empty replay cannot establish data safety in production.
 
-The artifact contains ordered SQL, catalog evidence, query contracts and checks. It binds the Git commit and tree, application digest, schema, revision, server version, supported starts and runner build. Protect it as source code. Store the SHA-256 returned by the trusted builder separately. A digest attached by the sender of arbitrary bytes cannot authenticate those bytes. `describeRelease` reads the manifest without executing its SQL.
+### Testing the effect of an application write
+
+An old program can keep updating a row after a trigger is removed and silently stop creating an associated record. To protect a known behaviour, put the actual SQL and its expected outcome together in a test such as `db/exercises/insert-tag.sql`. This example uses the table from the walkthrough.
+
+```sql
+INSERT INTO course_lesson_tags (id, colour) VALUES (42, 'green');
+SELECT count(*) = 1 AND min(colour) = 'green'
+FROM course_lesson_tags WHERE id = 42;
+```
+
+Each exercise gets a fresh database clone. Write one or more transactional SQL statements, then end with one read-only `SELECT` returning one boolean `true`. PostgreSQL identifies the final statement. The package commits the preceding statements and checks the result in a new transaction so deferred triggers have run. It discards the clone, including sequence changes. Use synthetic rows. Keep external side effects out of the database.
+
+`refresh` and `check` run the current exercises. When admitting new migrations, `prepare` also runs the current parent's exercises on the combined result. Qualification runs each retained application's exercises at its populated starting state and after every subsequent migration file. Deleting a test in the candidate cannot erase a retained writer. Exercise any partial backfill states separately when they matter. `status`, `apply` and `activate` have no path to run test writes on a target. Use `db/checks` for invariants that must hold on the actual database.
+
+### Saving the release
+
+The artifact contains ordered SQL, catalog evidence, query contracts, checks and the current application's exercises. It binds the Git commit and tree, application digest, schema, revision, server version, supported starts and runner build. Protect it as source code. Store the SHA-256 returned by the trusted builder separately. A digest attached by the sender of arbitrary bytes cannot authenticate those bytes. `describeRelease` reads the manifest without executing its SQL.
 
 ### Reconciling a target
 
@@ -201,7 +218,9 @@ The procedure requires a default and an enforced check. It fills up to 1,000 nul
 
 **Deferred cleanup.** Keep incompatible removal SQL out of main until it can ship. `cleanup` replays the worktree and `cleanup --target <key>` examines an enrolled database. Suggestions include unvalidated checks, foreign keys and invalid indexes. An in-progress required index belongs to deployment recovery. A suggestion grants no deletion authority.
 
-Store known follow-up work with the owning application. Include the change identity, owner, reason, observed subject, intended outcome and target keys. `reconcileCleanup(task, deployments)` returns a stable key and a phase. Without a cleanup release it verifies that the original subject still exists before reporting it for review. After acceptance supply `task.release` and the corresponding deployment artifacts. The task stays blocked until every target agrees and the original constraint is validated or the object is absent. Recheck consumer and rollback safety with the owning controller before submitting the ordinary cleanup migration. The package neither schedules jobs nor creates commits.
+Store known follow-up work with the owning application. Include the change identity, owner, reason, observed subject, intended outcome and target keys. For a catalog suggestion, use its `subject`. For a known temporary bridge, capture the exact definition on a reconciled release with `await cleanupSubject(deployment, 'trigger', 'public', 'items', 'old_writer')`. This reads the named object without treating every trigger as a cleanup candidate.
+
+`reconcileCleanup(task, deployments)` returns a stable key and a phase. Without a cleanup release it verifies that the original subject still exists before reporting it for review. After acceptance supply `task.release` and the corresponding deployment artifacts. The task stays blocked until every target agrees and the original constraint is validated or the object is absent. If a later release goes straight to a target, pass the accepted cleanup artifact as the third argument. The tool checks its trusted digest, exact history prefix, database project and catalog at the corresponding boundary. It then verifies the live outcome under the target lock. A reintroduced object can reopen the task. Recheck consumer and rollback safety with the owning controller before submitting the ordinary cleanup migration. The package neither schedules jobs nor creates commits.
 
 ## Checking an existing runner
 

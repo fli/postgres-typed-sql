@@ -5,6 +5,7 @@ import { compileProject, type Compilation } from 'postgres-typed-sql/project'
 import { openImmutableProject } from 'postgres-typed-sql/reader'
 import { probe, verifyRoutines, type Probe } from './probes.js'
 import { stamp } from './catalog.js'
+import { exercise } from './exercises.js'
 import { withClient, type Scratch } from './database.js'
 import { readHistory, schema, statements, type History, type Source } from './history.js'
 import { atomicWrite, hash, identity, inBatches, missing, optionalFile, requireThat, utf8 } from './io.js'
@@ -12,8 +13,8 @@ import { assertions } from './runner.js'
 
 export const configuration = 'postgres-typed-sql.config.mjs'
 
-export async function checks(root: string) {
-  const directory = join(root, 'db/checks')
+async function projectSql(root: string, kind: 'checks' | 'exercises') {
+  const directory = join(root, 'db', kind)
   const names = await readdir(directory).catch((error) => {
     if (missing(error)) return []
     throw error
@@ -21,15 +22,25 @@ export async function checks(root: string) {
   const result: Source[] = []
   for (const file of names.sort()) {
     const bytes = await optionalFile(join(directory, file))
-    requireThat(file.endsWith('.sql') && bytes, 'INVALID_CHECK', 'Expected a SQL check at ' + file)
-    const source = { file, sql: utf8(bytes, file) }
+    requireThat(
+      file.endsWith('.sql') && bytes,
+      kind === 'checks' ? 'INVALID_CHECK' : 'INVALID_EXERCISE',
+      'Expected a regular SQL file in db/' + kind + ' at ' + file
+    )
+    result.push({ file, sql: utf8(bytes, file) })
+  }
+  return result
+}
+
+export async function checks(root: string) {
+  const result = await projectSql(root, 'checks')
+  for (const source of result) {
     const nodes = await statements(source)
     requireThat(
       nodes.length === 1 && nodes[0] && 'SelectStmt' in nodes[0],
       'INVALID_CHECK',
-      file + ' must contain one SELECT.'
+      source.file + ' must contain one SELECT.'
     )
-    result.push(source)
   }
   return result
 }
@@ -137,6 +148,7 @@ export interface Revision {
   readonly revision: string
   readonly compilation?: Compilation
   readonly checks: readonly Source[]
+  readonly exercises: readonly Source[]
 }
 
 export async function verifyFiles(root: string, revision: Revision) {
@@ -154,6 +166,11 @@ export async function verifyFiles(root: string, revision: Revision) {
     identity(await checks(root)) === identity(revision.checks),
     'STALE',
     'Database checks changed during preparation.'
+  )
+  requireThat(
+    identity(await projectSql(root, 'exercises')) === identity(revision.exercises),
+    'STALE',
+    'Writer exercises changed during preparation.'
   )
   const analysis = revision.compilation?.analysis
   const files = await sources(root)
@@ -204,6 +221,7 @@ export async function evaluate(
     await atomicWrite(path, rendered)
   }
   const assertionsSql = await checks(root)
+  const exercises = await projectSql(root, 'exercises')
   guard()
   const compilation = await compile(root, expected, mode === 'refresh', options)
   const { catalog, probes } = await withClient(database.url, async (client) => {
@@ -214,9 +232,30 @@ export async function evaluate(
     await assertions(client, assertionsSql)
     return { catalog: await stamp(client), probes }
   })
+  guard()
+  await exercise(database, exercises)
   const outputs = expectedOutputs(root, compilation)
-  const revision = identity([history.digest, expected, catalog, outputs, compilation?.revision, probes, assertionsSql])
-  const result = { outputs, history, probes, schema: expected, catalog, revision, compilation, checks: assertionsSql }
+  const revision = identity([
+    history.digest,
+    expected,
+    catalog,
+    outputs,
+    compilation?.revision,
+    probes,
+    assertionsSql,
+    exercises,
+  ])
+  const result = {
+    outputs,
+    history,
+    probes,
+    schema: expected,
+    catalog,
+    revision,
+    compilation,
+    checks: assertionsSql,
+    exercises,
+  }
   await verifyFiles(root, result)
   guard()
   return result
