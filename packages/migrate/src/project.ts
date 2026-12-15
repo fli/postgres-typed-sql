@@ -102,6 +102,11 @@ export async function compile(root: string, schemaHash: string, write: boolean, 
       generate: generate ? (write ? true : 'check') : false,
     },
   })
+  requireThat(
+    result.provenance?.profile,
+    'COMPILER_VERSION',
+    'Install the compiler and migration archives from the same workspace build.'
+  )
   requireThat(result.analysis && result.prepared, 'MISSING_ANALYSIS', 'Compiler did not produce a complete revision.')
   requireThat(result.analysis.rootDir === root, 'CONFIG_ROOT', 'Run migration tooling at the query project root.')
   // A custom include list may narrow analysis, but no SQL in this project

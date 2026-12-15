@@ -1,5 +1,7 @@
 import { execFile, fork } from 'node:child_process'
-import { join } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { findPackageJSON } from 'node:module'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { Client } from 'pg'
 import { MigrationError, requireThat } from './io.js'
@@ -10,7 +12,33 @@ export function quote(name: string) {
   return '"' + name.replaceAll('"', '""') + '"'
 }
 
+// Package managers can accept an incompatible peer with only a warning.
+// Resolve the modules Node actually loaded before opening a target session
+// or creating a preview. A workspace build must use the sibling compiler.
+let compilerVerified = false
+function verifyCompiler() {
+  if (compilerVerified) return
+  const own = findPackageJSON(import.meta.url)
+  const peer = findPackageJSON(import.meta.resolve('postgres-typed-sql/project'))
+  const reader = findPackageJSON(import.meta.resolve('postgres-typed-sql/reader'))
+  const message = 'Install postgres-typed-sql and @postgres-typed-sql/migrate from the same workspace build.'
+  requireThat(own && peer && peer === reader, 'COMPILER_VERSION', message)
+  const expected = JSON.parse(readFileSync(own, 'utf8')).peerDependencies?.['postgres-typed-sql']
+  const { name, version } = JSON.parse(readFileSync(peer, 'utf8'))
+  const matches =
+    expected === 'workspace:*'
+      ? peer === join(dirname(own), '../postgres-typed-sql/package.json')
+      : expected === version
+  requireThat(
+    name === 'postgres-typed-sql' && typeof version === 'string' && matches,
+    'COMPILER_VERSION',
+    message + ' Expected ' + expected + ', found ' + version + '.'
+  )
+  compilerVerified = true
+}
+
 export async function connect(url: string) {
+  verifyCompiler()
   const client = new Client({ connectionString: url, connectionTimeoutMillis: 10000, application_name: 'pts-migrate' })
   // A connection loss between statements must also reach the next query.
   // pg emits a separate error event when there is no pending request.
@@ -71,6 +99,7 @@ function render(output: string) {
 
 /** A private Unix socket, no TCP listener and no ambient connection defaults. */
 export async function startCluster(): Promise<Cluster> {
+  verifyCompiler()
   requireThat(
     process.platform !== 'win32' && process.getuid?.() !== 0,
     'POSTGRES_USER',

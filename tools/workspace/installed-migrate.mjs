@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -17,7 +17,30 @@ const installed = JSON.parse(
   await readFile(join(root, 'node_modules/@postgres-typed-sql/migrate/package.json'), 'utf8')
 )
 assert.equal(installed.private, true)
+const peer = JSON.parse(await readFile(join(root, 'node_modules/postgres-typed-sql/package.json'), 'utf8'))
+assert.equal(installed.peerDependencies['postgres-typed-sql'], peer.version)
+assert.equal(installed.dependencies['postgres-typed-sql'], undefined)
+const fromMigrate = createRequire(require.resolve('@postgres-typed-sql/migrate'))
+for (const entry of ['postgres-typed-sql/project', 'postgres-typed-sql/reader'])
+  assert.equal(fromMigrate.resolve(entry), require.resolve(entry))
 assert.ok(!JSON.stringify(installed).includes('workspace:'))
+// A peer warning is not enforceable. Exercise the installed CLI in an
+// isolated copy with an incompatible peer requirement, without changing
+// either installed package or starting a database.
+const mismatch = join(root, 'mismatch')
+await cp(join(root, 'node_modules/@postgres-typed-sql/migrate'), mismatch, { recursive: true })
+await writeFile(
+  join(mismatch, 'package.json'),
+  JSON.stringify({ ...installed, peerDependencies: { 'postgres-typed-sql': '0.0.0-incompatible' } })
+)
+const refused = spawnSync(process.execPath, [join(mismatch, 'dist/cli.js'), 'refresh', '--json'], {
+  cwd: mismatch,
+  env: { ...process.env, PTS_PG_BIN: join(root, 'absent-tools') },
+  encoding: 'utf8',
+})
+assert.equal(refused.status, 1)
+assert.equal(JSON.parse(refused.stderr).code, 'COMPILER_VERSION')
+await assert.rejects(readFile(join(mismatch, 'db/schema.sql')), { code: 'ENOENT' })
 const app = join(root, 'app')
 const cli = join(root, 'node_modules/.bin/pts-migrate')
 const git = (...args) =>

@@ -44,13 +44,13 @@ importers:
       pg:
         specifier: 8.23.1
         version: 8.23.1
-      postgres-typed-sql:
-        specifier: workspace:*
-        version: link:../postgres-typed-sql
     devDependencies:
       '@types/node':
         specifier: 24.0.14
         version: 24.0.14
+      postgres-typed-sql:
+        specifier: workspace:*
+        version: link:../postgres-typed-sql
       tsrs:
         specifier: 7.1.0-rc.4
         version: 7.1.0-rc.4

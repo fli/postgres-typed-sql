@@ -2,7 +2,7 @@
 
 Write SQL in `db/migrations`. PostgreSQL builds the worktree database and renders `db/schema.sql`. The compiler checks the same revision that local code uses. The submission host fixes the order on main. Each deployed database records its own progress.
 
-This workspace member is private. Use the built CLI from this checkout or install **both** tarballs produced by the same workspace build. The compiler on npm can have the same version number and different capabilities. The migration package adds no runtime dependency to applications using only the public compiler.
+This workspace member is private. Use the built CLI from this checkout or install **both** tarballs produced by the same workspace build. The packed migration tool takes an exact peer dependency on the matching compiler. The CLI also checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. A package manager may only warn about an incompatible peer. The migration package adds no runtime dependency to applications using only the public compiler.
 
 ## Try it locally
 
@@ -36,6 +36,15 @@ node "$tool" check
 node "$tool" dev -- node -e 'console.log(process.env.PTS_MIGRATE_REVISION)'
 git add db colour.typed.sql
 git commit -qm 'Introduce lesson tags'
+```
+
+To try both archives in a separate consumer, set `workspace` to the absolute path of a checkout that has run `pnpm test:all`. Run the following in that consumer.
+
+```sh
+pnpm add --save-dev --strict-peer-dependencies \
+  "$workspace"/artifacts/npm-pack/postgres-typed-sql/*.tgz \
+  "$workspace"/artifacts/npm-pack/migrate/*.tgz
+pnpm exec pts-migrate --help
 ```
 
 Each command accepts `--root <directory>` and `--json` before any `--` separator. Options pointing at individual files, such as `--reader`, `--request` or `--out`, are relative to the invoking process. To run from the workspace use `pnpm migrate history --root /path/to/app`. In an installed consumer the command is `pts-migrate`.
