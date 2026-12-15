@@ -40,13 +40,13 @@ export function filename(position: number, slug: string) {
   return file
 }
 
-async function parsed({ sql, file }: Source) {
+export async function parsed({ sql, file }: Source) {
   try {
     const result = await parse(sql)
     requireThat(Math.trunc((result.version ?? 0) / 10000) === 18, 'PARSER_VERSION', 'Expected PostgreSQL 18 grammar')
     return (result.stmts ?? []).map((record) => {
       requireThat(record.stmt, 'PARSE', 'Statement is missing')
-      return { node: record.stmt, offset: record.stmt_location ?? 0 }
+      return { node: record.stmt, offset: record.stmt_location ?? 0, length: record.stmt_len ?? 0 }
     })
   } catch (error) {
     throw new MigrationError('PARSE', file + ' — ' + reason(error), error)
@@ -215,7 +215,11 @@ export async function readHistory(root: string): Promise<History> {
   return history(sources)
 }
 
-export async function newMigration(root: string, slug: string) {
+export function newMigration(root: string, slug: string) {
+  return draft(root, slug)
+}
+
+export async function draft(root: string, slug: string, baseline?: string) {
   const dir = join(root, migrations)
   filename(1, slug)
   for (const path of [join(root, 'db'), dir]) {
@@ -235,8 +239,13 @@ export async function newMigration(root: string, slug: string) {
   }
   try {
     const current = await readHistory(root)
+    requireThat(
+      baseline === undefined || !current.steps.length,
+      'HISTORY_EXISTS',
+      'Create a baseline only in an empty migration history.'
+    )
     const file = filename(current.steps.length + 1, slug)
-    await writeFile(join(dir, file), '', { flag: 'wx' })
+    await writeFile(join(dir, file), baseline ?? '', { flag: 'wx' })
     return join(migrations, file)
   } finally {
     await rmdir(lock)

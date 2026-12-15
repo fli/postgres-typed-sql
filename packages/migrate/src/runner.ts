@@ -5,7 +5,18 @@ import { verifyProbes, type Probe } from './probes.js'
 import { flow } from './flow.js'
 import type { History, Step, Source } from './history.js'
 import { MigrationError, reason, requireThat } from './io.js'
-import { currentTarget, initialize, lock, prefix, record, transaction, type Attempt } from './ledger.js'
+import {
+  bindProject,
+  initialize,
+  lock,
+  outcomeUnknown,
+  prefix,
+  projectBinding,
+  record,
+  transaction,
+  verifyTarget,
+  type Attempt,
+} from './ledger.js'
 
 export interface Boundary {
   readonly key: string
@@ -23,15 +34,31 @@ export interface VerifiedPlan {
   readonly version: number
   readonly proof: Proof
   readonly digest: string
+  readonly scope: string
+  readonly emptyBaseline?: boolean
+  /** Release IDs supplied by the host while its deployment fence is held. */
+  readonly consumers?: () => Promise<readonly string[]>
+  readonly bases: readonly number[]
   readonly externalSchemas?: readonly string[]
   readonly queries: readonly Probe[]
   readonly starts: readonly {
     position: number
     release: string
-    writers: readonly string[]
     checks: readonly Source[]
   }[]
   readonly checks: readonly Source[]
+}
+
+export async function verifyConsumers(plan: VerifiedPlan, position: number) {
+  if (!plan.consumers) return
+  const active = await plan.consumers()
+  const retained = new Set(plan.starts.filter((s) => s.position <= position).map((s) => s.release))
+  if (position === plan.history.steps.length) retained.add(plan.digest)
+  requireThat(
+    Array.isArray(active) && active.every((id) => retained.has(id)),
+    'UNQUALIFIED_CONSUMER',
+    'A running or resumable consumer was not rehearsed at this position. Refresh the inventory and requalify.'
+  )
 }
 
 type Checkpoint = (client: Client, step: Step) => Promise<void>
@@ -62,7 +89,7 @@ export async function assertions(client: Client, checks: readonly Source[]) {
 
 // The consumers explicitly retained by the builder must keep working from
 // their supported position onwards. The new app starts at the final step.
-function checksAt(plan: VerifiedPlan, position: number) {
+export function checksAt(plan: VerifiedPlan, position: number) {
   const checks = new Map<string, Source>()
   for (const start of plan.starts)
     if (start.position <= position) for (const check of start.checks) checks.set(check.sql, check)
@@ -242,15 +269,7 @@ async function run(client: Client, history: History, mode: Mode) {
     state.go('lock')
     await lock(client)
     state.go('locked')
-    if ('plan' in mode) {
-      const observed = await currentTarget(client)
-      requireThat(observed.key === mode.target, 'WRONG_TARGET', 'The selected database or role changed.')
-      requireThat(
-        observed.version === mode.plan.version,
-        'SERVER_VERSION',
-        'The selected PostgreSQL version was not qualified.'
-      )
-    }
+    if ('plan' in mode) await verifyTarget(client, mode.target, mode.plan.version)
     const before = await prefix(client, history)
     if (inspecting) requireThat(!before.count, 'NONEMPTY_START', 'Qualification requires clean replay.')
     if (qualified && before.attempt)
@@ -281,19 +300,26 @@ async function run(client: Client, history: History, mode: Mode) {
         `Observed structure differs from qualified position ${before.count}. Inspect the target before retrying.`
       )
     }
-    // The observed position can already be the last one. An unrelated
-    // build with identical SQL must not claim readiness or switch traffic.
-    if (qualified && before.count > 0) {
+    // An exact SQL prefix and catalog select the rehearsed upgrade. The
+    // release which wrote a row is useful for retries, not a list of callers.
+    const unbound = qualified && before.initialized && !(await projectBinding(client, qualified.scope))
+    if (qualified && before.count > 0 && before.lastRelease !== qualified.digest) {
       requireThat(
-        before.lastRelease === qualified.digest ||
-          qualified.starts.some(
-            (start) =>
-              start.position === before.count && before.lastRelease && start.writers.includes(before.lastRelease)
-          ),
+        qualified.bases.includes(before.count) || qualified.starts.some((start) => start.position === before.count),
         'UNQUALIFIED_START',
-        'Qualify an upgrade from the actual target prefix before applying this release.'
+        'Rehearse this database prefix with --base or retain a release at this position.'
       )
     }
+    if (unbound && before.count) {
+      // Older native ledgers did not bind a project or exclusions. Verify
+      // their actual writer once before attaching the missing scope.
+      requireThat(
+        qualified.starts.some((s) => s.position === before.count && s.release === before.lastRelease),
+        'UNBOUND_PROJECT',
+        'Retain the last native writer when first upgrading a beta.3 target.'
+      )
+    }
+    if (qualified) await verifyConsumers(qualified, before.count)
     if (qualified && next) await assertions(client, checksAt(qualified, before.count))
     if (mode.kind === 'status' && next) {
       state.go('missing')
@@ -307,8 +333,10 @@ async function run(client: Client, history: History, mode: Mode) {
         proof: undefined,
       }
     }
-    if (!before.initialized && mode.kind !== 'status') await initialize(client)
+    if (!before.initialized && mode.kind !== 'status') await initialize(client, qualified?.scope)
+    if (unbound && mode.kind === 'apply' && next) await transaction(client, () => bindProject(client, mode.plan.scope))
     for (const step of history.steps.slice(before.count)) {
+      if (qualified && step !== next) await verifyConsumers(qualified, step.position - 1)
       active = step
       state.go('apply')
       const expected = qualified?.proof.boundaries[step.position - 1]
@@ -358,6 +386,8 @@ async function run(client: Client, history: History, mode: Mode) {
       )
       await verifyProbes(client, qualified.queries)
       await assertions(client, checksAt(qualified, after.count))
+      if (unbound && mode.kind === 'apply' && !next)
+        await transaction(client, () => bindProject(client, qualified.scope))
     }
     state.go('verified')
     return {
@@ -371,14 +401,7 @@ async function run(client: Client, history: History, mode: Mode) {
     }
   } catch (error) {
     const message = reason(error)
-    const unknown =
-      state.state === 'executing' &&
-      !(error instanceof MigrationError) &&
-      (!error ||
-        typeof error !== 'object' ||
-        !('code' in error) ||
-        !/^[0-9A-Z]{5}$/u.test(String(error.code)) ||
-        /^(08|57P0)/u.test(String(error.code)))
+    const unknown = state.state === 'executing' && outcomeUnknown(error)
     state.go(unknown ? 'lost' : 'stop')
     if (error instanceof MigrationError) throw error
     throw new MigrationError(

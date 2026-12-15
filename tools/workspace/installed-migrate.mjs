@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { pathToFileURL, URL } from 'node:url'
 import { trace } from './trace.mjs'
 
 const [consumer, compiler, archive] = process.argv.slice(2)
@@ -61,8 +62,74 @@ function run(args, { status = 0, url } = {}) {
   return JSON.parse(status === 1 ? result.stderr : result.stdout)
 }
 
+// The preview owns this private PostgreSQL server. A separate database
+// represents an existing installation without a native migration ledger.
+async function verifyAdoption(url) {
+  const host = new Client({ connectionString: url })
+  await host.connect()
+  try {
+    await host.query('CREATE DATABASE existing TEMPLATE template0')
+  } finally {
+    await host.end()
+  }
+  const database = new URL(url)
+  database.pathname = '/existing'
+  const existing = database.href
+  const client = new Client({ connectionString: existing })
+  await client.connect()
+  try {
+    await client.query('CREATE TABLE account(id int PRIMARY KEY); INSERT INTO account VALUES(42)')
+    const bin =
+      process.env.PTS_PG_BIN ??
+      execFileSync(process.env.PG_CONFIG ?? 'pg_config', ['--bindir'], { encoding: 'utf8' }).trim()
+    const dump = join(root, 'schema.dump')
+    execFileSync(join(bin, 'pg_dump'), [
+      '--schema-only',
+      '--no-owner',
+      '--no-acl',
+      '--no-tablespaces',
+      '--file',
+      dump,
+      '--dbname',
+      existing,
+    ])
+    const project = join(root, 'baseline')
+    await mkdir(project)
+    const local = (...args) => git('-C', project, ...args)
+    local('init', '-q')
+    const here = ['--root', project]
+    const { file } = run(['baseline', dump, ...here])
+    assert.equal(file, 'db/migrations/000001_baseline.sql')
+    run(['refresh', ...here])
+    local('add', 'db')
+    local('-c', 'user.name=Package test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'adopt')
+    const appFile = join(root, 'application')
+    await writeFile(appFile, 'standalone')
+    const path = join(root, 'baseline.json')
+    const { digest, bases } = run(['qualify', '--app', appFile, '--out', path, '--base', 'HEAD', ...here])
+    assert.deepEqual(bases, [1])
+    const artifact = await api.readArtifact(path, digest)
+    const { key: target } = await api.inspectTarget(existing)
+    const input = { url: existing, target, artifact }
+    const args = [path, '--sha256', digest, '--target', target]
+    assert.equal(run(['apply', ...args], { url: existing, status: 1 }).code, 'CATALOG_DRIFT')
+    await assert.rejects(api.adopt({ ...input, target: 'other' }), (error) => error.code === 'WRONG_TARGET')
+    assert.equal((await api.adopt(input)).created, true)
+    assert.equal(run(['adopt', ...args], { url: existing }).created, false)
+    assert.equal((await api.adopt(input)).created, false)
+    assert.equal((await api.status(input)).status, 'complete')
+    assert.deepEqual((await client.query('TABLE account')).rows, [{ id: 42 }])
+    assert.deepEqual((await client.query('SELECT position,execution FROM _pts_migrate.applied')).rows, [
+      { position: 1, execution: 'baseline' },
+    ])
+  } finally {
+    await client.end()
+  }
+}
+
 const observed = await trace('migrate', [compiler, archive], async () => {
   await mkdir(app)
+  for (const removed of ['legacy', 'enroll']) assert.equal(run([removed], { status: 1 }).code, 'ARGUMENT')
   git('init', '-q', '-b', 'main')
   git('config', 'user.name', 'Package test')
   git('config', 'user.email', 'test@example.invalid')
@@ -164,6 +231,7 @@ const observed = await trace('migrate', [compiler, archive], async () => {
   const db = await api.openPreview(empty)
   try {
     const { url } = await db.refresh()
+    await verifyAdoption(url)
     const { key: target } = run(['target'], { url })
     const options = { target, url, artifact }
     const args = [path, '--sha256', artifact.sha256, '--target', target]
@@ -221,7 +289,13 @@ const observed = await trace('migrate', [compiler, archive], async () => {
     git('add', '.')
     git('commit', '-qm', 'enforce')
     const nextApp = createHash('sha256').update('new').digest('hex')
-    const next = await api.qualify(app, { application: nextApp, from: [artifact] })
+    const record = join(root, 'retained.json')
+    const { sha256 } = run(['retain', path, '--sha256', artifact.sha256, '--out', record])
+    const consumer = await api.readArtifact(record, sha256)
+    assert.equal((await api.retain(artifact)).sha256, sha256)
+    assert.ok(!Buffer.from(consumer.bytes).toString().includes('CREATE TABLE tags'))
+    await assert.rejects(api.apply({ ...options, artifact: consumer }), (error) => error.code === 'ARTIFACT_VERSION')
+    const next = await api.qualify(app, { application: nextApp, from: [consumer] })
     const input = { ...options, artifact: next }
     const accepted = { ...task, release: next.sha256 }
     assert.equal((await api.reconcileCleanup(accepted, [input])).phase, 'blocked')
@@ -251,7 +325,7 @@ const observed = await trace('migrate', [compiler, archive], async () => {
     assert.deepEqual(await api.activate(input, 1, controller), selected)
     assert.deepEqual(await controller.serving(), selected)
     // A parallel build from this very commit has identical migration
-    // bytes, but did not qualify the installed writer. Keep it off traffic.
+    // bytes without a rehearsed start at this position. Keep it off traffic.
     const parallel = await api.qualify(app, { application })
     await assert.rejects(
       api.activate({ ...input, artifact: parallel }, 2, controller),
@@ -318,6 +392,11 @@ const observed = await trace('migrate', [compiler, archive], async () => {
 })
 for (const expected of [
   'Admission.checking.checked.prepared',
+  'Adoption.observing.reject.held',
+  'Adoption.observing.match.recording',
+  'Adoption.observing.retry.checking',
+  'Adoption.checking.commit.committing',
+  'Adoption.committing.committed.adopted',
   'Preview.building.select.ready',
   'Preview.planning.reuse.building',
   'Preview.planning.extend.replaying',
@@ -340,4 +419,4 @@ for (const expected of [
   'Activation.observing.confirmed.serving',
 ])
   assert.ok(observed.has(expected), 'Missing runtime transition ' + expected)
-process.stdout.write('Installed migration CLI, release, concurrency and native query verified.\n')
+process.stdout.write('Installed migration CLI, adoption, retention, concurrency and native query verified.\n')

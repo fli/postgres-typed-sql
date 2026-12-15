@@ -8,7 +8,7 @@ import { hash } from '../src/io.js'
 import { inspectTarget } from '../src/ledger.js'
 import { probe, verifyProbes } from '../src/probes.js'
 import { withPreview } from '../src/preview.js'
-import { activate, apply, describeRelease, qualify, type Serving, type Controller } from '../src/release.js'
+import { activate, apply, describeRelease, qualify, retain, type Serving, type Controller } from '../src/release.js'
 import { failure, fixture } from './fixtures.js'
 
 test('observe the app actually served after a lost response, supersession and app-only rollback', async (t) => {
@@ -72,6 +72,13 @@ test('observe the app actually served after a lost response, supersession and ap
   await apply({ ...input, artifact: previous })
   assert.deepEqual(await activate({ ...input, artifact: previous }, 1, controller), selection)
   await apply(input)
+  await assert.rejects(
+    activate(input, 2, {
+      serving: async () => ({ generation: 1, release: previous.sha256, application: hash(next) }),
+      activateIfSelected: async () => assert.fail('unexpected application on earlier release'),
+    }),
+    failure('UNQUALIFIED_CONSUMER')
+  )
   selection = { generation: 3, application: hash(next), release: artifact.sha256 }
   await assert.rejects(activate(input, 2, controller), failure('ACTIVATION_HELD'))
   assert.equal((await controller.serving())?.application, hash(old))
@@ -81,7 +88,13 @@ test('observe the app actually served after a lost response, supersession and ap
   await assert.rejects(activate(input, 2, controller), failure('SUPERSEDED'))
   await assert.rejects(activate(input, 4, controller, artifact), failure('UNQUALIFIED_ROLLBACK'))
   selection = { ...selection, generation: 4, application: hash(old) }
-  assert.deepEqual(await activate(input, 4, controller, previous), selection)
+  const original = await retain(previous)
+  // A record with the right release ID but missing its native reader is
+  // different evidence, even when the altered bytes have their own digest.
+  const parsed = JSON.parse(Buffer.from(original.bytes).toString())
+  const bytes = Buffer.from(JSON.stringify({ ...parsed, queries: [] }))
+  await assert.rejects(activate(input, 4, controller, { bytes, sha256: hash(bytes) }), failure('UNQUALIFIED_ROLLBACK'))
+  assert.deepEqual(await activate(input, 4, controller, original), selection)
   assert.equal(switches, 3)
   assert.deepEqual(
     await withClient(
@@ -134,7 +147,7 @@ test('an intermediate break or untyped writer failure holds a release even when 
   const description = await describeRelease(release)
   assert.equal(committed, description.position * 2)
   assert.deepEqual(description.starts.map((s) => s.release).sort(), [reader.sha256, writer.sha256].sort())
-  const equivalent = await qualify(root, { application, from: [writer, reader] })
+  const equivalent = await qualify(root, { application, from: [await retain(writer), await retain(reader), reader] })
   assert.equal(equivalent.sha256, release.sha256)
   const invalid = { ...reader, bytes: writer.bytes }
   await assert.rejects(qualify(root, { application, from: [reader, invalid] }), failure('ARTIFACT_DIGEST'))
@@ -144,16 +157,34 @@ test('recompile retired typed consumers and preserve non-null guarantees through
   const { root, write, commit, git } = await fixture(t)
   await write('db/migrations/000001_tags.sql', 'CREATE TABLE tags(id integer primary key,colour text NOT NULL);')
   await write('colour.typed.sql', 'SELECT colour FROM tags WHERE id=:id')
-  await withPreview(root, async () => {})
+  const descriptor = await withPreview(
+    root,
+    async (selected) => selected.compilation?.analysis?.statements[0]?.descriptor
+  )
+  assert.ok(descriptor)
   commit('required colour')
   const previous = await qualify(root, { application: hash('old') })
   assert.equal((await qualify(root, { application: hash('old') })).sha256, previous.sha256)
+  const compact = await retain(previous)
+  const expected = JSON.parse(Buffer.from(compact.bytes).toString()).contracts.statements[0].descriptor
+  assert.deepEqual(expected.columns, [false])
+  assert.ok(!('text' in expected))
+  // Earlier releases stored the full compiler descriptor. Both inputs
+  // must enforce the same contract when the old source is gone.
+  const earlier = JSON.parse(Buffer.from(previous.bytes).toString())
+  earlier.format = 1
+  earlier.contracts.statements[0].descriptor = descriptor
+  const bytes = Buffer.from(JSON.stringify(earlier))
+  const old = await retain({ bytes, sha256: hash(bytes) })
+  assert.deepEqual(JSON.parse(Buffer.from(old.bytes).toString()).contracts.statements[0].descriptor, expected)
   git('rm', '-q', 'colour.typed.sql')
   const migration = 'db/migrations/000002_adjust.sql'
   await write(migration, 'ALTER TABLE tags ALTER COLUMN colour DROP NOT NULL;')
   await withPreview(root, async () => {})
   commit('remove query and relax column')
-  await assert.rejects(qualify(root, { application: hash('new'), from: [previous] }), failure('CHANGED_RESULT'))
+  for (const retained of [compact, old]) {
+    await assert.rejects(qualify(root, { application: hash('new'), from: [retained] }), failure('CHANGED_RESULT'))
+  }
   await write(migration, 'ALTER TABLE tags ADD display_name text;')
   await withPreview(root, async () => {})
   commit('remove query safely')

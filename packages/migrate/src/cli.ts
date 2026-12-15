@@ -5,7 +5,8 @@ import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import {
   apply,
-  enroll,
+  adopt,
+  baseline,
   capture,
   check,
   cleanup,
@@ -13,9 +14,7 @@ import {
   diff,
   inspectCleanup,
   inspectTarget,
-  legacyInventory,
-  legacySelection,
-  legacyStatus,
+  retain,
   newMigration,
   prepare,
   qualify,
@@ -28,14 +27,13 @@ import {
   writeArtifact,
   writeReader,
   type Contribution,
-  type LegacyFormat,
-  type LegacyRow,
   type Revision,
 } from './index.js'
-import { hash, MigrationError, reason, requireThat } from './io.js'
+import { hash, MigrationError, reason, requireThat, utf8 } from './io.js'
 
 const help = `pts-migrate <command> [--root project] [--json]
 
+  baseline <schema-dump>             Create a first draft from a plain schema-only pg_dump
   new <slug>                         Allocate a provisional SQL file
   history                            Show ordered SQL digests and execution modes
   refresh [--reader path]            Replay drafts and refresh schema and typed outputs
@@ -47,20 +45,21 @@ const help = `pts-migrate <command> [--root project] [--json]
   capture --base ref --out path [--source ref] [--id request]
   prepare --request path --head ref
   admit --request path --head ref --candidate ref
-  qualify --app path --out path [--at ref] [--from archive --from-sha256 digest]
+  qualify --app path --out path [--at ref] [--base ref] [--from archive --from-sha256 digest] [--external-schemas names]
+  retain <archive> --sha256 digest --out path
   target                             Identify the database at PTS_MIGRATE_URL
   status <archive> --sha256 digest --target key
-  enroll <archive> --sha256 digest --target key
+  adopt  <archive> --sha256 digest --target key
   apply  <archive> --sha256 digest --target key
-  legacy <directory> --format dbmate|versioned [--ledger path] [--boundary n] [--selection path]
 
-Only apply and enroll mutate a shared database. Capture and prepare never publish a Git ref.
+Only apply and adopt mutate a shared database. Capture and prepare never publish a Git ref.
 A pending status exits with 2. A refused or failed operation exits with 1.`
 
 const argv = process.argv.slice(2)
 const split = argv.indexOf('--')
 const childArgs = split < 0 ? [] : argv.slice(split + 1)
 const flags: Record<string, string[]> = {
+  baseline: [],
   new: [],
   history: [],
   refresh: ['reader'],
@@ -72,14 +71,14 @@ const flags: Record<string, string[]> = {
   capture: ['base', 'out', 'source', 'id'],
   prepare: ['request', 'head'],
   admit: ['request', 'head', 'candidate'],
-  qualify: ['app', 'out', 'at', 'from', 'from-sha256'],
+  qualify: ['app', 'out', 'at', 'base', 'from', 'from-sha256', 'external-schemas'],
+  retain: ['sha256', 'out'],
   target: [],
-  enroll: ['sha256', 'target'],
+  adopt: ['sha256', 'target'],
   apply: ['sha256', 'target'],
   status: ['sha256', 'target'],
-  legacy: ['ledger', 'boundary', 'format', 'selection'],
 }
-const one = new Set(['new', 'show', 'diff', 'enroll', 'apply', 'status', 'legacy'])
+const one = new Set(['baseline', 'new', 'show', 'diff', 'adopt', 'apply', 'status', 'retain'])
 const text = (value: unknown) => {
   requireThat(typeof value === 'string' && value.trim(), 'ARGUMENT', 'Expected a nonempty argument.')
   return value
@@ -147,6 +146,8 @@ async function run() {
   const root = await realpath(resolve(option('root') ?? '.'))
   const arg = () => text(positionals[1])
   switch (command) {
+    case 'baseline':
+      return { file: await baseline(root, utf8(await readFile(resolve(arg())), arg())) }
     case 'new':
       return { file: await newMigration(root, arg()) }
     case 'history': {
@@ -229,6 +230,8 @@ async function run() {
       const artifact = await qualify(root, {
         application: hash(await readFile(app)),
         ref: option('at'),
+        base: option('base'),
+        externalSchemas: option('external-schemas')?.split(','),
         from: previous,
       })
       await writeArtifact(output, artifact)
@@ -236,8 +239,12 @@ async function run() {
     }
     case 'target':
       return inspectTarget(database())
-    case 'enroll':
-      return enroll({
+    case 'retain': {
+      const artifact = await retain(await readArtifact(arg(), required('sha256')))
+      return { sha256: await writeArtifact(required('out'), artifact) }
+    }
+    case 'adopt':
+      return adopt({
         url: database(),
         target: required('target'),
         artifact: await readArtifact(arg(), required('sha256')),
@@ -249,22 +256,6 @@ async function run() {
       const result = await (command === 'apply' ? apply : status)({ url: database(), target, artifact })
       if (result.status === 'pending') process.exitCode = 2
       return result
-    }
-    case 'legacy': {
-      const boundary = option('boundary')
-      const directory = resolve(root, arg())
-      if (boundary) requireThat(/^\d+$/u.test(boundary), 'ARGUMENT', 'Expected integer phase boundary.')
-      const inventory = await legacyInventory(directory, required('format') as LegacyFormat, {
-        phaseBoundary: boundary ? Number(boundary) : undefined,
-      })
-      const selection = option('selection')
-      const selected = selection
-        ? legacySelection(inventory, (await json<{ deferredMigrations: string[] }>(selection)).deferredMigrations)
-        : inventory
-      const ledger = option('ledger')
-      const report = ledger ? legacyStatus(selected, await json<LegacyRow[]>(ledger)) : undefined
-      if (report && report.status !== 'complete') process.exitCode = 2
-      return { files: inventory.files.length, selected: selected.files.length, digest: selected.digest, report }
     }
   }
 }

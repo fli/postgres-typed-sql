@@ -8,7 +8,7 @@ import { startCluster, withClient } from '../src/database.js'
 import { hash } from '../src/io.js'
 import { inspectTarget } from '../src/ledger.js'
 import { openPreview, withPreview } from '../src/preview.js'
-import { apply, qualify, status, type Deployment } from '../src/release.js'
+import { apply, qualify, retain, status, type Deployment } from '../src/release.js'
 import { failure, fixture } from './fixtures.js'
 
 const trigger = `CREATE CONSTRAINT TRIGGER copy_line AFTER INSERT ON invoices
@@ -85,7 +85,7 @@ test('old writes are exercised at admission and every retained boundary even aft
   await withPreview(root, async () => {})
   commit('restore the effect too late')
   await qualify(root, { application: hash('current') })
-  await assert.rejects(qualify(root, { application: hash('current'), from: [prior] }), (error) => {
+  await assert.rejects(qualify(root, { application: hash('current'), from: [await retain(prior)] }), (error) => {
     assert.match(String(error), /old\.sql/u)
     assert.match(String(error), /000002_remove\.sql/u)
     return failure('EXERCISE_FAILED')(error)

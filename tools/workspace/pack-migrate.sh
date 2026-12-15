@@ -24,7 +24,11 @@ npm install --ignore-scripts --no-audit --no-fund "$1" "$2"
 node_modules/.bin/postgres-typed-sql --help > "$work/installed-help"
 cmp "$work/local-help" "$work/installed-help"
 cat > consumer.mts <<'TYPES'
-import {openPreview, activate, status, type Controller, type Deployment, type Revision} from 'postgres-typed-sql-migrate'
+import {openPreview, activate, status, adopt, retain, type Artifact, type Controller, type Deployment, type Revision} from 'postgres-typed-sql-migrate'
+export async function takeover(input:Deployment):Promise<Artifact> {
+  await adopt(input)
+  return retain(input.artifact)
+}
 export async function inspect(root:string,input:Deployment,controller:Controller) {
   const session = await openPreview(root)
   try {

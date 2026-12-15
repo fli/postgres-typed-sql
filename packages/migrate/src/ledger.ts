@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Client } from 'pg'
 import type { History, Step } from './history.js'
-import { identity, requireThat } from './io.js'
+import { identity, MigrationError, requireThat } from './io.js'
 import { serverVersion, withClient } from './database.js'
 
 export interface Target {
@@ -40,6 +40,19 @@ export async function lock(client: Client) {
   }
 }
 
+// A normal SQLSTATE means PostgreSQL returned a definite failure. A
+// disconnect or missing response cannot tell us which writes committed.
+export function outcomeUnknown(error: unknown) {
+  return (
+    !(error instanceof MigrationError) &&
+    (!error ||
+      typeof error !== 'object' ||
+      !('code' in error) ||
+      !/^[0-9A-Z]{5}$/u.test(String(error.code)) ||
+      /^(08|57P0)/u.test(String(error.code)))
+  )
+}
+
 export async function transaction<T>(client: Client, work: () => Promise<T>): Promise<T> {
   await client.query('BEGIN')
   try {
@@ -52,8 +65,39 @@ export async function transaction<T>(client: Client, work: () => Promise<T>): Pr
   }
 }
 
-export async function initialize(client: Client) {
-  await transaction(client, () => createLedger(client))
+export async function verifyTarget(client: Client, target: string, version: number) {
+  const actual = await currentTarget(client)
+  requireThat(actual.key === target, 'WRONG_TARGET', 'The selected database or role changed.')
+  requireThat(actual.version === version, 'SERVER_VERSION', 'The selected PostgreSQL version was not qualified.')
+}
+
+// Once bound, changing the project path or exclusions requires a separate
+// reviewed transfer. Identical SQL alone cannot change the catalog scope.
+export async function bindProject(client: Client, scope: string) {
+  await client.query(`CREATE TABLE _pts_migrate.project (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    scope text NOT NULL CHECK (scope ~ '^[0-9a-f]{64}$')
+  )`)
+  await client.query('INSERT INTO _pts_migrate.project(scope) VALUES ($1)', [scope])
+}
+
+export async function projectBinding(client: Client, expected: string) {
+  const { rows } = await client.query("SELECT to_regclass('_pts_migrate.project') IS NOT NULL AS bound")
+  if (!rows[0].bound) return false
+  const project = await client.query('SELECT scope FROM _pts_migrate.project')
+  requireThat(
+    project.rowCount === 1 && project.rows[0].scope === expected,
+    'PROJECT_SCOPE',
+    'The target belongs to a different project or application schema scope.'
+  )
+  return true
+}
+
+export async function initialize(client: Client, scope?: string) {
+  await transaction(client, async () => {
+    await createLedger(client)
+    if (scope) await bindProject(client, scope)
+  })
 }
 
 export async function createLedger(client: Client) {
@@ -128,19 +172,24 @@ export async function prefix(client: Client, history: History) {
       step &&
         applied.position === step.position &&
         applied.filename === step.file &&
+        /^[0-9a-f]{64}$/u.test(applied.release) &&
         applied.sha256 === step.sha256 &&
         (applied.execution === step.execution.kind ||
-          (i === 0 && step.execution.kind === 'transaction' && applied.execution === 'enrollment')) &&
+          (i === 0 &&
+            step.execution.kind === 'transaction' &&
+            ['baseline', 'enrollment'].includes(applied.execution))) &&
         applied.step_key === step.key,
       'DIVERGENT_HISTORY',
       `The target ledger differs at position ${i + 1}. Refusing to skip, reorder or overwrite a step.`
     )
   }
+  // Native beta.3 targets already carry this one-time proof. Preserve it
+  // without interpreting any of the application's previous migrations.
   const enrollment =
     rows[0]?.execution === 'enrollment'
       ? (
-          await client.query<{ source: string; observed: string; release: string }>(
-            `SELECT e.source,e.observed,a.release FROM _pts_migrate.enrollment e JOIN _pts_migrate.applied a USING(position) WHERE position=1`
+          await client.query<{ source: string; observed: string }>(
+            'SELECT source,observed FROM _pts_migrate.enrollment WHERE position=1'
           )
         ).rows[0]
       : undefined
@@ -169,17 +218,22 @@ export async function prefix(client: Client, history: History) {
   }
   return {
     initialized: true,
-    enrollment,
+    baseline: rows[0]?.execution === 'baseline',
     count: rows.length,
     attempt,
     lastRelease: rows.at(-1)?.release as string | undefined,
   }
 }
 
-export async function record(client: Client, step: Step, release: string) {
+export async function record(
+  client: Client,
+  step: Step,
+  release: string,
+  origin: Step['execution']['kind'] | 'baseline' = step.execution.kind
+) {
   await client.query(
     `INSERT INTO _pts_migrate.applied(position,filename,sha256,execution,step_key,release)
     VALUES($1,$2,$3,$4,$5,$6)`,
-    [step.position, step.file, step.sha256, step.execution.kind, step.key, release]
+    [step.position, step.file, step.sha256, origin, step.key, release]
   )
 }
