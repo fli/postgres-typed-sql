@@ -53,8 +53,11 @@ export async function transaction<T>(client: Client, work: () => Promise<T>): Pr
 }
 
 export async function initialize(client: Client) {
-  await transaction(client, () =>
-    client.query(`
+  await transaction(client, () => createLedger(client))
+}
+
+export async function createLedger(client: Client) {
+  await client.query(`
     CREATE SCHEMA _pts_migrate;
     CREATE TABLE _pts_migrate.applied (
       position integer PRIMARY KEY CHECK(position>0),
@@ -100,7 +103,6 @@ export async function initialize(client: Client) {
       IF NOT FOUND THEN RAISE EXCEPTION 'Backfill requires a migration attempt'; END IF;
     END
     $proc$;`)
-  )
 }
 
 export interface Attempt {
@@ -127,12 +129,27 @@ export async function prefix(client: Client, history: History) {
         applied.position === step.position &&
         applied.filename === step.file &&
         applied.sha256 === step.sha256 &&
-        applied.execution === step.execution.kind &&
+        (applied.execution === step.execution.kind ||
+          (i === 0 && step.execution.kind === 'transaction' && applied.execution === 'enrollment')) &&
         applied.step_key === step.key,
       'DIVERGENT_HISTORY',
       `The target ledger differs at position ${i + 1}. Refusing to skip, reorder or overwrite a step.`
     )
   }
+  const enrollment =
+    rows[0]?.execution === 'enrollment'
+      ? (
+          await client.query<{ source: string; observed: string; release: string }>(
+            `SELECT e.source,e.observed,a.release FROM _pts_migrate.enrollment e JOIN _pts_migrate.applied a USING(position) WHERE position=1`
+          )
+        ).rows[0]
+      : undefined
+  requireThat(
+    rows[0]?.execution !== 'enrollment' ||
+      (enrollment && /^[0-9a-f]{64}$/.test(enrollment.source) && /^[0-9a-f]{64}$/.test(enrollment.observed)),
+    'DIVERGENT_HISTORY',
+    'The enrollment evidence is missing or invalid.'
+  )
   const attempts = await client.query<Attempt>(
     'SELECT position,step_key,definition,release,processed,batch FROM _pts_migrate.attempt'
   )
@@ -150,7 +167,13 @@ export async function prefix(client: Client, history: History) {
       'An unresolved operation belongs to a different migration.'
     )
   }
-  return { initialized: true, count: rows.length, attempt, lastRelease: rows.at(-1)?.release as string | undefined }
+  return {
+    initialized: true,
+    enrollment,
+    count: rows.length,
+    attempt,
+    lastRelease: rows.at(-1)?.release as string | undefined,
+  }
 }
 
 export async function record(client: Client, step: Step, release: string) {

@@ -18,7 +18,7 @@ npm install --save-dev --save-exact postgres-typed-sql-migrate
 npx pts-migrate --help
 ```
 
-To reproduce this release, install `postgres-typed-sql@0.1.0-beta.39` with `postgres-typed-sql-migrate@0.1.0-beta.2`. Upgrade them together when the compiler requirement changes. The migration tool takes an exact peer dependency on the matching compiler. The CLI also checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. A package manager may only warn about an incompatible peer. The migration package adds no runtime dependency to applications using only the public compiler.
+To reproduce this release, install `postgres-typed-sql@0.1.0-beta.39` with `postgres-typed-sql-migrate@0.1.0-beta.3`. Upgrade them together when the compiler requirement changes. The migration tool takes an exact peer dependency on the matching compiler. The CLI also checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. A package manager may only warn about an incompatible peer. The migration package adds no runtime dependency to applications using only the public compiler.
 
 ## Try it locally
 
@@ -203,6 +203,8 @@ Pass a retained artifact as the fourth argument and a new generation for an appl
 
 **Ordinary SQL.** One file is one transaction with its completion row. PostgreSQL refuses commands that cannot be used in that block. The runner never falls back to executing a failed file outside the transaction. Use ordinary raw SQL for transactional data fixes.
 
+Use `ANALYZE` after loading a staging table if later statements need fresh planner statistics. The runner rejects `VACUUM` and `VACUUM ANALYZE` because PostgreSQL requires them to run outside a transaction.
+
 On the actual target, each retained release's checks apply from its starting position onwards. The new application's checks apply at the final position. When checks are due, the runner flushes pending deferred constraints, switches the open transaction to read-only and checks its uncommitted changes before committing the completion row. A failed check rolls back that file. A later retry reuses earlier commits. Checks also run when reconciling an already complete target. Keep checks inexpensive enough to run with locks held.
 
 A standalone concurrent index can already exist when a check fails. Its attempt remains available for inspection. A backfill checks retained invariants before committing each batch. Sequence counters, external effects and nontransactional user-defined functions do not gain transactional semantics through this package.
@@ -243,5 +245,40 @@ Store known follow-up work with the owning application. Include the change ident
 `legacy <directory> --format dbmate|versioned` inventories existing files without renaming or executing them. Add `--ledger <json>` for observed rows. A timestamp-only row is reported as version-only evidence. `--selection <json>` takes an exact trailing dbmate `deferredMigrations` list. For versioned histories, `--boundary N` applies the existing expand/contract naming rule after N. An earlier pending contract with later expansions is reported as blocked. Gaps in the original filenames are preserved.
 
 Use `legacyInventory` and `legacyStatus` with the application's existing checksum policy for approved historical mismatches. The CLI has no blanket checksum override. The adapter reports non-SQL entries without executing them. Keep the original runner responsible for historical phases, specialized retries, hooks and checksums. There is no automatic conversion of an existing database into the new ledger format.
+
+## Adopting a populated database
+
+An existing application can switch executors once. Keep the original runner responsible for completing the old data migrations. Stop it before enrollment. The new history begins with a reviewed, transactional migration that creates the same application structure and required reference data on a fresh database. Use separate steps for every subsequent change, including data-only corrections.
+
+Use the host API to qualify the transition. Pin the old inventory digest and the first migration's SHA-256 during review. Read both values from the reviewed source, independently of the target. The builder reads the versioned files and first step again from the selected Git commit.
+
+```js
+const artifact = await qualify(root, {
+  application,
+  externalSchemas: ['jobs'],
+  enrollment: {
+    directory: 'history',
+    schema: 'public',
+    table: 'schema_history',
+    inventoryDigest: reviewedInventory,
+    baselineSha256: reviewedFirstStep,
+  },
+})
+const deployment = { url, target, artifact }
+const receipt = await enroll(deployment)
+await apply(deployment)
+```
+
+For an existing database, `pts-migrate enroll <archive> --sha256 <digest> --target <key>` runs the same enrollment operation. For a new database use `apply` directly. It runs the first migration. After enrollment, `apply` starts with the second migration. Deployment still needs `status` and its ordinary application checks. Enrollment alone never switches traffic.
+
+The versioned ledger must have `version`, `script`, `type`, boolean `success` and `checksum` columns. The inventory covers SQL, JavaScript and TypeScript. Use `phaseBoundary` for an original phase naming policy. Every version needs a single successful row and its original MD5 checksum. A known first-version baseline can be pinned by `baseline: { version, script }` with a null checksum. An approved older build needs an entry in `previous` with its exact version, script, type, lowercase 32-digit applied checksum and review reason. The pinned inventory also identifies the corresponding current bytes. A version-only ledger is insufficient.
+
+Enrollment takes the deployment lock, verifies the selected database, role and exact server version, locks the old ledger against writes, and compares every row and the first catalog boundary. One transaction records a distinct `enrollment` origin plus digests of the source inventory and actual rows. The original ledger stays intact. Retry a lost response with the identical artifact. A fresh install, a different enrollment and a partially applied old history cannot be enrolled this way. Once every target is enrolled, omit `enrollment` on future qualifications and keep the initial migration unchanged.
+
+Rehearse both paths with application-specific data checks. The operator must establish that the reviewed first migration builds an equivalent starting point. Catalog identity alone cannot prove a backfill, compare arbitrary data or guarantee the contents of a seed. As with ordinary releases, protect the migration role and its evidence from alternate writers.
+
+### Application schema boundaries
+
+The default catalog covers all non-system schemas except the runner's own ledger. A builder can explicitly name independently managed schemas with `externalSchemas`. The list is frozen in the artifact, retained releases must agree, and no application migration may leave any of those schemas in its clean replay. Changes inside those namespaces do not cause deployment drift. All other namespaces, including `public`, stay checked. This scopes catalog comparison. Use database grants to separate administrative authority and exercise cross-schema integrations independently. A database-wide cleanup inspection still reports observations from the whole database.
 
 See [the installed package exercise](https://github.com/fli/postgres-typed-sql/blob/main/tools/workspace/installed-migrate.mjs) and [runtime evidence](https://github.com/fli/postgres-typed-sql/blob/main/docs/runtime-evidence.md) for working examples of the host and target APIs.

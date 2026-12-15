@@ -6,7 +6,7 @@ import test from 'node:test'
 import { openImmutableProject } from 'postgres-typed-sql/reader'
 import { withClient } from '../src/database.js'
 import { classify, history, newMigration, readHistory, suffix } from '../src/history.js'
-import { check, openPreview } from '../src/preview.js'
+import { check, openPreview, withPreview } from '../src/preview.js'
 import { writeReader } from '../src/project.js'
 import { failure, fixture } from './fixtures.js'
 
@@ -31,7 +31,6 @@ test('only the authored tail may move and PostgreSQL determines top-level execut
   })
   await assert.rejects(classify({ ...source, sql: source.sql + ' drop table tags;' }), failure('INDEX_SHAPE'))
   await assert.rejects(classify({ ...source, sql: 'commit;' }), failure('UNSUPPORTED_SQL'))
-  await assert.rejects(classify({ ...source, sql: 'VACUUM tags;' }), failure('UNSUPPORTED_SQL'))
   await assert.rejects(history([source]), failure('HISTORY_ORDER'))
   const next = await history([...previous.steps, source])
   assert.equal(suffix(previous, next)[0]?.file, source.file)
@@ -40,6 +39,27 @@ test('only the authored tail may move and PostgreSQL determines top-level execut
   assert.throws(() => suffix(previous, edited), failure('HISTORY_CHANGED'))
   await write('db/migrations/000001_duplicate.sql', 'select 1')
   await assert.rejects(readHistory(root), failure('HISTORY_ORDER'))
+})
+
+test('ANALYZE can collect statistics inside a migration, but VACUUM cannot run there', async (t) => {
+  const { root, write } = await fixture(t)
+  const file = '000001_stats.sql'
+  for (const sql of ['VACUUM tags;', 'VACUUM ANALYZE tags;', 'ANALYZE tags; VACUUM (ANALYZE) tags;']) {
+    await assert.rejects(classify({ file, sql }), failure('UNSUPPORTED_SQL'))
+  }
+  assert.deepEqual(await classify({ file, sql: 'ANALYZE;' }), { kind: 'transaction' })
+  assert.deepEqual(await classify({ file, sql: 'ANALYSE (VERBOSE false) tags(id);' }), { kind: 'transaction' })
+  await write(
+    'db/migrations/' + file,
+    `CREATE TEMP TABLE staged(id int) ON COMMIT DROP;
+     INSERT INTO staged VALUES (1);
+     ANALYZE pg_temp.staged;
+     CREATE TABLE observed AS SELECT reltuples FROM pg_class WHERE oid = 'pg_temp.staged'::regclass;`
+  )
+  await withPreview(root, async ({ url }) => {
+    const result = await withClient(url, (client) => client.query('SELECT reltuples FROM observed'))
+    assert.deepEqual(result.rows, [{ reltuples: 1 }])
+  })
 })
 
 test('one preview owns the native database and typed reader for an exact draft revision', async (t) => {

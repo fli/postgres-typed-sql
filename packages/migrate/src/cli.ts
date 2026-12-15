@@ -5,6 +5,7 @@ import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import {
   apply,
+  enroll,
   capture,
   check,
   cleanup,
@@ -49,10 +50,11 @@ const help = `pts-migrate <command> [--root project] [--json]
   qualify --app path --out path [--at ref] [--from archive --from-sha256 digest]
   target                             Identify the database at PTS_MIGRATE_URL
   status <archive> --sha256 digest --target key
+  enroll <archive> --sha256 digest --target key
   apply  <archive> --sha256 digest --target key
   legacy <directory> --format dbmate|versioned [--ledger path] [--boundary n] [--selection path]
 
-Only apply mutates a shared database. Capture and prepare never publish a Git ref.
+Only apply and enroll mutate a shared database. Capture and prepare never publish a Git ref.
 A pending status exits with 2. A refused or failed operation exits with 1.`
 
 const argv = process.argv.slice(2)
@@ -72,11 +74,12 @@ const flags: Record<string, string[]> = {
   admit: ['request', 'head', 'candidate'],
   qualify: ['app', 'out', 'at', 'from', 'from-sha256'],
   target: [],
+  enroll: ['sha256', 'target'],
   apply: ['sha256', 'target'],
   status: ['sha256', 'target'],
   legacy: ['ledger', 'boundary', 'format', 'selection'],
 }
-const one = new Set(['new', 'show', 'diff', 'apply', 'status', 'legacy'])
+const one = new Set(['new', 'show', 'diff', 'enroll', 'apply', 'status', 'legacy'])
 const text = (value: unknown) => {
   requireThat(typeof value === 'string' && value.trim(), 'ARGUMENT', 'Expected a nonempty argument.')
   return value
@@ -233,6 +236,12 @@ async function run() {
     }
     case 'target':
       return inspectTarget(database())
+    case 'enroll':
+      return enroll({
+        url: database(),
+        target: required('target'),
+        artifact: await readArtifact(arg(), required('sha256')),
+      })
     case 'apply':
     case 'status': {
       const target = required('target')
