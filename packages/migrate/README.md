@@ -5,20 +5,22 @@ Write SQL in `db/migrations`. PostgreSQL builds the worktree database and render
 Install the matching pair in your project with pnpm or npm. Keep the compiler in dependencies if your application imports its runtime. Check in the lockfile so other contributors and CI use the same versions.
 
 ```sh
-pnpm add --save-exact postgres-typed-sql
-pnpm add --save-dev --save-exact postgres-typed-sql-migrate
+pnpm add --save-exact postgres-typed-sql@0.1.0-beta.39
+pnpm add --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.4
 pnpm exec pts-migrate --help
 ```
 
 With npm, run
 
 ```sh
-npm install --save-exact postgres-typed-sql
-npm install --save-dev --save-exact postgres-typed-sql-migrate
+npm install --save-exact postgres-typed-sql@0.1.0-beta.39
+npm install --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.4
 npx pts-migrate --help
 ```
 
-To reproduce this release, install `postgres-typed-sql@0.1.0-beta.39` with `postgres-typed-sql-migrate@0.1.0-beta.4`. Upgrade them together when the compiler requirement changes. The migration tool takes an exact peer dependency on the matching compiler. The CLI also checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. A package manager may only warn about an incompatible peer. The migration package adds no runtime dependency to applications using only the public compiler.
+The migration tool requires the exact compiler version above. A package manager's release age policy can select an older compiler and only warn about the mismatch. Keep both pins and review the lockfile and any workspace policy changes. The CLI checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. Applications using only the public compiler have no dependency on this package.
+
+Upgrading from beta.3? [Read the transition instructions](#upgrading-a-beta3-installation) before changing runners. Beta.4 replaces `enroll` with a separate baseline release and `adopt`.
 
 ## Try it locally
 
@@ -293,7 +295,9 @@ pts-migrate baseline "$dump"
 
 `baseline` creates `db/migrations/000001_baseline.sql` only in an empty migration history. It removes the paired psql framing, scopes restore settings to the transaction and leaves the runner's deadlines in force. Review the SQL before executing it. A dump can contain executable code. Handle extensions, grants, ownership and any application-specific prerequisites explicitly. A former migration table in a managed schema is an ordinary table in this comparison. Its rows stay in place and play no role in adoption.
 
-Include required reference rows in ordinary SQL in that file. Put the invariants that must hold on both fresh and populated databases in `db/checks/*.sql`. For example, a price must refer to a supported denomination with the correct precision. Prefer constraints for relationships PostgreSQL can enforce. If replay populates application tables, adoption requires checks. Only the supplied assertions establish data facts. A matching catalog cannot tell whether a historical correction ran.
+Prefer a schema-only baseline. If both paths need data initialization, use a subsequent transactional migration that reconciles existing values, rejects conflicts and verifies the result. Run it after adoption or fresh installation. Use constraints for persistent relationships. A schema-only baseline needs no `db/checks` directory.
+
+If baseline replay itself populates application tables, adoption requires read-only `db/checks/*.sql` assertions. These run on the actual database. Verify the data the application needs, including any required rows that could be missing. The runner cannot infer which rows matter or whether an assertion covers them. Matching catalogs alone cannot establish that a historical data correction ran.
 
 ```sh
 pts-migrate refresh

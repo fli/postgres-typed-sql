@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       packages:
-        description: Public packages to publish under beta
+        description: Public packages to publish
         required: true
         type: choice
         default: compiler
@@ -16,6 +16,18 @@ on:
           - compiler
           - migrate
           - both
+      channel:
+        description: Primary npm tag (latest also requests beta for beta versions)
+        required: true
+        type: choice
+        default: beta
+        options:
+          - beta
+          - latest
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
 
 permissions:
   actions: read
@@ -103,8 +115,13 @@ jobs:
           if [[ "$PACKAGES" != compiler ]]; then
             gh run download "$RUN_ID" --name npm-migrate --dir artifacts/npm-pack/migrate
           fi
+      - name: Refuse an outdated release on a rerun
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
       - name: Verify and publish tested packages
         env:
           TESTED_COMPILER: ${{ needs.verify.outputs.compiler }}
           TESTED_MIGRATION: ${{ needs.verify.outputs.migration }}
-        run: node tools/release/publish.mjs "$PACKAGES" "$GITHUB_SHA"
+          CHANNEL: ${{ inputs.channel }}
+        run: node tools/release/publish.mjs "$PACKAGES" "$GITHUB_SHA" "$CHANNEL"

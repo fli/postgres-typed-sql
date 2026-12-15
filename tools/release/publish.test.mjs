@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { Buffer } from 'node:buffer'
 import { fileURLToPath, URL } from 'node:url'
-import { compilerPeer, publishSelected, selectedPackage, selectRelease } from './publish.mjs'
+import { compilerPeer, publishChannel, publishSelected, selectedPackage, selectRelease } from './publish.mjs'
 
 test('publication reconciles a lost response from the recorded archive and refuses different registry bytes', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pts-registry-'))
@@ -83,6 +83,67 @@ async function serveRegistry(t, respond) {
   t.after(() => server.close())
   return 'http://127.0.0.1:' + server.address().port + '/'
 }
+
+test('a latest release verifies the archive first, reconciles both tags and makes retries read-only', async (t) => {
+  const selection = { name: 'example', version: '1.0.0-beta.4', integrity: 'sha512-release', tarball: 'pkg.tgz' }
+  const { version, integrity } = selection
+  const old = '1.0.0-beta.3'
+  let published = false
+  const tags = { latest: old, beta: old }
+  const time = { [old]: '2026-01-01', [version]: '2026-01-02' }
+  const writes = []
+  let waits = 0
+  const timer = { now: () => 0, wait: () => waits++ }
+  const base = await serveRegistry(t, (req, res) => {
+    if (!published) return res.writeHead(404).end()
+    if (req.url === '/example/' + version)
+      return res.end(JSON.stringify({ name: selection.name, version, dist: { integrity } }))
+    if (req.url !== '/example') return res.writeHead(400).end()
+    res.end(JSON.stringify({ 'dist-tags': tags, time, versions: { [version]: { dist: { integrity } } } }))
+  })
+  const submit = (args) => {
+    writes.push(args)
+    if (args[0] === 'publish') {
+      published = true
+      tags.latest = version
+    } else {
+      tags.beta = version
+      throw new Error('Lost acknowledgement')
+    }
+  }
+  const release = () => publishChannel(selection, 'latest', submit, base, timer)
+  await assert.rejects(publishChannel(selection, 'other', submit, base, timer), /Unknown npm channel/u)
+  assert.deepEqual(await release(), { result: 'confirmed', beta: true })
+  assert.deepEqual(await release(), { result: 'already present', beta: true })
+  assert.deepEqual(writes, [
+    ['publish', 'pkg.tgz', '--access', 'public', '--provenance', '--tag', 'latest', '--registry', base],
+    ['dist-tag', 'add', 'example@' + version, 'beta', '--registry', base],
+  ])
+  tags.beta = old
+  let attempted = 0
+  const refused = await publishChannel(
+    selection,
+    'latest',
+    () => {
+      attempted++
+      throw new Error('Missing dist-tag permission')
+    },
+    base,
+    timer
+  )
+  assert.deepEqual(refused, { result: 'already present', beta: false })
+  assert.equal(attempted, 1)
+  assert.ok(waits > 0)
+  time[old] = '2026-01-03'
+  await assert.rejects(release(), /newer or unknown beta/u)
+  tags.latest = old
+  await assert.rejects(release(), /Cannot verify latest/u)
+  assert.equal(writes.length, 2)
+  published = false
+  assert.deepEqual(await publishChannel(selection, 'beta', submit, base, timer), { result: 'confirmed' })
+  assert.equal(writes.length, 3)
+  assert.equal(writes[2][6], 'beta')
+})
 
 test('npm processing can outlast three minutes after an acknowledgment or a lost response', async (t) => {
   const selection = { name: 'example', version: '1.0.0', integrity: 'sha512-published' }
