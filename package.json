@@ -21,7 +21,8 @@
     "test:build": "pnpm -r run test:build",
     "test": "pnpm -r run test",
     "test:migrate": "pnpm scan:independence && pnpm lint && pnpm format:check && pnpm build && pnpm --filter @postgres-typed-sql/migrate typecheck && pnpm --filter @postgres-typed-sql/migrate test:build && pnpm --filter @postgres-typed-sql/migrate test",
-    "test:all": "pnpm scan:independence && pnpm lint && pnpm format:check && pnpm build && pnpm typecheck && pnpm test:build && pnpm test && pnpm pack:check && pnpm pack:check:direct && pnpm pack:check:migrate && node --test tools/release/*.test.mjs tools/workspace/*.test.mjs",
+    "test:all": "pnpm scan:independence && pnpm lint && pnpm format:check && pnpm build && pnpm typecheck && pnpm test:build && node tools/workspace/test-postgres.mjs",
+    "test:postgres": "pnpm test && pnpm pack:check && pnpm pack:check:direct && pnpm pack:check:migrate && node --test tools/release/*.test.mjs tools/workspace/*.test.mjs",
     "pack:check": "pnpm --filter postgres-typed-sql pack:check",
     "pack:check:direct": "pnpm --filter postgres-typed-sql pack:check:direct",
     "pack:check:migrate": "sh tools/workspace/pack-migrate.sh"

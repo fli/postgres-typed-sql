@@ -10,7 +10,7 @@ The root and [engine build](packages/engine-build/) are private. pnpm orders the
 
 Use Node 22.15 or later for the workspace and pnpm 10.13.1. CI uses Node 24. The public compiler still supports Node 20.19. The first engine build uses Docker. Migration tests need a non-root Unix account, Git with `merge-file --object-id`, and native PostgreSQL 18 server and client tools. Set `PTS_PG_BIN` to the directory containing `initdb`, `postgres` and `pg_dump` if `pg_config --bindir` selects another version.
 
-Run commands at the workspace root. Point `POSTGRES_TYPED_SQL_TEST_URL` at a disposable PostgreSQL 18 database before the full suite.
+Run commands at the workspace root. `pnpm test:all` creates its own disposable PostgreSQL 18 database by default. Set `POSTGRES_TYPED_SQL_TEST_URL` only to select another dedicated test database, as CI does. The tests write to it.
 
 ```sh
 pnpm setup:worktree
