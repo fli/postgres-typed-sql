@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { cp, mkdtemp, readFile, readdir, realpath, rm, writeFile, stat, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -433,4 +434,34 @@ test('prepared deltas preserve prior versions and prune only recognized expired 
   assert.equal((await pruneCache(f.directory, 10)).files, 1)
   assert.equal(await readFile(unrelated, 'utf8'), 'mine')
   await assert.rejects(pruneCache(f.directory, 0))
+})
+
+test('inline compilation is independent of config modules and binds generation to the verified schema bytes', async (t) => {
+  const f = await fixture(t)
+  await writeFile(f.config, "throw new Error('must not evaluate this project module')")
+  const sql = await readFile(f.schema)
+  const sha256 = createHash('sha256').update(sql).digest('hex')
+  const config = {
+    rootDir: f.root,
+    schema: f.schema,
+    naming: { parameterProperties: 'preserve' },
+    cache: { deterministic: true },
+  } as const
+  const output = join(f.root, 'postgres-typed-sql.types.ts')
+  const options = {
+    expectedSchema: [{ path: f.schema, sha256 }],
+    expectedGeneration: { rootDir: f.root, typesOutput: output },
+    outputs: { analysis: true, generate: true, provenance: true },
+  } as const
+  await assert.rejects(compileProject({ ...config, typesOutput: f.source }, options), /generation destinations/u)
+  assert.equal(await readFile(f.source, 'utf8'), f.sql)
+  await assert.rejects(
+    compileProject(config, { ...options, expectedSchema: [{ path: f.schema, sha256: '0'.repeat(64) }] }),
+    /schema inputs/u
+  )
+  await assert.rejects(stat(output), { code: 'ENOENT' })
+  const result = await compileProject(config, options)
+  assert.equal(result.provenance?.profile.naming?.parameterProperties, 'preserve')
+  assert.equal(result.analysis?.statements.length, 2)
+  assert.ok((await stat(output)).size > 0)
 })

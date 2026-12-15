@@ -111,8 +111,11 @@ export async function openQueryProject(
 }
 
 /** Generation already has a resolved config. Pass it to an isolated worker over IPC. */
-export function openGenerationProject(config: ResolvedPostgresTypedSqlConfig) {
-  return startProject(resolve(config.rootDir, 'postgres-typed-sql.config.mjs'), {}, config)
+export function openGenerationProject(
+  config: ResolvedPostgresTypedSqlConfig,
+  options: Pick<QueryProjectOptions, 'configDependencies'> & { readonly signal?: ProjectSignal } = {}
+) {
+  return startProject(resolve(config.rootDir, 'postgres-typed-sql.config.mjs'), options, config)
 }
 
 async function startProject(

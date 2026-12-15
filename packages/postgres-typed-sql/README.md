@@ -261,6 +261,26 @@ smaller artifact. A live revision supports the same selection with
 `revision.write(file, 'declarations')`. Single-output packs require a compatible reader
 and reject requests for the omitted output.
 
+A build coordinator can pass a configuration object directly. To bind generation
+to a verified schema, supply `expectedSchema` in load order. Each entry contains
+an absolute path and the SHA-256 of the file bytes. `expectedGeneration` also
+checks the resolved root and types destination before generation.
+
+```js
+const checked = await compileProject(
+  { rootDir, schema: 'db/schema.sql', cache: { deterministic: true } },
+  {
+    expectedSchema: [{ path: absoluteSchemaPath, sha256: verifiedDigest }],
+    expectedGeneration: { rootDir, typesOutput: absoluteTypesPath },
+    outputs: { analysis: true, provenance: true, generate: 'check' },
+  }
+)
+```
+
+`checked.provenance.profile` records naming, extensions and JSONB contracts
+for a consumer that must reanalyze existing queries on another schema. Supply
+the SQL sources and referenced projection files separately.
+
 ### Read a previously verified revision
 
 A coordinator that has already verified an immutable input revision can pass the pack
