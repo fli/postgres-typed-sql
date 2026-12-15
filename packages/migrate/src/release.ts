@@ -144,13 +144,18 @@ type Retained = Awaited<ReturnType<typeof open>>
 
 // Applications with the same verified prefix share the populated replay.
 // Their distinct query contracts, checks and permitted writers still matter.
-async function retainedGroups(inputs: readonly Artifact[], current: History) {
+async function retainedGroups(inputs: readonly Artifact[], current: History, project: string) {
   const groups = new Map<string, Retained[]>()
   const seen = new Set<string>()
   for (const input of [...inputs].sort((a, b) => (a.sha256 < b.sha256 ? -1 : a.sha256 > b.sha256 ? 1 : 0))) {
     // Verify even repeated digests before coalescing their work.
     const retained = await open(input, false)
     const { digest, history } = retained.plan
+    requireThat(
+      retained.data.source.project === project,
+      'PROJECT_SCOPE',
+      'Retained release ' + digest + ' belongs to a different database project.'
+    )
     if (seen.has(digest)) continue
     seen.add(digest)
     suffix(history, current)
@@ -288,7 +293,7 @@ export async function qualify(root: string, options: Qualification): Promise<Art
       const version = await withClient(db.url, serverVersion)
       state.go('checked')
       const starts: Payload['starts'] = []
-      for (const group of await retainedGroups(options.from ?? [], current))
+      for (const group of await retainedGroups(options.from ?? [], current, source.project))
         starts.push(...(await rehearse(cluster, group, directory.dir, current, proof, options)))
       const payload: Payload = {
         format: 1,

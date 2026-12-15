@@ -25,7 +25,15 @@ test('the native database is reclaimed even when a development session is killed
     {
       cwd: root,
       timeout: 20000,
-      env: { ...process.env, PGHOST: 'unused.invalid', PGUSER: 'unused', DATABASE_URL: 'unused' },
+      env: {
+        ...process.env,
+        PGHOST: 'unused.invalid',
+        PGUSER: 'unused',
+        PGSSLMODE: 'require',
+        PGSSLNEGOTIATION: 'direct',
+        PGOPTIONS: '-c default_transaction_read_only=on',
+        DATABASE_URL: 'unused',
+      },
     }
   )
   t.after(() => {

@@ -164,8 +164,11 @@ export async function startCluster(): Promise<Cluster> {
       })
       void exited.then(() => reject(new MigrationError('CLUSTER_START', reason)))
     })
+    // pg also consults the caller's environment for omitted URL fields.
+    // Scope these overrides to this private socket, never to deployment URLs.
+    const options = 'sslmode=disable&sslnegotiation=postgres&options=-ctimezone%3DUTC&client_encoding=UTF8'
     const url = (database: string) =>
-      `postgresql://pts@preview.invalid:5432/${database}?host=${encodeURIComponent(root)}`
+      `postgresql://pts@preview.invalid:5432/${database}?host=${encodeURIComponent(root)}&${options}`
     let sequence = 0
     const owned = new WeakMap<Scratch, string>()
     async function database(template?: Scratch): Promise<Scratch> {

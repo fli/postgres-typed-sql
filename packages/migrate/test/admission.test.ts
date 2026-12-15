@@ -216,6 +216,20 @@ test('a nested database project owns just its SQL while admission and release bi
   assert.equal(git('status', '--porcelain'), '')
 })
 
+test('identical SQL in sibling projects cannot authorize a cross-project upgrade or rollback', async (t) => {
+  const { root, write, commit } = await fixture(t)
+  for (const project of ['one', 'two']) {
+    await write(project + '/db/migrations/000001_tags.sql', 'CREATE TABLE tags(id integer);')
+    await withPreview(join(root, project), async () => {})
+  }
+  commit('independent databases')
+  const previous = await qualify(join(root, 'one'), { application: hash('one') })
+  await assert.rejects(
+    qualify(join(root, 'two'), { application: hash('two'), from: [previous] }),
+    failure('PROJECT_SCOPE')
+  )
+})
+
 test('inspection reads an old framed dump with trailing SQL without executing any statement', async (t) => {
   const { root, write, commit } = await fixture(t)
   const snapshot = 'db/schema.sql'
