@@ -5,6 +5,13 @@ import { serverVersion, withClient, withCluster, type Cluster } from './database
 import { verifyProbes, verifyRoutines, type Probe } from './probes.js'
 import { retainContracts, verifyContracts, type Contracts } from './contracts.js'
 import { exercise } from './exercises.js'
+import {
+  type EnrollmentProof,
+  type VersionedEnrollment,
+  enrollmentProof,
+  enrollVersioned,
+  scope,
+} from './enrollment.js'
 import { flow } from './flow.js'
 import { materialize, snapshot } from './git.js'
 import {
@@ -32,6 +39,8 @@ export interface Artifact {
 
 interface Payload {
   format: 1
+  externalSchemas?: readonly string[]
+  enrollment?: EnrollmentProof
   producer: string
   source: { commit: string; tree: string; project: string }
   application: string
@@ -48,6 +57,9 @@ interface Payload {
 }
 
 export interface Qualification extends ProjectOptions {
+  /** Independently administered schemas absent from every application boundary. */
+  readonly externalSchemas?: readonly string[]
+  readonly enrollment?: VersionedEnrollment
   /** The application artifact selected by the release builder. */
   readonly application: string
   readonly ref?: string
@@ -130,6 +142,7 @@ async function open(artifact: Artifact, requireProducer = true) {
   }
   const plan: VerifiedPlan = {
     digest,
+    externalSchemas: scope(data.externalSchemas),
     version: data.version,
     history: current,
     checks: data.checks,
@@ -144,7 +157,12 @@ type Retained = Awaited<ReturnType<typeof open>>
 
 // Applications with the same verified prefix share the populated replay.
 // Their distinct query contracts, checks and permitted writers still matter.
-async function retainedGroups(inputs: readonly Artifact[], current: History, project: string) {
+async function retainedGroups(
+  inputs: readonly Artifact[],
+  current: History,
+  project: string,
+  externalSchemas: readonly string[]
+) {
   const groups = new Map<string, Retained[]>()
   const seen = new Set<string>()
   for (const input of [...inputs].sort((a, b) => (a.sha256 < b.sha256 ? -1 : a.sha256 > b.sha256 ? 1 : 0))) {
@@ -155,6 +173,11 @@ async function retainedGroups(inputs: readonly Artifact[], current: History, pro
       retained.data.source.project === project,
       'PROJECT_SCOPE',
       'Retained release ' + digest + ' belongs to a different database project.'
+    )
+    requireThat(
+      identity(scope(retained.data.externalSchemas)) === identity(externalSchemas),
+      'EXTERNAL_SCHEMA',
+      'The retained release has a different application scope.'
     )
     if (seen.has(digest)) continue
     seen.add(digest)
@@ -280,23 +303,35 @@ export async function qualify(root: string, options: Qualification): Promise<Art
     'Supply the SHA-256 of the selected application artifact.'
   )
   const source = await snapshot(root, options.ref ?? 'HEAD')
-  const directory = await materialize(root, projectInputs(source.files))
+  const externalSchemas = scope(options.externalSchemas)
+  const request = options.enrollment && structuredClone(options.enrollment)
+  const directory = await materialize(root, request ? source.files : projectInputs(source.files))
   try {
     return await withCluster(async (cluster) => {
       state.go('freeze')
       const db = await cluster.database()
       const current = await readHistory(directory.dir)
-      const { proof } = await replay(db, current, 'qualify')
+      const enrollment = request ? await enrollmentProof(directory.dir, request, externalSchemas) : undefined
+      requireThat(
+        !enrollment ||
+          (current.steps[0]?.execution.kind === 'transaction' &&
+            current.steps[0].sha256 === enrollment.request.baselineSha256),
+        'ENROLLMENT_SOURCE',
+        'Enrollment requires the reviewed transactional first migration.'
+      )
+      const { proof } = await replay(db, current, 'qualify', undefined, externalSchemas)
       requireThat(proof, 'ARTIFACT_PROOF', 'Missing clean replay proof.')
       state.go('replayed')
       const revision = await evaluate(directory.dir, db, current, 'check', options)
       const version = await withClient(db.url, serverVersion)
       state.go('checked')
       const starts: Payload['starts'] = []
-      for (const group of await retainedGroups(options.from ?? [], current, source.project))
+      for (const group of await retainedGroups(options.from ?? [], current, source.project, externalSchemas))
         starts.push(...(await rehearse(cluster, group, directory.dir, current, proof, options)))
       const payload: Payload = {
         format: 1,
+        externalSchemas: externalSchemas.length ? externalSchemas : undefined,
+        enrollment,
         producer: await producer(),
         source: { commit: source.commit, tree: source.tree, project: source.project },
         application,
@@ -350,6 +385,8 @@ export async function describeRelease(artifact: Artifact) {
     producer: data.producer,
     version: data.version,
     position: plan.history.steps.length,
+    externalSchemas: data.externalSchemas,
+    enrollment: data.enrollment?.inventory.digest,
     history: plan.history.digest,
     revision: data.revision,
     schema: data.schema,
@@ -368,6 +405,13 @@ async function run({ url, target, artifact }: Deployment, mode: 'apply' | 'statu
   return reconcile(url, target, plan, mode)
 }
 
+/** Explicit one-time adoption of a populated, independently verified target.
+ * A normal apply never infers enrollment from the catalog. */
+export async function enroll({ url, target, artifact }: Deployment) {
+  const { plan, data } = await open(artifact)
+  return enrollVersioned(url, target, plan, data.enrollment)
+}
+
 export function status(input: Deployment) {
   return run(input, 'status')
 }
@@ -377,7 +421,7 @@ export function apply(input: Deployment) {
 
 export async function observeRelease<T>(
   { url, target, artifact }: Deployment,
-  work: (client: Client) => Promise<T>,
+  work: (client: Client, externalSchemas: readonly string[]) => Promise<T>,
   required?: Artifact
 ) {
   const [{ plan, data }, earlier] = await Promise.all([open(artifact), required ? open(required, false) : undefined])
@@ -389,12 +433,13 @@ export async function observeRelease<T>(
     requireThat(
       count > 0 &&
         earlier.data.source.project === data.source.project &&
+        identity(earlier.plan.externalSchemas) === identity(plan.externalSchemas) &&
         earlier.plan.proof.boundaries[count - 1]?.catalog === plan.proof.boundaries[count - 1]?.catalog,
       'WRONG_RELEASE',
       'The cleanup boundary differs from the accepted release.'
     )
   }
-  return withReconciled(url, target, plan, work)
+  return withReconciled(url, target, plan, (client) => work(client, plan.externalSchemas ?? []))
 }
 
 export interface Serving {

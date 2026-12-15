@@ -5,7 +5,7 @@ import { readHistory } from './history.js'
 import { identity, reason, requireThat } from './io.js'
 import { currentTarget, lock } from './ledger.js'
 import type { Client } from 'pg'
-import { observeRelease, type Artifact, type Deployment } from './release.js'
+import { describeRelease, observeRelease, type Artifact, type Deployment } from './release.js'
 import { replay } from './runner.js'
 
 /** A suggestion is a fresh catalog observation, never authorization to drop an object. */
@@ -28,8 +28,8 @@ export async function inspectCleanup(url: string, target: string) {
 
 /** Capture a known temporary object without treating its existence as a reason to drop it. */
 export async function cleanupSubject(deployment: Deployment, kind: string, ...path: string[]) {
-  return observeRelease(deployment, async (client) => {
-    const subject = (await catalog(client)).find(
+  return observeRelease(deployment, async (client, externalSchemas) => {
+    const subject = (await catalog(client, undefined, externalSchemas)).find(
       (item) => item.kind === kind && JSON.stringify(item.path) === JSON.stringify(path)
     )
     requireThat(subject, 'MISSING_SUBJECT', 'No such catalog object on the selected release.')
@@ -75,8 +75,13 @@ export async function reconcileCleanup(task: Obligation, deployments: readonly D
     try {
       const entry = deployments.find((d) => d.target === target)
       requireThat(entry, 'MISSING_TARGET', 'No current observation for this target.')
-      const inspect = async (client: Client) => {
-        const fact = (await catalog(client)).find((f) => factKey(f) === factKey(subject))
+      const inspect = async (client: Client, externalSchemas: readonly string[]) => {
+        requireThat(
+          !externalSchemas.includes(subject.path[0] ?? ''),
+          'EXTERNAL_SCHEMA',
+          'A cleanup subject cannot belong to an external schema.'
+        )
+        const fact = (await catalog(client, undefined, externalSchemas)).find((f) => factKey(f) === factKey(subject))
         if (!task.release) {
           requireThat(
             fact?.definition === subject.definition,
@@ -113,7 +118,7 @@ export async function reconcileCleanup(task: Obligation, deployments: readonly D
         await withClient(entry.url, async (client) => {
           await lock(client)
           requireThat((await currentTarget(client)).key === target, 'WRONG_TARGET', 'Target identity changed.')
-          await inspect(client)
+          await inspect(client, (await describeRelease(entry.artifact)).externalSchemas ?? [])
         })
     } catch (error) {
       blockers.push({ target, reason: reason(error) })

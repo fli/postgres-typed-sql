@@ -23,6 +23,7 @@ export interface VerifiedPlan {
   readonly version: number
   readonly proof: Proof
   readonly digest: string
+  readonly externalSchemas?: readonly string[]
   readonly queries: readonly Probe[]
   readonly starts: readonly {
     position: number
@@ -36,10 +37,10 @@ export interface VerifiedPlan {
 type Checkpoint = (client: Client, step: Step) => Promise<void>
 type Mode =
   | { kind: 'preview'; checkpoint?: Checkpoint }
-  | { kind: 'qualify' }
+  | { kind: 'qualify'; externalSchemas?: readonly string[] }
   | { kind: 'status' | 'apply'; plan: VerifiedPlan; target: string }
 
-async function checkReadOnly(client: Client, checks: readonly Source[]) {
+export async function checkReadOnly(client: Client, checks: readonly Source[]) {
   await client.query('SET LOCAL transaction_read_only = on')
   for (const { file, sql } of checks) {
     const command = { text: sql, rowMode: 'array' as const, queryMode: 'extended' }
@@ -92,7 +93,7 @@ async function executeAtomic(client: Client, step: Step, { release, expected, in
   return transaction(client, async () => {
     await client.query(step.sql)
     await client.query('SET LOCAL search_path TO public')
-    const catalog = expected || inspect ? await stamp(client) : ''
+    const catalog = expected || inspect ? await stamp(client, undefined, plan?.externalSchemas) : ''
     requireThat(
       !expected || catalog === expected.catalog,
       'UNEXPECTED_EFFECT',
@@ -141,7 +142,7 @@ async function executeIndex(client: Client, step: Step, { release, expected, ins
     } else state.go('reconcile')
     const boundary = await transaction(client, async () => {
       const index = requireIndex(await indexState(client, op), op, expected?.index)
-      const catalog = expected || inspect ? await stamp(client) : ''
+      const catalog = expected || inspect ? await stamp(client, undefined, plan?.externalSchemas) : ''
       requireThat(
         !expected || catalog === expected.catalog,
         'UNEXPECTED_EFFECT',
@@ -197,7 +198,7 @@ async function executeBackfill(client: Client, step: Step, { release, expected, 
           `SELECT 1 FROM ${quote(op.schema)}.${quote(op.table)} WHERE ${quote(op.column)} IS NULL LIMIT 1`
         )
         requireThat(!remaining.rowCount, 'BACKFILL_STALLED', 'Rows remain but the batch made no progress.')
-        const catalog = expected || inspect ? await stamp(client) : ''
+        const catalog = expected || inspect ? await stamp(client, undefined, plan?.externalSchemas) : ''
         requireThat(
           !expected || catalog === expected.catalog,
           'CATALOG_DRIFT',
@@ -270,7 +271,7 @@ async function run(client: Client, history: History, mode: Mode) {
       const found = await indexState(client, ignore)
       if (found) requireIndex(found, ignore, expected.index)
     }
-    const initial = qualified || inspecting ? await stamp(client, ignore) : ''
+    const initial = qualified || inspecting ? await stamp(client, ignore, qualified?.externalSchemas) : ''
     if (qualified) {
       const expected =
         before.count === 0 ? qualified.proof.initial : qualified.proof.boundaries[before.count - 1]?.catalog
@@ -325,6 +326,16 @@ async function run(client: Client, history: History, mode: Mode) {
           : step.execution.kind === 'concurrent-index'
             ? await executeIndex(client, step, execution)
             : await executeBackfill(client, step, execution)
+      if (mode.kind === 'qualify' && mode.externalSchemas?.length) {
+        const result = await client.query('SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname=ANY($1::text[])', [
+          mode.externalSchemas,
+        ])
+        requireThat(
+          result.rowCount === 0,
+          'EXTERNAL_SCHEMA',
+          'A migration creates a schema reserved for external infrastructure.'
+        )
+      }
       state.go('committed')
       boundaries.push(boundary)
       if (mode.kind === 'preview') await mode.checkpoint?.(client, step)
@@ -340,7 +351,8 @@ async function run(client: Client, history: History, mode: Mode) {
     )
     if (qualified) {
       requireThat(
-        (await stamp(client)) === (qualified.proof.boundaries.at(-1)?.catalog ?? qualified.proof.initial),
+        (await stamp(client, undefined, qualified.externalSchemas)) ===
+          (qualified.proof.boundaries.at(-1)?.catalog ?? qualified.proof.initial),
         'CATALOG_DRIFT',
         'Final catalog did not match.'
       )
@@ -383,10 +395,11 @@ export async function replay(
   database: Scratch,
   history: History,
   mode: 'qualify' | 'preview' = 'preview',
-  checkpoint?: Checkpoint
+  checkpoint?: Checkpoint,
+  externalSchemas?: readonly string[]
 ) {
   return withClient(database.url, (client) =>
-    run(client, history, mode === 'qualify' ? { kind: mode } : { kind: mode, checkpoint })
+    run(client, history, mode === 'qualify' ? { kind: mode, externalSchemas } : { kind: mode, checkpoint })
   )
 }
 

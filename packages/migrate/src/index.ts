@@ -7,6 +7,7 @@ export {
   type Contribution,
   type Fixture,
 } from './admission.js'
+export type { VersionedEnrollment } from './enrollment.js'
 export { cleanup, cleanupSubject, inspectCleanup, reconcileCleanup, type Obligation } from './cleanup.js'
 export { newMigration, readHistory, suffix, type History, type Step, type Source, type Execution } from './history.js'
 export { show, diff } from './inspect.js'
@@ -30,6 +31,7 @@ export {
   type Serving,
   apply,
   describeRelease,
+  enroll,
   qualify,
   readArtifact,
   status,

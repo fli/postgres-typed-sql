@@ -53,11 +53,16 @@ export function factKey(fact: Fact) {
 
 // Facts use names, deparsed definitions and logical column order. Never
 // compare OIDs, physical file numbers, counters or planner statistics.
-export async function catalog(client: Client, ignoreIndex?: IndexOperation): Promise<Fact[]> {
-  const { rows } = await client.query<Fact>(`
+export async function catalog(
+  client: Client,
+  ignoreIndex?: IndexOperation,
+  externalSchemas: readonly string[] = []
+): Promise<Fact[]> {
+  const { rows } = await client.query<Fact>(
+    `
     WITH ns AS (
       SELECT oid, nspname::text AS name FROM pg_catalog.pg_namespace
-      WHERE nspname !~ '^pg_' AND nspname NOT IN ('information_schema','_pts_migrate')
+      WHERE nspname !~ '^pg_' AND nspname NOT IN ('information_schema','_pts_migrate') AND nspname <> ALL($1::text[])
     ), rel AS (
       SELECT c.*, n.name AS schema_name, ARRAY[n.name,c.relname::text] AS path
       FROM pg_catalog.pg_class c JOIN ns n ON n.oid=c.relnamespace
@@ -110,7 +115,9 @@ export async function catalog(client: Client, ignoreIndex?: IndexOperation): Pro
     UNION ALL
     SELECT 'domain',ARRAY[n.name,t.typname::text],jsonb_build_array(format_type(t.typbasetype,t.typtypmod),t.typnotnull,t.typdefault,
       (SELECT jsonb_agg(pg_get_constraintdef(c.oid) ORDER BY c.conname) FROM pg_catalog.pg_constraint c WHERE c.contypid=t.oid))::text
-      FROM pg_catalog.pg_type t JOIN ns n ON n.oid=t.typnamespace WHERE t.typtype='d'`)
+      FROM pg_catalog.pg_type t JOIN ns n ON n.oid=t.typnamespace WHERE t.typtype='d'`,
+    [externalSchemas]
+  )
   return rows
     .filter(
       (f) => !(ignoreIndex && f.kind === 'index' && f.path[0] === ignoreIndex.schema && f.path[1] === ignoreIndex.index)
@@ -118,8 +125,8 @@ export async function catalog(client: Client, ignoreIndex?: IndexOperation): Pro
     .sort((a, b) => (factKey(a) < factKey(b) ? -1 : factKey(a) > factKey(b) ? 1 : 0))
 }
 
-export async function stamp(client: Client, ignoreIndex?: IndexOperation) {
-  return identity(await catalog(client, ignoreIndex))
+export async function stamp(client: Client, ignoreIndex?: IndexOperation, externalSchemas?: readonly string[]) {
+  return identity(await catalog(client, ignoreIndex, externalSchemas))
 }
 
 export async function candidates(client: Client) {
