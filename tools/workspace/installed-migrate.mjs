@@ -212,6 +212,14 @@ const observed = await trace('migrate', [compiler, archive], async () => {
     }
     assert.deepEqual(await api.activate(input, 1, controller), selected)
     assert.deepEqual(await controller.serving(), selected)
+    // A parallel build from this very commit has identical migration
+    // bytes, but did not qualify the installed writer. Keep it off traffic.
+    const parallel = await api.qualify(app, { application })
+    await assert.rejects(
+      api.activate({ ...input, artifact: parallel }, 2, controller),
+      (error) => error.code === 'UNQUALIFIED_START'
+    )
+    assert.deepEqual(await controller.serving(), selected)
     // The retired file still protects a live, retained worker. Its real
     // rows differ from the clean database used for qualification.
     git('rm', '-q', 'db/checks/legacy.sql')
@@ -286,6 +294,7 @@ for (const expected of [
   'Backfill.working.batch.ready',
   'Cleanup.observing.wait.blocked',
   'Cleanup.observing.confirmed.verified',
+  'Activation.selected.reject.held',
   'Activation.switching.unknown.observing',
   'Activation.observing.confirmed.serving',
 ])

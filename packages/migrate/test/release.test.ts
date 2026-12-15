@@ -10,7 +10,7 @@ import { startCluster, withClient } from '../src/database.js'
 import { hash } from '../src/io.js'
 import { inspectTarget } from '../src/ledger.js'
 import { withPreview } from '../src/preview.js'
-import { apply, describeRelease, qualify, status, writeArtifact, type Deployment } from '../src/release.js'
+import { activate, apply, describeRelease, qualify, status, writeArtifact, type Deployment } from '../src/release.js'
 import { failure, fixture } from './fixtures.js'
 
 function interrupt(input: Deployment, archive: string, edge: string) {
@@ -236,11 +236,32 @@ test('upgrade selection distinguishes different releases at the same height and 
   const { url } = await cluster.database()
   const target = (await inspectTarget(url)).key
   await apply({ url, target, artifact: initial })
+  // All three builds have exactly one migration. The parallel build never
+  // qualified the installed release, even though it has no new SQL to run.
+  const parallel = { url, target, artifact: other }
+  await assert.rejects(status(parallel), failure('UNQUALIFIED_START'))
+  await assert.rejects(apply(parallel), failure('UNQUALIFIED_START'))
+  let contacted = false
+  await assert.rejects(
+    activate(parallel, 2, {
+      async serving() {
+        contacted = true
+        return undefined
+      },
+      async activateIfSelected() {
+        contacted = true
+      },
+    }),
+    failure('UNQUALIFIED_START')
+  )
+  assert.equal(contacted, false)
   assert.deepEqual((await apply({ url, target, artifact: css })).applied, [])
+  assert.equal((await status({ url, target, artifact: css })).status, 'complete')
   await write('db/migrations/000002_tags.sql', 'ALTER TABLE tags ADD colour text;')
   await withPreview(root, async () => {})
   commit('new column')
   const unsupported = await qualify(root, { application: hash('two'), from: [other] })
+  await assert.rejects(status({ url, target, artifact: unsupported }), failure('UNQUALIFIED_START'))
   await assert.rejects(apply({ url, target, artifact: unsupported }), failure('UNQUALIFIED_START'))
   const supported = await qualify(root, { application: hash('two'), from: [css] })
   assert.deepEqual((await apply({ url, target, artifact: supported })).applied, ['000002_tags.sql'])

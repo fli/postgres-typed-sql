@@ -280,6 +280,19 @@ async function run(client: Client, history: History, mode: Mode) {
         `Observed structure differs from qualified position ${before.count}. Inspect the target before retrying.`
       )
     }
+    // The observed position can already be the last one. An unrelated
+    // build with identical SQL must not claim readiness or switch traffic.
+    if (qualified && before.count > 0) {
+      requireThat(
+        before.lastRelease === qualified.digest ||
+          qualified.starts.some(
+            (start) =>
+              start.position === before.count && before.lastRelease && start.writers.includes(before.lastRelease)
+          ),
+        'UNQUALIFIED_START',
+        'Qualify an upgrade from the actual target prefix before applying this release.'
+      )
+    }
     if (qualified && next) await assertions(client, checksAt(qualified, before.count))
     if (mode.kind === 'status' && next) {
       state.go('missing')
@@ -292,17 +305,6 @@ async function run(client: Client, history: History, mode: Mode) {
         processed: next.execution.kind === 'backfill-default' ? before.attempt?.processed : undefined,
         proof: undefined,
       }
-    }
-    if (qualified && next && before.count > 0) {
-      requireThat(
-        before.lastRelease === qualified.digest ||
-          qualified.starts.some(
-            (start) =>
-              start.position === before.count && before.lastRelease && start.writers.includes(before.lastRelease)
-          ),
-        'UNQUALIFIED_START',
-        'Qualify an upgrade from the actual target prefix before applying this release.'
-      )
     }
     if (!before.initialized && mode.kind !== 'status') await initialize(client)
     for (const step of history.steps.slice(before.count)) {
