@@ -5,6 +5,7 @@ import { identity, MigrationError, reason, requireThat } from './io.js'
 
 export interface Probe extends Source {
   readonly signature: string
+  readonly description?: { parameters: string; results: string | null; columns: [string, number][] }
 }
 
 // Ask PostgreSQL to Parse and Describe the statement, without Bind or
@@ -37,7 +38,10 @@ export async function probe(client: Client, queries: readonly Source[]): Promise
         fields.map((field) => [field.name, field.dataTypeModifier])
       )
     } catch (error) {
-      throw new MigrationError('NATIVE_QUERY', file + ' failed native preparation — ' + reason(error), error)
+      throw new MigrationError('NATIVE_QUERY', file + ' failed native preparation — ' + reason(error), error, {
+        file,
+        statement: identity(sql),
+      })
     }
   }
   const signatures = await client.query(
@@ -46,14 +50,15 @@ export async function probe(client: Client, queries: readonly Source[]): Promise
   const found = new Map(
     signatures.rows.map((row) => [
       row.name,
-      identity([row.parameter_types, row.result_types, descriptions.get(row.name)]),
+      { parameters: row.parameter_types, results: row.result_types, columns: descriptions.get(row.name) ?? [] },
     ])
   )
   await client.query('DEALLOCATE ALL')
   for (const [i, query] of queries.entries()) {
-    const signature = found.get('pts_probe_' + i)
-    requireThat(signature, 'NATIVE_QUERY', query.file + ' was not prepared.')
-    prepared.push({ ...query, signature })
+    const description = found.get('pts_probe_' + i)
+    requireThat(description, 'NATIVE_QUERY', query.file + ' was not prepared.')
+    const signature = identity([description.parameters, description.results, description.columns])
+    prepared.push({ ...query, signature, description })
   }
   await checkWriters(client, queries)
   return prepared
@@ -65,7 +70,13 @@ export async function verifyProbes(client: Client, queries: readonly Probe[]) {
     requireThat(
       observed[i]?.signature === query.signature,
       'CHANGED_RESULT',
-      query.file + ' changed its native parameters, result names, types or modifiers.'
+      query.file + ' changed its native parameters, result names, types or modifiers.',
+      {
+        file: query.file,
+        statement: identity(query.sql),
+        expected: query.description ?? query.signature,
+        actual: observed[i]?.description,
+      }
     )
 }
 

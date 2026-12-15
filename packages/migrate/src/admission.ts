@@ -4,7 +4,6 @@ import { compatible, retainContracts, verifyContracts } from './contracts.js'
 import { catalog } from './catalog.js'
 import { withClient, withCluster, type Scratch } from './database.js'
 import { compareEffects, writtenTables } from './effects.js'
-import { exercise } from './exercises.js'
 import { flow } from './flow.js'
 import {
   ancestor,
@@ -22,11 +21,20 @@ import {
   type Files,
   type Snapshot,
 } from './git.js'
-import { classify, filename, migrations, readHistory, schema, suffix, type History, type Step } from './history.js'
+import { filename, migrations, readHistory, schema, suffix, type History, type Step } from './history.js'
 import { identity, requireThat } from './io.js'
-import { evaluate, generated, projectInputs, sources, type ProjectOptions, type Revision } from './project.js'
+import {
+  evaluate,
+  generated,
+  projectInputs,
+  retiredInput,
+  sources,
+  verifyLayout,
+  type ProjectOptions,
+  type Revision,
+} from './project.js'
 import { verifyProbes } from './probes.js'
-import { assertions, replay } from './runner.js'
+import { replay } from './runner.js'
 
 export interface Contribution {
   readonly id: string
@@ -36,15 +44,8 @@ export interface Contribution {
   readonly digest: string
 }
 
-export interface Fixture {
-  readonly seed?: string
-  /** SQL evaluated after the exact contributed steps, independent of numbering. */
-  readonly expect: string
-}
-
 export interface AdmissionOptions extends ProjectOptions {
   readonly head: string
-  readonly fixture?: Fixture
   /** Positional SQL still used by the current main application. */
   readonly retainedPrograms?: ProjectOptions['programs']
 }
@@ -105,11 +106,7 @@ function queries(revision: Revision) {
   return revision.compilation?.analysis?.statements ?? []
 }
 async function retain(db: Scratch, revision: Revision) {
-  await withClient(db.url, async (client) => {
-    await verifyProbes(client, revision.probes)
-    await assertions(client, revision.checks)
-  })
-  await exercise(db, revision.exercises)
+  await withClient(db.url, (client) => verifyProbes(client, revision.probes))
 }
 
 async function compareQueries(prior: Revision, after: Revision, db: Scratch) {
@@ -127,21 +124,6 @@ async function compareQueries(prior: Revision, after: Revision, db: Scratch) {
   }
 }
 
-async function transitionFixture(database: Scratch, fixture: Fixture, history: History, steps: readonly Step[]) {
-  if (fixture.seed) {
-    const source = { file: 'fixture seed', sql: fixture.seed }
-    requireThat((await classify(source)).kind === 'transaction', 'INVALID_SEED', 'Use transactional fixture SQL.')
-    await withClient(database.url, (c) => c.query(source.sql))
-  }
-  const result = await replay(database, history)
-  requireThat(
-    identity(result.applied) === identity(steps.map((s) => s.file)),
-    'FIXTURE_SCOPE',
-    'The tested steps differ from this contribution.'
-  )
-  await withClient(database.url, (c) => assertions(c, [{ file: 'transition fixture', sql: fixture.expect }]))
-}
-
 // Only immutable Git object IDs escape. The caller owns publication and
 // must advance its ref conditionally against the returned parent.
 export async function prepare(root: string, request: Contribution, options: AdmissionOptions): Promise<Candidate> {
@@ -154,7 +136,11 @@ export async function prepare(root: string, request: Contribution, options: Admi
     held: {},
   })
   const { base, source, id, project, digest } = request
-  const fixture = options.fixture ? { ...options.fixture } : undefined
+  requireThat(
+    !('fixture' in options),
+    'REMOVED_FIXTURE',
+    'Admission fixtures were removed. Revise conflicting SQL against the current parent and run application tests separately.'
+  )
   const checked = await capture(root, { base, source, id })
   requireThat(
     checked.digest === digest && checked.project === project && base === checked.base && source === checked.source,
@@ -195,24 +181,26 @@ export async function prepare(root: string, request: Contribution, options: Admi
       (path) => path.startsWith(prefix) && managed(path.slice(prefix.length))
     )
     const files = projectFiles(whole, project)
+    verifyLayout(files)
     const parent = latest.commit
     async function candidate(assigned: Candidate['assigned'], selected?: Revision) {
       const tree = await storeTree(latest.repository, replaceProject(whole, project, files))
       const revision = selected?.revision
-      const evidence = identity([checked, parent, tree, revision, assigned, fixture, options.retainedPrograms])
+      const evidence = identity([checked, parent, tree, revision, assigned, options.retainedPrograms])
       life.go(selected ? 'checked' : 'inherit')
       return { request: checked, parent, tree, revision, assigned, evidence }
     }
     // The host can reuse the parent's database result for documentation.
     // Unknown files take the checked path.
     if (
-      !fixture &&
       !options.programs?.length &&
       !options.retainedPrograms?.length &&
       edits.every((path) => /^(README\.md|docs\/.+\.md)$/u.test(path))
     )
       return await candidate([])
-    const currentDir = await copy(latest.files)
+    // A first upgrading contribution can remove the prior layout. Retained
+    // deployment assertions are read from the pinned release, never Git.
+    const currentDir = await copy(new Map([...latest.files].filter(([path]) => !retiredInput(path))))
     const sourceDir = await copy(submitted.files)
     const before = await readHistory(base === parent ? currentDir : await copy(original.files))
     const proposed = await readHistory(sourceDir)
@@ -229,7 +217,7 @@ export async function prepare(root: string, request: Contribution, options: Admi
       'LOST_PROPOSAL',
       'The combined tree differs from the authored migration bytes.'
     )
-    if (mine.length && landed.length && !fixture) {
+    if (mine.length && landed.length) {
       const own = await writtenTables(mine)
       const concurrent = await writtenTables(landed)
       const overlap = [...own].find(
@@ -238,7 +226,18 @@ export async function prepare(root: string, request: Contribution, options: Admi
       requireThat(
         !overlap,
         'OVERLAPPING_DATA',
-        'Concurrent writes to ' + overlap + ' require a transition fixture or a revised proposal on the new base.'
+        'Concurrent writes to ' +
+          overlap +
+          '. Review the landed transformations and revise the proposal against ' +
+          parent +
+          '.',
+        {
+          table: overlap,
+          parent,
+          base,
+          proposed: mine.map(({ file, sha256 }) => ({ file, sha256 })),
+          landed: landed.map(({ file, sha256 }) => ({ file, sha256 })),
+        }
       )
     }
     life.go('materialize')
@@ -250,7 +249,6 @@ export async function prepare(root: string, request: Contribution, options: Admi
       const after = await cluster.database(head)
       await replay(after, integrated)
       life.go('verify')
-      if (fixture) await transitionFixture(await cluster.database(head), fixture, integrated, added)
       let intended: Revision | undefined
       if (landed.length) {
         const draft = mine.length ? await cluster.database(start) : start

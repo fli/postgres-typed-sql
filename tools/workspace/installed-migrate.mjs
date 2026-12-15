@@ -52,11 +52,14 @@ const git = (...args) =>
     encoding: 'utf8',
     env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
   }).trim()
-function run(args, { status = 0, url } = {}) {
+const inventory = join(root, 'inventory')
+await writeFile(inventory, '#!/bin/sh\ntest "$#" = 1 || exit 1\necho \'[]\'\n', { mode: 0o700 })
+const consumers = async () => []
+function run(args, { status = 0, url, provider = inventory } = {}) {
   const result = spawnSync(cli, [...args, '--json'], {
     cwd: app,
     encoding: 'utf8',
-    env: { ...process.env, PTS_MIGRATE_URL: url ?? '' },
+    env: { ...process.env, PTS_MIGRATE_URL: url ?? '', PTS_MIGRATE_CONSUMERS: provider },
   })
   assert.equal(result.status, status, result.stderr + ' ' + result.stdout)
   return JSON.parse(status === 1 ? result.stderr : result.stdout)
@@ -112,7 +115,7 @@ async function verifyAdoption(url) {
     assert.deepEqual(bases, [])
     const artifact = await api.readArtifact(path, digest)
     const { key: target } = await api.inspectTarget(existing)
-    const input = { url: existing, target, artifact }
+    const input = { url: existing, target, artifact, consumers }
     const args = [path, '--sha256', digest, '--target', target]
     assert.equal(run(['apply', ...args], { url: existing, status: 1 }).code, 'CATALOG_DRIFT')
     await assert.rejects(api.adopt({ ...input, target: 'other' }), (error) => error.code === 'WRONG_TARGET')
@@ -163,21 +166,12 @@ const observed = await trace('migrate', [compiler, archive], async () => {
   await writeFile(join(app, file), sql)
   const lookup = run(['new', 'lookup'])
   await writeFile(join(app, lookup.file), 'CREATE INDEX CONCURRENTLY tags_position ON tags(position);')
-  await mkdir(join(app, 'db/checks'))
-  await writeFile(
-    join(app, 'db/checks/legacy.sql'),
-    "SELECT current_setting('transaction_read_only')='on' AND NOT EXISTS(SELECT FROM tags WHERE position=100)"
-  )
-  const testWrite = join(app, 'db/exercises/insert.sql')
-  const exercise = 'INSERT INTO tags (id) VALUES (42); SELECT position=0 FROM tags WHERE id=42;'
-  await mkdir(join(app, 'db/exercises'))
-  await writeFile(testWrite, exercise)
   const source = join(app, 'read.typed.sql')
   const query = 'SELECT position FROM tags WHERE id=:id'
   await writeFile(source, query)
   const draft = run(['refresh', '--reader', join(root, 'snapshot.pts')])
   assert.equal(draft.queries, 1)
-  assert.equal(draft.exercises, 1)
+  assert.equal('exercises' in draft || 'checks' in draft, false)
   assert.equal(run(['check', '--base', base]).revision, draft.revision)
   assert.match(run(['show', 'tags']).definitions.join('\n'), /CREATE INDEX tags_position/u)
   const dev = spawnSync(
@@ -192,7 +186,7 @@ const observed = await trace('migrate', [compiler, archive], async () => {
     import {Client} from 'pg'
     import {openImmutableProject} from 'postgres-typed-sql/reader'
     const reader=await openImmutableProject(process.cwd(),JSON.parse(process.env.PTS_MIGRATE_READER))
-    if (process.env.PTS_MIGRATE_URL || process.env.PGPASSWORD) throw new Error('Target settings leaked into dev.')
+    if (process.env.PTS_MIGRATE_URL || process.env.PTS_MIGRATE_CONSUMERS || process.env.PGPASSWORD) throw new Error('Target settings leaked into dev.')
     const client=new Client()
     await client.connect()
     try {
@@ -210,6 +204,7 @@ const observed = await trace('migrate', [compiler, archive], async () => {
         PGUSER: 'other',
         PGDATABASE: 'other',
         PTS_MIGRATE_URL: 'ignored',
+        PTS_MIGRATE_CONSUMERS: inventory,
         DATABASE_URL: 'ignored',
       },
     }
@@ -218,9 +213,13 @@ const observed = await trace('migrate', [compiler, archive], async () => {
   assert.deepEqual(JSON.parse(dev.stdout), [1, 10, draft.revision])
   git('add', '.')
   git('commit', '-qm', 'draft')
-  await writeFile(testWrite, exercise.replace('position=0', 'position=7'))
-  await assert.rejects(api.check(app), (error) => error.code === 'EXERCISE_FAILED')
-  await writeFile(testWrite, exercise)
+  for (const directory of ['checks', 'exercises', 'upgrade']) {
+    const obsolete = join(app, 'db', directory)
+    await mkdir(obsolete)
+    await writeFile(join(obsolete, 'seed.sql'), 'SELECT true;')
+    assert.equal(run(['check'], { status: 1 }).code, 'REMOVED_INPUT')
+    await rm(obsolete, { recursive: true })
+  }
   const request = await api.capture(app, { base })
   const prepared = await api.prepare(app, request, { head: base })
   assert.equal(prepared.tree, git('rev-parse', 'HEAD^{tree}'))
@@ -250,9 +249,16 @@ const observed = await trace('migrate', [compiler, archive], async () => {
     const { url } = await db.refresh()
     await verifyAdoption(url)
     const { key: target } = run(['target'], { url })
-    const options = { target, url, artifact }
+    const options = { target, url, artifact, consumers }
     const args = [path, '--sha256', artifact.sha256, '--target', target]
+    assert.equal(run(['status', ...args], { url, status: 1, provider: '' }).code, 'UNKNOWN_CONSUMERS')
+    await assert.rejects(api.apply({ target, url, artifact }), (error) => error.code === 'UNKNOWN_CONSUMERS')
     assert.equal(run(['status', ...args], { status: 2, url }).remaining.length, 2)
+    const queries = await api.releaseQueries(artifact)
+    assert.equal(queries.length, 1)
+    assert.equal(queries[0].file, 'read.typed.sql')
+    assert.ok(queries[0].sql.includes('$1'))
+    assert.ok(Object.isFrozen(queries) && Object.isFrozen(queries[0]))
     await assert.rejects(api.apply({ ...options, target: 'wrong' }), /target|database/u)
     const attempts = await Promise.all([api.apply(options), api.apply(options)])
     assert.deepEqual(attempts.map((a) => a.applied.length).sort(), [0, 2])
@@ -349,19 +355,59 @@ const observed = await trace('migrate', [compiler, archive], async () => {
       (error) => error.code === 'UNQUALIFIED_START'
     )
     assert.deepEqual(await controller.serving(), selected)
-    // The retired file still protects a live, retained worker. Its real
-    // rows differ from the clean database used for qualification.
-    git('rm', '-q', 'db/checks/legacy.sql')
+    // Ordinary conversion guards abort their own transaction. Exercise
+    // the actual migration in a populated rehearsal and in the live runner.
     const change = run(['new', 'adjust'])
-    await writeFile(join(app, change.file), 'UPDATE tags SET position=position+1')
+    await writeFile(
+      join(app, change.file),
+      `UPDATE tags SET position=position+1;
+      DO $$ BEGIN IF EXISTS(SELECT FROM tags WHERE position=100) THEN RAISE EXCEPTION 'unexpected position'; END IF; END $$;`
+    )
     git('add', '.')
     git('commit', '-qm', 'adjust prices')
     const adjusted = await api.qualify(app, { application, from: [next] })
+    const tracked = []
+    const visit = async ({ url: connectionString }, work) => {
+      const client = new Client({ connectionString })
+      await client.connect()
+      try {
+        return await work(client)
+      } finally {
+        await client.end()
+      }
+    }
+    await api.withRehearsal(
+      {
+        from: next,
+        to: adjusted,
+        atBoundary: async (db) => {
+          tracked.push(db.position)
+          await visit(db, (c) => c.query('INSERT INTO tags(id) VALUES(42)'))
+        },
+      },
+      (db) => visit(db, async (c) => assert.equal((await c.query('SELECT FROM tags WHERE id=42')).rowCount, 0))
+    )
+    assert.deepEqual(tracked, [4, 5])
+    await assert.rejects(
+      api.withRehearsal(
+        {
+          from: next,
+          to: adjusted,
+          populate: (db) => visit(db, (c) => c.query('UPDATE tags SET position=99 WHERE id=1')),
+        },
+        async () => assert.fail('unexpected success')
+      ),
+      /unexpected position/u
+    )
     const writer = new Client({ connectionString: url })
     await writer.connect()
     try {
       await writer.query('UPDATE tags SET position=99 WHERE id=1')
-      await assert.rejects(api.apply({ ...input, artifact: adjusted }), (error) => error.code === 'ASSERTION_FAILED')
+      assert.equal((await api.inspectTarget(writer)).key, target)
+      const installation = await api.inspectInstallation(writer)
+      assert.equal(installation.bound, true)
+      assert.equal(installation.lastRelease, next.sha256)
+      await assert.rejects(api.apply({ ...input, artifact: adjusted }), /unexpected position/u)
       const state = await writer.query(
         'SELECT position,(SELECT max(position) FROM _pts_migrate.applied) AS step FROM tags WHERE id=1'
       )
@@ -420,8 +466,9 @@ for (const expected of [
   'Preview.planning.rebuild.replaying',
   'Preview.replaying.failed.stale',
   'Qualification.upgrades.freeze.qualified',
-  'WriterExercise.discarding.discarded.passed',
-  'WriterExercise.checking.reject.held',
+  'Rehearsal.testing.done.passed',
+  'Rehearsal.running.fail.held',
+  'Target.binding.bound.verifying',
   'ConcurrentIndex.checking.commit.recorded',
   'Target.verifying.verified.complete',
   'Target.observing.stop.held',

@@ -4,15 +4,22 @@ import { dirname, join } from 'node:path'
 
 export class MigrationError extends Error {
   readonly code: string
-  constructor(code: string, message: string, cause?: unknown) {
+  readonly details?: Readonly<Record<string, unknown>>
+  constructor(code: string, message: string, cause?: unknown, details?: Readonly<Record<string, unknown>>) {
     super(message, { cause })
     this.name = 'MigrationError'
     this.code = code
+    this.details = details
   }
 }
 
-export function requireThat(ok: unknown, code: string, message: string): asserts ok {
-  if (!ok) throw new MigrationError(code, message)
+export function requireThat(
+  ok: unknown,
+  code: string,
+  message: string,
+  details?: Readonly<Record<string, unknown>>
+): asserts ok {
+  if (!ok) throw new MigrationError(code, message, undefined, details)
 }
 
 export function reason(error: unknown) {

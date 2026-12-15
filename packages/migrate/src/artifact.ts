@@ -1,7 +1,7 @@
 import { readdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { scope } from './catalog.js'
+import { scope, type CatalogChanges } from './catalog.js'
 import { requirements, type Contracts } from './contracts.js'
 import { history, statements, type Source } from './history.js'
 import { hash, identity, optionalFile, requireThat, utf8 } from './io.js'
@@ -15,6 +15,7 @@ export interface Artifact {
 }
 
 interface Behavior {
+  generatedFiles?: boolean
   checks: Source[]
   exercises?: Source[]
   contracts?: Contracts
@@ -32,6 +33,7 @@ export interface Payload extends Behavior {
   revision: string
   files: Source[]
   proof: Proof
+  catalogChanges?: CatalogChanges
   bases?: number[]
   emptyBaseline?: boolean
   starts: { position: number; release: string; application?: string; evidence?: string; checks: Source[] }[]
@@ -122,6 +124,11 @@ async function verifyRelease({ data, digest }: ReturnType<typeof decode>, requir
     'ARTIFACT_VERSION',
     'Incompatible migration artifact or runner build.'
   )
+  requireThat(
+    !requireProducer || (data.checks.length === 0 && !data.exercises?.length),
+    'REMOVED_INPUT',
+    'Only earlier retained releases may carry application checks and exercises.'
+  )
   // beta.3 stored entire descriptors. Project them through the same
   // comparison as a new build before deriving the compact record.
   if (data.format === 1)
@@ -186,6 +193,7 @@ async function verifyRelease({ data, digest }: ReturnType<typeof decode>, requir
     queries: data.queries,
     starts: data.starts,
     proof,
+    catalogChanges: data.catalogChanges,
   }
   return { plan, data }
 }
@@ -201,6 +209,7 @@ function evidence({ data, plan }: Awaited<ReturnType<typeof open>>): RecordData 
     position: plan.history.steps.length,
     proof: identity(plan.proof),
     queries: data.queries,
+    generatedFiles: data.generatedFiles,
     checks: data.checks,
     exercises: data.exercises,
     contracts: data.contracts,
@@ -271,6 +280,7 @@ export async function describeRelease(artifact: Artifact) {
     history: plan.history.digest,
     revision: data.revision,
     schema: data.schema,
+    generatedFiles: data.generatedFiles,
     compatibility: identity([data.queries, data.checks, data.exercises ?? [], data.contracts]),
     starts: data.starts.map(({ position, release, application, evidence }) => ({
       position,
@@ -279,4 +289,11 @@ export async function describeRelease(artifact: Artifact) {
       evidence,
     })),
   }
+}
+
+/** Query SQL after parameter rewriting. Works for both full and compact
+ * archives. Freezing the copy keeps host role tests independent of the plan. */
+export async function releaseQueries(artifact: Artifact) {
+  const { queries } = await consumer(artifact)
+  return Object.freeze(queries.map(({ file, sql, signature }) => Object.freeze({ file, sql, signature })))
 }

@@ -1,5 +1,5 @@
 import { types, type Client } from 'pg'
-import { indexState, requireIndex, stamp } from './catalog.js'
+import { catalog, catalogDigest, indexState, requireIndex, type CatalogChanges, type Fact } from './catalog.js'
 import { quote, withClient, type Scratch } from './database.js'
 import { verifyProbes, type Probe } from './probes.js'
 import { flow } from './flow.js'
@@ -7,6 +7,7 @@ import type { History, Step, Source } from './history.js'
 import { MigrationError, reason, requireThat } from './io.js'
 import {
   bindProject,
+  currentTarget,
   initialize,
   lock,
   outcomeUnknown,
@@ -33,6 +34,7 @@ export interface VerifiedPlan {
   readonly history: History
   readonly version: number
   readonly proof: Proof
+  readonly catalogChanges?: CatalogChanges
   readonly digest: string
   readonly earlierMinor: (writer: string) => boolean
   readonly scope: string
@@ -45,28 +47,50 @@ export interface VerifiedPlan {
   readonly starts: readonly {
     position: number
     release: string
+    evidence?: string
     checks: readonly Source[]
   }[]
   readonly checks: readonly Source[]
 }
 
 export async function verifyConsumers(plan: VerifiedPlan, position: number) {
-  if (!plan.consumers) return
-  const active = await plan.consumers()
+  requireThat(
+    typeof plan.consumers === 'function',
+    'UNKNOWN_CONSUMERS',
+    'Supply a live release inventory under the rollout lock. Missing inventory cannot establish an empty target.'
+  )
+  let active: readonly string[]
+  try {
+    active = await plan.consumers()
+  } catch (cause) {
+    throw new MigrationError(
+      'UNKNOWN_CONSUMERS',
+      'Could not observe the running, resumable and rollback releases.',
+      cause,
+      { position }
+    )
+  }
+  requireThat(
+    Array.isArray(active) && Array.from(active).every((id) => typeof id === 'string' && /^[0-9a-f]{64}$/u.test(id)),
+    'UNKNOWN_CONSUMERS',
+    'Expected an observed list of release digests.',
+    { position }
+  )
   const retained = new Set(plan.starts.filter((s) => s.position <= position).map((s) => s.release))
   if (position === plan.history.steps.length) retained.add(plan.digest)
   requireThat(
-    Array.isArray(active) && active.every((id) => retained.has(id)),
+    active.every((id) => retained.has(id)),
     'UNQUALIFIED_CONSUMER',
-    'A running or resumable consumer was not rehearsed at this position. Refresh the inventory and requalify.'
+    'A running or resumable consumer was not rehearsed at this position. Refresh the inventory and requalify.',
+    { position, missing: active.filter((id) => !retained.has(id)) }
   )
 }
 
 type Checkpoint = (client: Client, step: Step) => Promise<void>
 type Mode =
   | { kind: 'preview'; checkpoint?: Checkpoint }
-  | { kind: 'qualify'; checkpoint?: Checkpoint; externalSchemas?: readonly string[] }
-  | { kind: 'status' | 'apply'; plan: VerifiedPlan; target: string }
+  | { kind: 'qualify'; checkpoint?: Checkpoint; externalSchemas?: readonly string[]; capture?: (facts: Fact[]) => void }
+  | { kind: 'status' | 'apply' | 'rehearsal'; plan: VerifiedPlan; target: string }
 
 export async function checkReadOnly(client: Client, checks: readonly Source[]) {
   await client.query('SET LOCAL transaction_read_only = on')
@@ -101,7 +125,7 @@ export function checksAt(plan: VerifiedPlan, position: number) {
 interface Execution {
   readonly release: string
   readonly expected?: Boundary
-  readonly inspect: boolean
+  readonly measure: (code: string) => Promise<string>
   readonly attempt?: Attempt
   readonly plan?: VerifiedPlan
 }
@@ -117,23 +141,18 @@ async function beforeCommit(client: Client, plan: VerifiedPlan | undefined, posi
   await checkReadOnly(client, checks)
 }
 
-async function executeAtomic(client: Client, step: Step, { release, expected, inspect, plan }: Execution) {
+async function executeAtomic(client: Client, step: Step, { release, measure, plan }: Execution) {
   return transaction(client, async () => {
     await client.query(step.sql)
     await client.query('SET LOCAL search_path TO public')
-    const catalog = expected || inspect ? await stamp(client, undefined, plan?.externalSchemas) : ''
-    requireThat(
-      !expected || catalog === expected.catalog,
-      'UNEXPECTED_EFFECT',
-      step.file + ' produced a different catalog. Transaction rolled back.'
-    )
+    const catalog = await measure('UNEXPECTED_EFFECT')
     await record(client, step, release)
     await beforeCommit(client, plan, step.position)
     return { key: step.key, catalog }
   })
 }
 
-async function executeIndex(client: Client, step: Step, { release, expected, inspect, attempt, plan }: Execution) {
+async function executeIndex(client: Client, step: Step, { release, expected, measure, attempt, plan }: Execution) {
   const op = step.execution
   requireThat(op.kind === 'concurrent-index', 'INDEX_SHAPE', 'Expected an index')
   const state = flow('ConcurrentIndex', 'observed', {
@@ -150,7 +169,8 @@ async function executeIndex(client: Client, step: Step, { release, expected, ins
       requireThat(
         expected?.index && attempt.definition === expected.index,
         'ATTEMPT_CONFLICT',
-        'Index attempt definition differs from this release.'
+        'Index attempt definition differs from this release.',
+        { position: step.position, writer: attempt.release }
       )
       state.go('resume')
     } else {
@@ -170,12 +190,7 @@ async function executeIndex(client: Client, step: Step, { release, expected, ins
     } else state.go('reconcile')
     const boundary = await transaction(client, async () => {
       const index = requireIndex(await indexState(client, op), op, expected?.index)
-      const catalog = expected || inspect ? await stamp(client, undefined, plan?.externalSchemas) : ''
-      requireThat(
-        !expected || catalog === expected.catalog,
-        'UNEXPECTED_EFFECT',
-        step.file + ' produced a different catalog. Inspect the recorded attempt.'
-      )
+      const catalog = await measure('UNEXPECTED_EFFECT')
       const cleared = await client.query('DELETE FROM _pts_migrate.attempt WHERE position=$1 AND step_key=$2', [
         step.position,
         step.key,
@@ -193,7 +208,7 @@ async function executeIndex(client: Client, step: Step, { release, expected, ins
   }
 }
 
-async function executeBackfill(client: Client, step: Step, { release, expected, inspect, attempt, plan }: Execution) {
+async function executeBackfill(client: Client, step: Step, { release, measure, attempt, plan }: Execution) {
   const op = step.execution
   requireThat(op.kind === 'backfill-default', 'BACKFILL_SHAPE', 'Expected a default backfill.')
   const state = flow('Backfill', 'new', {
@@ -226,12 +241,7 @@ async function executeBackfill(client: Client, step: Step, { release, expected, 
           `SELECT 1 FROM ${quote(op.schema)}.${quote(op.table)} WHERE ${quote(op.column)} IS NULL LIMIT 1`
         )
         requireThat(!remaining.rowCount, 'BACKFILL_STALLED', 'Rows remain but the batch made no progress.')
-        const catalog = expected || inspect ? await stamp(client, undefined, plan?.externalSchemas) : ''
-        requireThat(
-          !expected || catalog === expected.catalog,
-          'CATALOG_DRIFT',
-          'The schema changed during the backfill.'
-        )
+        const catalog = await measure('CATALOG_DRIFT')
         await client.query('DELETE FROM _pts_migrate.attempt WHERE step_key=$1', [step.key])
         await record(client, step, release)
         await beforeCommit(client, plan, step.position)
@@ -253,9 +263,10 @@ async function run(client: Client, history: History, mode: Mode) {
   const state = flow('Target', 'new', {
     new: { lock: 'waiting' },
     waiting: { locked: 'observing', stop: 'held' },
-    observing: { missing: 'pending', apply: 'executing', reconcile: 'verifying', stop: 'held' },
+    observing: { missing: 'pending', setup: 'binding', apply: 'executing', reconcile: 'verifying', stop: 'held' },
+    binding: { bound: 'verifying', lost: 'uncertain', stop: 'held' },
     executing: { committed: 'verifying', lost: 'uncertain', stop: 'held' },
-    verifying: { apply: 'executing', reconcile: 'verifying', verified: 'complete', stop: 'held' },
+    verifying: { setup: 'binding', apply: 'executing', reconcile: 'verifying', verified: 'complete', stop: 'held' },
     complete: {},
     pending: {},
     uncertain: {},
@@ -277,7 +288,8 @@ async function run(client: Client, history: History, mode: Mode) {
       requireThat(
         before.attempt.release === qualified.digest || qualified.earlierMinor(before.attempt.release),
         'ATTEMPT_CONFLICT',
-        'Resume with the original release. After a PostgreSQL minor update, requalify the identical inputs.'
+        'Resume with the original release. After a PostgreSQL minor update, requalify the identical inputs.',
+        { writer: before.attempt.release, position: before.attempt.position }
       )
     const next = history.steps[before.count]
     const ignore = before.attempt && next?.execution.kind === 'concurrent-index' ? next.execution : undefined
@@ -291,16 +303,15 @@ async function run(client: Client, history: History, mode: Mode) {
       const found = await indexState(client, ignore)
       if (found) requireIndex(found, ignore, expected.index)
     }
-    const initial = qualified || inspecting ? await stamp(client, ignore, qualified?.externalSchemas) : ''
-    if (qualified) {
-      const expected =
-        before.count === 0 ? qualified.proof.initial : qualified.proof.boundaries[before.count - 1]?.catalog
-      requireThat(
-        initial === expected,
-        'CATALOG_DRIFT',
-        `Observed structure differs from qualified position ${before.count}. Inspect the target before retrying.`
-      )
+    const measure = async (position: number, code = 'CATALOG_DRIFT') => {
+      if (!qualified && !inspecting) return ''
+      const facts = await catalog(client, position === before.count ? ignore : undefined, qualified?.externalSchemas)
+      if (inspecting) mode.capture?.(facts)
+      const expected = position === 0 ? qualified?.proof.initial : qualified?.proof.boundaries[position - 1]?.catalog
+      requireThat(!qualified || expected, 'ARTIFACT_PROOF', 'Missing catalog proof.')
+      return catalogDigest(facts, position, qualified?.catalogChanges, expected, code)
     }
+    const initial = await measure(before.count)
     // An exact SQL prefix and catalog select the rehearsed upgrade. The
     // release which wrote a row is useful for retries, not a list of callers.
     const unbound = qualified && before.initialized && !(await projectBinding(client, qualified.scope))
@@ -324,20 +335,37 @@ async function run(client: Client, history: History, mode: Mode) {
     }
     if (qualified) await verifyConsumers(qualified, before.count)
     if (qualified && next) await assertions(client, checksAt(qualified, before.count))
-    if (mode.kind === 'status' && next) {
+    if (unbound && before.attempt)
+      throw new MigrationError(
+        'UNBOUND_PROJECT',
+        'Resume the outstanding operation with its original runner before binding the project.'
+      )
+    if (mode.kind === 'status' && (next || unbound || !before.initialized)) {
       state.go('missing')
       return {
         status: 'pending' as const,
+        required: !before.initialized
+          ? ('initialize' as const)
+          : unbound
+            ? ('bind' as const)
+            : before.attempt
+              ? ('recover' as const)
+              : ('apply' as const),
         count: before.count,
         applied,
         remaining: history.steps.slice(before.count).map((s) => s.file),
         attempt: before.attempt?.position,
-        processed: next.execution.kind === 'backfill-default' ? before.attempt?.processed : undefined,
+        processed: next?.execution.kind === 'backfill-default' ? before.attempt?.processed : undefined,
         proof: undefined,
       }
     }
-    if (!before.initialized && mode.kind !== 'status') await initialize(client, qualified?.scope)
-    if (unbound && mode.kind === 'apply' && next) await transaction(client, () => bindProject(client, mode.plan.scope))
+    const setup = async () => {
+      state.go('setup')
+      if (!before.initialized) await initialize(client, qualified?.scope)
+      else if (qualified) await transaction(client, () => bindProject(client, qualified.scope))
+      state.go('bound')
+    }
+    if (!before.initialized || (unbound && next)) await setup()
     for (const step of history.steps.slice(before.count)) {
       if (qualified && step !== next) await verifyConsumers(qualified, step.position - 1)
       active = step
@@ -347,7 +375,7 @@ async function run(client: Client, history: History, mode: Mode) {
       const execution = {
         release: qualified?.digest ?? history.digest,
         expected,
-        inspect: inspecting,
+        measure: (code: string) => measure(step.position, code),
         attempt: step === next ? before.attempt : undefined,
         plan: qualified,
       }
@@ -381,20 +409,22 @@ async function run(client: Client, history: History, mode: Mode) {
       'The ledger is incomplete after execution.'
     )
     if (qualified) {
-      requireThat(
-        (await stamp(client, undefined, qualified.externalSchemas)) ===
-          (qualified.proof.boundaries.at(-1)?.catalog ?? qualified.proof.initial),
-        'CATALOG_DRIFT',
-        'Final catalog did not match.'
-      )
-      await verifyProbes(client, qualified.queries)
+      await measure(after.count)
+      if (mode.kind !== 'rehearsal' || after.count === qualified.history.steps.length)
+        await verifyProbes(client, qualified.queries)
       await assertions(client, checksAt(qualified, after.count))
-      if (unbound && mode.kind === 'apply' && !next)
-        await transaction(client, () => bindProject(client, qualified.scope))
+      if (next) await verifyConsumers(qualified, after.count)
+      if (unbound && !next) await setup()
+      requireThat(
+        await projectBinding(client, qualified.scope),
+        'UNBOUND_PROJECT',
+        'The required project binding is missing.'
+      )
     }
     state.go('verified')
     return {
       status: 'complete' as const,
+      required: undefined,
       count: after.count,
       applied,
       remaining: [],
@@ -404,7 +434,7 @@ async function run(client: Client, history: History, mode: Mode) {
     }
   } catch (error) {
     const message = reason(error)
-    const unknown = state.state === 'executing' && outcomeUnknown(error)
+    const unknown = (state.state === 'executing' || state.state === 'binding') && outcomeUnknown(error)
     state.go(unknown ? 'lost' : 'stop')
     if (error instanceof MigrationError) throw error
     throw new MigrationError(
@@ -422,21 +452,38 @@ export async function replay(
   history: History,
   mode: 'qualify' | 'preview' = 'preview',
   checkpoint?: Checkpoint,
-  externalSchemas?: readonly string[]
+  externalSchemas?: readonly string[],
+  capture?: (facts: Fact[]) => void
 ) {
   return withClient(database.url, (client) =>
-    run(client, history, mode === 'qualify' ? { kind: mode, checkpoint, externalSchemas } : { kind: mode, checkpoint })
+    run(
+      client,
+      history,
+      mode === 'qualify' ? { kind: mode, checkpoint, externalSchemas, capture } : { kind: mode, checkpoint }
+    )
+  )
+}
+
+// Only the disposable rehearsal module supplies a shorter history. There
+// is deliberately no partial deployment operation on the public target API.
+export async function rehearseThrough(database: Scratch, history: History, plan: VerifiedPlan) {
+  return withClient(database.url, async (client) =>
+    run(client, history, {
+      kind: 'rehearsal',
+      target: (await currentTarget(client)).key,
+      plan: { ...plan, consumers: async () => [] },
+    })
   )
 }
 
 export function reconcile(url: string, target: string, plan: VerifiedPlan, kind: 'status' | 'apply') {
   return withClient(url, async (client) => {
-    const { status, count, applied, remaining, attempt, processed } = await run(client, plan.history, {
+    const { status, required, count, applied, remaining, attempt, processed } = await run(client, plan.history, {
       kind,
       target,
       plan,
     })
-    return { status, count, applied, remaining, attempt, processed, target, release: plan.digest }
+    return { status, required, count, applied, remaining, attempt, processed, target, release: plan.digest }
   })
 }
 
@@ -450,7 +497,9 @@ export async function withReconciled<T>(
 ) {
   return withClient(url, async (client) => {
     const result = await run(client, plan.history, { kind: 'status', target, plan })
-    requireThat(result.status === 'complete', 'PENDING', 'Required migrations have not reached this target.')
+    requireThat(result.status === 'complete', 'PENDING', 'Run apply to reconcile this target before activation.', {
+      required: result.required,
+    })
     return work(client)
   })
 }

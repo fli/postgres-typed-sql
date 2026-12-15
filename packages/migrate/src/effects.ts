@@ -2,7 +2,7 @@ import type { Client } from 'pg'
 import type { Node, RangeVar } from 'libpg-query'
 import { factKey, type Fact } from './catalog.js'
 import { statements, type Step, type Source } from './history.js'
-import { requireThat } from './io.js'
+import { identity, requireThat } from './io.js'
 
 export function compareEffects(base: Fact[], proposed: Fact[], head: Fact[], combined: Fact[]) {
   const index = (facts: Fact[]) => new Map(facts.map((fact) => [factKey(fact), fact.definition]))
@@ -146,7 +146,8 @@ export async function checkWriters(client: Client, queries: readonly Source[]) {
       requireThat(
         !missing,
         'MISSING_WRITE',
-        `${query.file} omits required ${name}.${missing?.name} with no declared default. Verify the writer before tightening the column.`
+        `${query.file} omits required ${name}.${missing?.name} with no declared default. Verify the writer before tightening the column.`,
+        { file: query.file, table: name, column: missing?.name, statement: identity(query.sql) }
       )
     }
   }

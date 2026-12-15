@@ -4,16 +4,17 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { startCluster, withClient, type Scratch } from '../src/database.js'
 import { hash } from '../src/io.js'
+import { withRehearsal } from '../src/rehearsal.js'
 import { inspectTarget } from '../src/ledger.js'
 import { withPreview } from '../src/preview.js'
 import { apply, describeRelease, qualify, readArtifact, retain, status, writeArtifact } from '../src/release.js'
-import { failure, fixture } from './fixtures.js'
+import { failure, fixture, isolated, priorRelease } from './fixtures.js'
 
 test('independent committed bases support restored backups, data-only steps and a returning worker', async (t) => {
   const { root, write, commit, git } = await fixture(t)
   const cluster = await startCluster()
   t.after(() => cluster.close())
-  const deploy = async ({ url }: Scratch) => ({ url, target: (await inspectTarget(url)).key })
+  const deploy = async ({ url }: Scratch) => ({ consumers: isolated, url, target: (await inspectTarget(url)).key })
   const db = await cluster.database()
   const current = await deploy(db)
   const original = 'CREATE TABLE balance(units int);INSERT INTO balance VALUES(1);'
@@ -31,8 +32,20 @@ test('independent committed bases support restored backups, data-only steps and 
   await write('db/migrations/000004_last.sql', 'UPDATE balance SET units=units+8;')
   commit('later release')
   const application = hash('final')
-  const selected = await qualify(root, { application, base: [second, first, second] })
+  // Distinct supported starts share one upgrade pass. Count the commits
+  // performed by the actual runner, including the initial clean replay.
+  const lifecycle = channel('postgres-typed-sql.lifecycle')
+  let commits = 0
+  const count = (event: unknown) => {
+    if (event && typeof event === 'object' && 'id' in event && event.id === 'Target.executing.committed.verifying')
+      commits++
+  }
+  lifecycle.subscribe(count)
+  const selected = await qualify(root, { application, base: [second, first, second] }).finally(() =>
+    lifecycle.unsubscribe(count)
+  )
   const evidence = await describeRelease(selected)
+  assert.equal(commits, evidence.position * 2)
   assert.deepEqual(evidence.bases, [1, 2])
   assert.deepEqual(evidence.starts, [])
   assert.equal((await qualify(root, { application, base: [first, second] })).sha256, selected.sha256)
@@ -73,12 +86,13 @@ test('independent committed bases support restored backups, data-only steps and 
 })
 
 test('a compact record preserves each caller at later populated starts without retaining old migration bodies', async (t) => {
-  const { root, write, commit, git } = await fixture(t)
+  const { root, write, commit } = await fixture(t)
   await write('db/migrations/000001_tags.sql', 'CREATE TABLE tags(id integer); -- archived migration body')
-  await write('db/checks/retired.sql', 'SELECT NOT EXISTS(SELECT FROM tags WHERE id<0)')
   await withPreview(root, async () => {})
   commit('first caller')
-  const first = await qualify(root, { application: hash('first') })
+  const first = priorRelease(await qualify(root, { application: hash('first') }), [
+    { file: 'retired.sql', sql: 'SELECT NOT EXISTS(SELECT FROM tags WHERE id<0)' },
+  ])
   const record = await retain(first)
   assert.ok(!Buffer.from(record.bytes).toString().includes('archived migration body'))
   const path = join(root, 'retained.json')
@@ -89,25 +103,22 @@ test('a compact record preserves each caller at later populated starts without r
   assert.equal(digest, record.sha256)
   const loaded = await readArtifact(path, digest)
   await assert.rejects(readArtifact(path, first.sha256), failure('ARTIFACT_DIGEST'))
-  await assert.rejects(apply({ target: 'unused', url: 'unused', artifact: loaded }), failure('ARTIFACT_VERSION'))
-  git('rm', '-q', 'db/checks/retired.sql')
+  await assert.rejects(
+    apply({ consumers: isolated, target: 'unused', url: 'unused', artifact: loaded }),
+    failure('ARTIFACT_VERSION')
+  )
   await write('db/migrations/000002_other.sql', 'CREATE TABLE marker(id int);')
   await withPreview(root, async () => {})
   const second = commit('second database position')
-  // A first-position rehearsal never sees this row. Stage a data regression
-  // exclusively at the later starting position while the first worker is live.
-  await write(
-    'db/upgrade/seed.sql',
-    `DO $$ BEGIN IF to_regclass('marker') IS NOT NULL THEN
-    INSERT INTO tags VALUES(-1); END IF; END $$`
-  )
-  commit('the older worker is still live')
   const application = hash('next')
-  await qualify(root, { application, from: [loaded] })
-  await assert.rejects(qualify(root, { application, base: second, from: [loaded] }), failure('ASSERTION_FAILED'))
-  await write('db/upgrade/seed.sql', 'INSERT INTO tags VALUES(1);')
-  commit('supported data')
   const full = await qualify(root, { application, base: second, from: [first] })
+  const populate = async ({ url }: { url: string }) => {
+    await withClient(url, (c) => c.query('INSERT INTO tags VALUES(-1)'))
+  }
+  await assert.rejects(
+    withRehearsal({ to: full, from: 2, populate }, async () => assert.fail('old check skipped')),
+    failure('ASSERTION_FAILED')
+  )
   const copy = { bytes: Buffer.from(loaded.bytes), sha256: loaded.sha256 }
   const inProgress = qualify(root, { application, base: second, from: [copy] })
   copy.bytes.fill(0)

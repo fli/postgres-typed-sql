@@ -1,4 +1,3 @@
-import { join } from 'node:path'
 import {
   consumer,
   digestPattern,
@@ -16,10 +15,10 @@ import { exercise } from './exercises.js'
 import { adoptBaseline, emptyBaseline } from './adoption.js'
 import { flow } from './flow.js'
 import { historyAt, materialize, snapshot } from './git.js'
-import { classify, history, readHistory, suffix, through, type History, type Source, type Step } from './history.js'
-import { identity, MigrationError, optionalFile, requireThat, utf8 } from './io.js'
-import { scope, stamp } from './catalog.js'
-import { evaluate, projectInputs, type ProjectOptions } from './project.js'
+import { history, readHistory, suffix, through, type History, type Source, type Step } from './history.js'
+import { hash, identity, MigrationError, requireThat } from './io.js'
+import { scope, stamp, trackCatalog } from './catalog.js'
+import { evaluate, generated, projectInputs, verifyLayout, type ProjectOptions } from './project.js'
 import { assertions, reconcile, replay, withReconciled, type Proof } from './runner.js'
 import type { Client } from 'pg'
 
@@ -97,21 +96,31 @@ async function retainedGroups(
   return { groups: ordered, bases: [...bases].sort((a, b) => a - b) }
 }
 
-async function rehearse(
-  cluster: Cluster,
-  group: Group,
-  callers: ReadonlyMap<number, Consumer[]>,
-  root: string,
-  current: History,
-  proof: Proof,
-  options: ProjectOptions
-) {
-  const { history: base, consumers } = group
+async function rehearse(cluster: Cluster, groups: Group[], current: History, proof: Proof, expectedSchema: string) {
+  const startGroup = groups[0]
+  if (!startGroup) return []
+  // Every start is a prefix of this same immutable history. Check every
+  // receipt, then replay once, reopening the session at each supported start.
+  const base = startGroup.history
+  const callers = new Map<number, Consumer[]>()
+  const consumers = groups.flatMap((group) => {
+    const position = group.history.steps.length
+    const expected = identity({ initial: proof.initial, boundaries: proof.boundaries.slice(0, position) })
+    for (const item of group.consumers)
+      requireThat(
+        item.proof === expected,
+        'START_DRIFT',
+        'The retained release no longer reproduces its qualified start.',
+        { position, release: item.release }
+      )
+    callers.set(position, group.consumers)
+    return group.consumers
+  })
   const checks = new Map<string, Source>()
   const exercises = new Map<string, Source>()
   const programs = new Map<string, Probe>()
   const contracts = new Map<string, Contracts>()
-  // A later populated start must still exercise earlier workers. A worker
+  // A later start must still exercise earlier workers. A worker
   // introduced later is checked as soon as its own boundary is reached.
   function include(consumers: Consumer[]) {
     for (const data of consumers) {
@@ -131,28 +140,51 @@ async function rehearse(
     const start = await replay(database, base, 'qualify')
     const reproduced = identity(start.proof)
     requireThat(
-      reproduced === identity({ initial: proof.initial, boundaries: proof.boundaries.slice(0, base.steps.length) }) &&
-        consumers.every((previous) => reproduced === previous.proof),
+      reproduced === identity({ initial: proof.initial, boundaries: proof.boundaries.slice(0, base.steps.length) }),
       'START_DRIFT',
       'The retained release no longer reproduces its qualified start.'
     )
-    const seed = await optionalFile(join(root, 'db/upgrade/seed.sql'))
-    if (seed) {
-      const source = { sql: utf8(seed, 'seed.sql'), file: 'db/upgrade/seed.sql' }
-      requireThat((await classify(source)).kind === 'transaction', 'INVALID_SEED', 'Use transactional fixture SQL.')
-      await withClient(database.url, (c) => c.query(source.sql))
-    }
-    const compatibility = async (client: Client) => {
-      await verifyProbes(client, [...programs.values()])
-      await assertions(client, [...checks.values()])
+    let finalSchema: string | undefined
+    const compatibility = async (client: Client, position: number, schemaChanged = false) => {
+      try {
+        await verifyProbes(client, [...programs.values()])
+        await assertions(client, [...checks.values()])
+        if (schemaChanged) {
+          await verifyRoutines(client)
+          if (contracts.size) {
+            const schema = await database.dump()
+            if (position === current.steps.length) finalSchema = hash(schema)
+            for (const contract of contracts.values()) await verifyContracts(contract, schema)
+          }
+        }
+      } catch (error) {
+        if (!(error instanceof MigrationError)) throw error
+        const file = error.details?.file
+        const statement = error.details?.statement
+        const releases = consumers
+          .filter(
+            (c) =>
+              c.position <= position &&
+              (statement
+                ? c.queries.some((q) => identity(q.sql) === statement)
+                : !file || c.queries.some((q) => q.file === file))
+          )
+          .map((c) => c.release)
+        throw new MigrationError(error.code, error.message, error, {
+          ...error.details,
+          position,
+          migration: current.steps[position - 1]?.file,
+          releases,
+        })
+      }
     }
     await withClient(database.url, async (client) => {
       requireThat(
         (await stamp(client)) === (proof.boundaries[base.steps.length - 1]?.catalog ?? proof.initial),
         'START_DRIFT',
-        'The upgrade fixture changed the starting schema.'
+        'The upgrade start differs from clean replay.'
       )
-      await compatibility(client)
+      await compatibility(client, base.steps.length)
     })
     let lastCatalog = proof.boundaries[base.steps.length - 1]?.catalog ?? proof.initial
     const checkpoint = async (client: Client, step: Step) => {
@@ -160,34 +192,24 @@ async function rehearse(
       requireThat(
         catalog === proof.boundaries[step.position - 1]?.catalog,
         'UPGRADE_DRIFT',
-        step.file + ' produced a different schema during populated upgrade.'
+        step.file + ' produced a different schema during upgrade replay.'
       )
       include(callers.get(step.position) ?? [])
-      await compatibility(client)
-      if (lastCatalog !== catalog) {
-        await verifyRoutines(client)
-        if (contracts.size) {
-          const schema = await database.dump()
-          for (const contract of contracts.values()) await verifyContracts(contract, schema)
-        }
-      }
+      await compatibility(client, step.position, lastCatalog !== catalog)
       lastCatalog = catalog
     }
-    if (!hasExercises) await replay(database, current, 'preview', checkpoint)
-    else {
-      // CREATE DATABASE ... TEMPLATE needs a disconnected source. Keep
-      // the common path on one session. Only pause for retained writers.
-      await exercise(database, [...exercises.values()], 'the populated starting state')
-      for (const step of suffix(base, current)) {
-        await replay(database, through(current, step), 'preview', checkpoint)
-        await exercise(database, [...exercises.values()], step.file)
-      }
+    if (hasExercises) await exercise(database, [...exercises.values()], 'the starting state')
+    for (const step of suffix(base, current)) {
+      if (!hasExercises && step.position !== current.steps.length && !callers.has(step.position)) continue
+      await replay(database, through(current, step), 'preview', checkpoint)
+      if (hasExercises) await exercise(database, [...exercises.values()], step.file)
     }
-    const result = await evaluate(root, database, current, 'check', options)
+    // pg_dump covers schema details outside the catalog fingerprint. Reuse
+    // the last contract snapshot instead of recompiling the candidate.
     requireThat(
-      result.catalog === (proof.boundaries.at(-1)?.catalog ?? proof.initial),
+      (finalSchema ?? hash(await database.dump())) === expectedSchema,
       'UPGRADE_DRIFT',
-      'Populated upgrade and clean replay differ.'
+      'The upgrade and clean replay produced different schema dumps.'
     )
     return consumers.map((item) => ({
       position: item.position,
@@ -217,7 +239,7 @@ export async function qualify(root: string, options: Qualification): Promise<Art
     'APPLICATION_DIGEST',
     'Supply the SHA-256 of the selected application artifact.'
   )
-  const externalSchemas = scope(options.externalSchemas)
+  const configuredScope = options.externalSchemas === undefined ? undefined : scope(options.externalSchemas)
   requireThat(
     !('enrollment' in options),
     'REMOVED_ENROLLMENT',
@@ -232,10 +254,17 @@ export async function qualify(root: string, options: Qualification): Promise<Art
   const [source, starting, retained] = await Promise.all([
     candidate,
     Promise.all(
-      [...new Set(refs)].map(async (name) => historyAt(root, await (name === ref ? candidate : snapshot(root, name))))
+      [...new Set(refs)].map(async (name) => {
+        const accepted = await (name === ref ? candidate : snapshot(root, name))
+        if ([...accepted.files.keys()].some(generated)) project.generatedFiles = true
+        return historyAt(root, accepted)
+      })
     ),
     Promise.all((options.from ?? []).map(consumer)),
   ])
+  verifyLayout(source.files)
+  const externalSchemas = configuredScope ?? scope(retained[0]?.externalSchemas)
+  if (retained.some((item) => item.generatedFiles)) project.generatedFiles = true
   const directory = await materialize(root, projectInputs(source.files))
   try {
     const current = await readHistory(directory.dir)
@@ -248,20 +277,14 @@ export async function qualify(root: string, options: Qualification): Promise<Art
       const inspect = async (client: Client, step: Step) => {
         if (step === first && step.execution.kind === 'transaction') schemaOnly = await emptyBaseline(client)
       }
-      const { proof } = await replay(db, current, 'qualify', inspect, externalSchemas)
+      const catalog = trackCatalog()
+      const { proof } = await replay(db, current, 'qualify', inspect, externalSchemas, catalog.capture)
       requireThat(proof, 'ARTIFACT_PROOF', 'Missing clean replay proof.')
       state.go('replayed')
       const revision = await evaluate(directory.dir, db, current, 'check', project)
       const version = await withClient(db.url, serverVersion)
       state.go('checked')
-      // With no older release or committed base, use the adopted boundary
-      // for a populated fixture. This does not authorize other ledgers.
-      if (schemaOnly && first && current.steps.length > 1 && !groups.length && source.files.has('db/upgrade/seed.sql'))
-        groups.push({ history: through(current, first), consumers: [] })
-      const starts: Payload['starts'] = []
-      const callers = new Map(groups.map((group) => [group.history.steps.length, group.consumers]))
-      for (const group of groups)
-        starts.push(...(await rehearse(cluster, group, callers, directory.dir, current, proof, project)))
+      const starts = await rehearse(cluster, groups, current, proof, revision.schema)
       const payload: Payload = {
         format: 2,
         externalSchemas: externalSchemas.length ? externalSchemas : undefined,
@@ -276,8 +299,9 @@ export async function qualify(root: string, options: Qualification): Promise<Art
         files: current.steps.map(({ file, sql }) => ({ file, sql })),
         contracts: await retainContracts(revision.compilation),
         queries: [...revision.probes],
-        checks: [...revision.checks],
-        exercises: revision.exercises.length ? [...revision.exercises] : undefined,
+        generatedFiles: revision.compilation?.catalog !== undefined || undefined,
+        checks: [],
+        catalogChanges: catalog.changes,
         proof,
         starts,
       }
@@ -299,7 +323,7 @@ export interface Deployment {
   readonly target: string
   readonly artifact: Artifact
   /** Observe running and resumable release IDs under the host's rollout fence. */
-  readonly consumers?: () => Promise<readonly string[]>
+  readonly consumers: () => Promise<readonly string[]>
 }
 
 async function run({ url, target, artifact, consumers }: Deployment, mode: 'apply' | 'status') {
