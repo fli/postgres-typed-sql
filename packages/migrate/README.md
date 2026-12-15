@@ -18,7 +18,7 @@ npm install --save-dev --save-exact postgres-typed-sql-migrate
 npx pts-migrate --help
 ```
 
-To reproduce this release, install `postgres-typed-sql@0.1.0-beta.39` with `postgres-typed-sql-migrate@0.1.0-beta.2`. Upgrade them together when the compiler requirement changes. The migration tool takes an exact peer dependency on the matching compiler. The CLI also checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. A package manager may only warn about an incompatible peer. The migration package adds no runtime dependency to applications using only the public compiler.
+To reproduce this release, install `postgres-typed-sql@0.1.0-beta.39` with `postgres-typed-sql-migrate@0.1.0-beta.3`. Upgrade them together when the compiler requirement changes. The migration tool takes an exact peer dependency on the matching compiler. The CLI also checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. A package manager may only warn about an incompatible peer. The migration package adds no runtime dependency to applications using only the public compiler.
 
 ## Try it locally
 
