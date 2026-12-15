@@ -7,22 +7,12 @@ export {
   type Contribution,
   type Fixture,
 } from './admission.js'
-export type { VersionedEnrollment } from './enrollment.js'
+export { baseline } from './adoption.js'
 export { cleanup, cleanupSubject, inspectCleanup, reconcileCleanup, type Obligation } from './cleanup.js'
 export { newMigration, readHistory, suffix, type History, type Step, type Source, type Execution } from './history.js'
 export { show, diff } from './inspect.js'
 export { MigrationError } from './io.js'
 export { inspectTarget, type Target } from './ledger.js'
-export {
-  legacyInventory,
-  legacySelection,
-  legacyStatus,
-  type LegacyFile,
-  type LegacyFormat,
-  type LegacyInventory,
-  type LegacyPolicy,
-  type LegacyRow,
-} from './legacy.js'
 export { check, openPreview, withPreview, type CheckOptions, type Selection } from './preview.js'
 export { writeReader, type Revision, type ProjectOptions } from './project.js'
 export {
@@ -31,8 +21,9 @@ export {
   type Serving,
   apply,
   describeRelease,
-  enroll,
+  adopt,
   qualify,
+  retain,
   readArtifact,
   status,
   writeArtifact,

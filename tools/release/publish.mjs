@@ -153,21 +153,70 @@ export async function selectRelease(products, directory, commit, proof = {}, bas
   return products === 'both' ? [compiler, migration()] : [compiler]
 }
 
+// A trusted npm publisher can publish with one tag even when it has no
+// permission to move a second tag. Set the primary in the publish itself.
+// Never use a retry of a previous release to promote it over a newer one.
+export async function publishChannel(selection, channel, run, base = registry, timer = clock) {
+  if (!['beta', 'latest'].includes(channel)) throw new Error('Unknown npm channel')
+  const { name, version } = selection
+  const result = await publishSelected(
+    selection,
+    (tarball) => run(['publish', tarball, '--access', 'public', '--provenance', '--tag', channel, '--registry', base]),
+    base,
+    timer
+  )
+  if (channel !== 'latest' || !/-beta\.\d+$/u.test(version)) return { result }
+
+  const read = async () => {
+    const response = await globalThis.fetch(new URL(encodeURIComponent(name), base), {
+      signal: globalThis.AbortSignal.timeout(15000),
+      cache: 'no-store',
+    })
+    if (!response.ok) throw new Error('Cannot read npm tags, HTTP ' + response.status)
+    const { 'dist-tags': tags, time, versions } = await response.json()
+    if (tags?.latest !== version || versions?.[version]?.dist?.integrity !== selection.integrity) return
+    return { beta: tags.beta, time }
+  }
+  // The version endpoint and package metadata can become visible at different times.
+  const observe = async (ready) => {
+    for (let i = 0; i < 12; i++) {
+      if (i) await timer.wait(5000)
+      const state = await read()
+      if (state && ready(state)) return state
+    }
+  }
+  const current = await observe(() => true)
+  if (!current) throw new Error('Cannot verify latest for ' + name + '@' + version + '. No tag change attempted.')
+  if (current.beta === version) return { result, beta: true }
+  if (current.beta && !(Date.parse(current.time?.[current.beta]) < Date.parse(current.time?.[version])))
+    throw new Error('Refusing to replace a newer or unknown beta for ' + name)
+  try {
+    await run(['dist-tag', 'add', name + '@' + version, 'beta', '--registry', base])
+  } catch {
+    // A lost acknowledgement can still mean a successful update. Read back
+    // public metadata and never fall back to a personal token or browser.
+  }
+  const confirmed = await observe((tags) => tags.beta === version)
+  return { result, beta: !!confirmed }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [, , products, commit] = process.argv
+  const [, , products, commit, channel = 'beta'] = process.argv
   // Verify every selected archive before the first possible write.
   const packages = await selectRelease(products, 'artifacts/npm-pack', commit, {
     compiler: process.env.TESTED_COMPILER,
     migration: process.env.TESTED_MIGRATION,
   })
   for (const selected of packages) {
-    const result = await publishSelected(selected, (tarball) => {
-      execFileSync(
-        'npm',
-        ['publish', tarball, '--access', 'public', '--provenance', '--tag', 'beta', '--registry', registry],
-        { stdio: 'inherit' }
+    const { result, beta } = await publishChannel(selected, channel, (args) =>
+      execFileSync('npm', args, { stdio: 'inherit' })
+    )
+    const id = selected.name + '@' + selected.version
+    process.stdout.write(`${id} ${result} (requested ${channel})\n`)
+    if (beta === true) process.stdout.write(`${id} verified under latest and beta\n`)
+    if (beta === false)
+      process.stdout.write(
+        `::warning::${id} verified under latest only. Could not confirm beta. Check npm dist-tag permission for this trusted publisher.\n`
       )
-    })
-    process.stdout.write(`${selected.name}@${selected.version} ${result}\n`)
   }
 }

@@ -2,6 +2,24 @@ import type { Client } from 'pg'
 import { identity, requireThat } from './io.js'
 import type { Execution } from './history.js'
 
+const name = /^[a-z_][a-z0-9_]{0,62}$/u
+export function scope(names: readonly string[] = []) {
+  requireThat(
+    Array.isArray(names) &&
+      names.every(
+        (n) =>
+          typeof n === 'string' &&
+          name.test(n) &&
+          !n.startsWith('pg_') &&
+          !['public', 'information_schema', '_pts_migrate'].includes(n)
+      ) &&
+      new Set(names).size === names.length,
+    'EXTERNAL_SCHEMA',
+    'Name each independently managed schema once. The public schema is always checked.'
+  )
+  return [...names].sort()
+}
+
 export type IndexOperation = Extract<Execution, { kind: 'concurrent-index' }>
 export interface IndexState {
   definition: string

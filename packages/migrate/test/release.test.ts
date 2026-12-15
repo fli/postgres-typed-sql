@@ -10,7 +10,16 @@ import { startCluster, withClient } from '../src/database.js'
 import { hash } from '../src/io.js'
 import { inspectTarget } from '../src/ledger.js'
 import { withPreview } from '../src/preview.js'
-import { activate, apply, describeRelease, qualify, status, writeArtifact, type Deployment } from '../src/release.js'
+import {
+  activate,
+  apply,
+  describeRelease,
+  qualify,
+  retain,
+  status,
+  writeArtifact,
+  type Deployment,
+} from '../src/release.js'
 import { failure, fixture } from './fixtures.js'
 
 function interrupt(input: Deployment, archive: string, edge: string) {
@@ -88,6 +97,8 @@ test('freeze committed bytes, serialize concurrent index builds, reconcile kille
   assert.deepEqual(await sql(partial, 'select position from _pts_migrate.applied'), [{ position: 1 }])
   interrupt(partial, archive, 'ConcurrentIndex.building.inspect.checking')
   assert.equal((await status(partial)).attempt, 2)
+  const replacement = await qualify(root, { application: hash('replacement'), from: [first] })
+  await assert.rejects(apply({ ...partial, artifact: replacement }), failure('ATTEMPT_CONFLICT'))
   assert.deepEqual(await sql(partial, "select indisvalid from pg_index where indexrelid='tags_id'::regclass"), [
     { indisvalid: true },
   ])
@@ -201,6 +212,8 @@ test('committed batches survive a killed runner, write protection and cleanup sp
     b = { ...two, artifact: release }
   interrupt(a, output, 'Backfill.working.batch.ready')
   assert.equal((await status(a)).processed, '1000')
+  const changed = await qualify(root, { application: hash('different'), from: [prior] })
+  await assert.rejects(apply({ ...a, artifact: changed }), failure('ATTEMPT_CONFLICT'))
   await withClient(a.url, async (client) => {
     assert.deepEqual((await client.query('SELECT count(*)::int AS n FROM tags WHERE position IS NULL')).rows, [
       { n: 1050 },
@@ -221,7 +234,7 @@ test('committed batches survive a killed runner, write protection and cleanup sp
   assert.equal(confirmed.phase, 'verified')
 })
 
-test('upgrade selection distinguishes different releases at the same height and carries application-only changes', async (t) => {
+test('same SQL can advance without writer lineage while unverified callers and serving generations stay blocked', async (t) => {
   const { root, write, commit } = await fixture(t)
   const cluster = await startCluster()
   t.after(() => cluster.close())
@@ -261,10 +274,24 @@ test('upgrade selection distinguishes different releases at the same height and 
   await withPreview(root, async () => {})
   commit('new column')
   const unsupported = await qualify(root, { application: hash('two'), from: [other] })
-  await assert.rejects(status({ url, target, artifact: unsupported }), failure('UNQUALIFIED_START'))
-  await assert.rejects(apply({ url, target, artifact: unsupported }), failure('UNQUALIFIED_START'))
-  const supported = await qualify(root, { application: hash('two'), from: [css] })
-  assert.deepEqual((await apply({ url, target, artifact: supported })).applied, ['000002_tags.sql'])
+  const current = { url, target, artifact: unsupported, consumers: async () => [css.sha256] }
+  await assert.rejects(status(current), failure('UNQUALIFIED_CONSUMER'))
+  await assert.rejects(apply(current), failure('UNQUALIFIED_CONSUMER'))
+  const waiter = { generation: 1, release: initial.sha256, application: hash('one') }
+  await assert.rejects(
+    activate({ url, target, artifact: css }, 2, {
+      async serving() {
+        return { ...waiter, release: other.sha256, application: hash('different') }
+      },
+      async activateIfSelected() {
+        assert.fail('unqualified application was switched')
+      },
+    }),
+    failure('UNQUALIFIED_CONSUMER')
+  )
+  // No intermediate application ever rewrote the last SQL row. Only the CSS build is still serving.
+  const supported = await qualify(root, { application: hash('two'), from: [await retain(css)] })
+  assert.deepEqual((await apply({ ...current, artifact: supported })).applied, ['000002_tags.sql'])
   await assert.rejects(apply({ url, target, artifact: initial }), failure('DIVERGENT_HISTORY'))
 })
 

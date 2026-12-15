@@ -2,8 +2,8 @@ import { realpath } from 'node:fs/promises'
 import { stamp } from './catalog.js'
 import { startCluster, withClient, withCluster, type Scratch } from './database.js'
 import { flow } from './flow.js'
-import { materialize, snapshot } from './git.js'
-import { migrations, readHistory, suffix, type History } from './history.js'
+import { historyAt, snapshot } from './git.js'
+import { readHistory, suffix, type History } from './history.js'
 import { requireThat } from './io.js'
 import { prefix } from './ledger.js'
 import { evaluate, generated, verifyFiles, type Revision, type ProjectOptions } from './project.js'
@@ -23,14 +23,8 @@ export async function check(root: string, options: CheckOptions = {}) {
   let generatedFiles = options.generatedFiles
   if (options.base !== undefined) {
     const accepted = await snapshot(root, options.base)
-    const files = new Map([...accepted.files].filter(([file]) => file.startsWith(migrations + '/')))
-    const copy = await materialize(root, files)
-    try {
-      suffix(await readHistory(copy.dir), history)
-      generatedFiles ||= [...accepted.files.keys()].some(generated)
-    } finally {
-      await copy.close()
-    }
+    suffix(await historyAt(root, accepted), history)
+    generatedFiles ||= [...accepted.files.keys()].some(generated)
   }
   return withCluster(async (cluster) => {
     const database = await cluster.database()

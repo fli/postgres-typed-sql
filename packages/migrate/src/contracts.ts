@@ -9,7 +9,7 @@ type Profile = NonNullable<Compilation['provenance']>['profile']
 interface Contract {
   file: string
   sql: string
-  descriptor: QueryDescriptor
+  descriptor: QueryDescriptor | Requirements
 }
 
 export interface Contracts {
@@ -28,7 +28,7 @@ export async function retainContracts(compilation?: Compilation): Promise<Contra
     const file = relative(rootDir, statement.source)
     const bytes = await readFile(statement.source)
     requireThat(hash(bytes) === statement.sourceSha256, 'STALE', file + ' changed while capturing the release.')
-    retained.push({ file, sql: utf8(bytes, file), descriptor: statement.descriptor })
+    retained.push({ file, sql: utf8(bytes, file), descriptor: requirements(statement.descriptor) })
   }
   return { statements: retained, profile: compilation.provenance.profile }
 }
@@ -63,14 +63,38 @@ function shape(d: QueryDescriptor) {
   })
 }
 
-export function compatible(file: string, prior: QueryDescriptor, actual: QueryDescriptor) {
-  const { min, max } = prior.rowBounds
+interface Requirements {
+  shape: string
+  min: number
+  max: number | null
+  columns: boolean[]
+  parameters: boolean[]
+}
+
+// Keep only facts the comparison uses. Decoder and type metadata must
+// match exactly. The bounds and nullability may safely change in one direction.
+export function requirements(d: QueryDescriptor | Requirements): Requirements {
+  if ('shape' in d) return d
+  return {
+    shape: shape(d),
+    min: d.rowBounds.min,
+    max: d.rowBounds.max,
+    columns: d.columns.map((c) => c.nullable),
+    parameters: d.parameters.map((p) => p.nullable),
+  }
+}
+
+export function compatible(file: string, prior: QueryDescriptor | Requirements, actual: QueryDescriptor) {
+  const expected = requirements(prior)
+  const { min, max } = expected
   requireThat(
-    shape(prior) === shape(actual) &&
+    expected.shape === shape(actual) &&
       actual.rowBounds.min >= min &&
       (max === null || (actual.rowBounds.max !== null && actual.rowBounds.max <= max)) &&
-      prior.columns.every((column, i) => column.nullable || !actual.columns[i]?.nullable) &&
-      prior.parameters.every((parameter, i) => !parameter.nullable || actual.parameters[i]?.nullable),
+      expected.columns.length === actual.columns.length &&
+      expected.parameters.length === actual.parameters.length &&
+      expected.columns.every((nullable, i) => nullable || !actual.columns[i]?.nullable) &&
+      expected.parameters.every((nullable, i) => !nullable || actual.parameters[i]?.nullable),
     'CHANGED_RESULT',
     file + ' can no longer rely on the same result, parameter or row guarantees. Recheck the retained application.'
   )
