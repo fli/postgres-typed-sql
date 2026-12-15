@@ -1,24 +1,29 @@
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { gzip } from 'node:zlib'
 
 import { supportedExtensions } from '../dist/supported-extensions.js'
 
 const projectRoot = resolve(import.meta.dirname, '..')
-const sourceRoot = resolve(process.env.PGLITE_SOURCE_DIR ?? resolve(projectRoot, 'source/pglite'))
+const engineRoot = dirname(fileURLToPath(import.meta.resolve('@postgres-typed-sql/engine-build/package.json')))
+const sourceRoot = resolve(process.env.PGLITE_SOURCE_DIR ?? resolve(engineRoot, 'source/pglite'))
 const pgliteDist = resolve(sourceRoot, 'packages/pglite/dist')
 const contribDir = resolve(pgliteDist, 'contrib')
 const analyzerArchive = resolve(sourceRoot, 'postgres-pglite/dist/extensions/other/postgres_typed_sql_analyzer.tar.gz')
 const vendorRoot = resolve(projectRoot, 'dist/vendor')
 
-execFileSync('sh', [resolve(projectRoot, 'scripts/prepare-engine.sh'), '--verify-built'], {
-  cwd: projectRoot,
+execFileSync('sh', [resolve(engineRoot, 'scripts/prepare-engine.sh'), '--verify-built'], {
+  cwd: engineRoot,
   env: process.env,
   stdio: 'inherit',
 })
 
+for (const file of ['LICENSE', 'NOTICE', 'SECURITY.md']) {
+  await cp(resolve(projectRoot, '../..', file), resolve(projectRoot, file))
+}
 await rm(vendorRoot, { force: true, recursive: true })
 await mkdir(resolve(vendorRoot, 'licenses'), { recursive: true })
 const stagedPglite = resolve(vendorRoot, 'pglite')
@@ -77,7 +82,7 @@ for (const result of await compression) {
 }
 
 // Ship matching PGXS sources for users who explicitly select native PostgreSQL.
-const nativeSource = resolve(projectRoot, 'engine/postgres_typed_sql_analyzer')
+const nativeSource = resolve(engineRoot, 'engine/postgres_typed_sql_analyzer')
 const pgxs = resolve(projectRoot, 'dist/native/postgres')
 await mkdir(pgxs, { recursive: true })
 for (const file of await readdir(nativeSource)) {

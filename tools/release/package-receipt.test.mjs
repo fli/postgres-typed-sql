@@ -5,9 +5,11 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 
-const script = resolve('scripts/package-receipt.mjs')
+const script = resolve(import.meta.dirname, 'package-receipt.mjs')
 const commit = 'a'.repeat(40)
-const metadata = JSON.parse(readFileSync('package.json', 'utf8'))
+const metadata = JSON.parse(
+  readFileSync(resolve(import.meta.dirname, '../../packages/postgres-typed-sql/package.json'), 'utf8')
+)
 
 test('package receipt binds the tested tarball, commit, and package version', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'package-receipt-'))

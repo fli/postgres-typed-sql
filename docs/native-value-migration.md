@@ -61,7 +61,7 @@ The audit script compiles one restored annotation at a time against a copied
 schema, without modifying the consumer:
 
 ```sh
-node scripts/audit-nullable-inputs.mjs /path/to/application \
+node packages/postgres-typed-sql/scripts/audit-nullable-inputs.mjs /path/to/application \
   /path/to/application/.audit/beta28/nullability-results.json /tmp/nullable-results.json
 ```
 

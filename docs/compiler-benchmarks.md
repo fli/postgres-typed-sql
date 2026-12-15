@@ -1,6 +1,6 @@
 # SQL compiler benchmarks
 
-Run `pnpm build` with the pinned analyzer first. Use a disposable checkout and trusted SQL
+Run `pnpm build` with the pinned analyzer from the workspace root, then `cd packages/postgres-typed-sql`. Use a disposable checkout and trusted SQL
 and configuration. These checks exercise the SQL compiler independently of the TypeScript checker.
 
 ## Fresh processes and one changed query

@@ -6,7 +6,7 @@ import { URL } from 'node:url'
 
 const [mode, directoryArg, commit] = process.argv.slice(2)
 if (!['create', 'verify'].includes(mode) || !directoryArg || !/^[a-f0-9]{40}$/.test(commit ?? '')) {
-  throw new Error('Usage: node scripts/package-receipt.mjs <create|verify> <directory> <commit-sha>')
+  throw new Error('Usage: node tools/release/package-receipt.mjs <create|verify> <directory> <commit-sha>')
 }
 const directory = resolve(directoryArg)
 const packs = readdirSync(directory).filter((name) => name.endsWith('.tgz'))
@@ -18,7 +18,16 @@ if (files.filter((name) => name === 'package/package.json').length !== 1) {
   throw new Error('Expected exactly one package/package.json in tarball')
 }
 const metadata = JSON.parse(execFileSync('tar', ['-xOzf', tarball, 'package/package.json'], { encoding: 'utf8' }))
-const expected = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+const expected = JSON.parse(
+  readFileSync(new URL('../../packages/postgres-typed-sql/package.json', import.meta.url), 'utf8')
+)
+if (expected.name !== 'postgres-typed-sql' || expected.private || metadata.private)
+  throw new Error('Only the public compiler can be released')
+if (JSON.stringify(metadata).includes('workspace:')) throw new Error('Unresolved workspace range')
+for (const deps of [metadata.dependencies, metadata.peerDependencies, metadata.optionalDependencies]) {
+  if (Object.keys(deps ?? {}).some((name) => name.startsWith('@postgres-typed-sql/')))
+    throw new Error('Private dependency in public package')
+}
 if (metadata.name !== expected.name || metadata.version !== expected.version) {
   throw new Error('Tarball package name or version does not match checkout')
 }

@@ -2,21 +2,23 @@ import { setTimeout, clearTimeout } from 'node:timers'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { rmSync } from 'node:fs'
+import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 
 import { verifyMapperLanguageServer, verifyMapperWatch } from './content-mapper-typescript-check.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const { devDependencies } = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'))
-const consumer = resolve(root, 'artifacts/direct-import-consumer')
-const packs = resolve(root, 'artifacts/direct-import-pack')
-await rm(consumer, { recursive: true, force: true })
-await mkdir(consumer, { recursive: true })
-await mkdir(packs, { recursive: true })
+const packs = resolve(root, '../../artifacts/npm-pack/postgres-typed-sql')
+const archives = (await readdir(packs)).filter((file) => file.endsWith('.tgz'))
+assert.equal(archives.length, 1, 'Run pack:check first')
+const [filename] = archives
+const consumer = await mkdtemp(resolve(tmpdir(), 'typed-sql-direct-'))
+process.once('exit', () => rmSync(consumer, { recursive: true, force: true }))
 const run = (command, args, options = {}) =>
   execFileSync(command, args, { cwd: consumer, encoding: 'utf8', ...options })
-const [{ filename }] = JSON.parse(run('npm', ['pack', root, '--ignore-scripts', '--pack-destination', packs, '--json']))
 await writeFile(resolve(consumer, 'package.json'), JSON.stringify({ private: true, type: 'module' }))
 run('npm', [
   'install',

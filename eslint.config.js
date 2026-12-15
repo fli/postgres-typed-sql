@@ -2,7 +2,7 @@ import eslint from '@eslint/js'
 import tseslint from 'typescript-eslint'
 
 export default tseslint.config(
-  { ignores: ['artifacts/**', 'dist/**', 'dist-test/**', 'node_modules/**', 'source/**'] },
+  { ignores: ['**/artifacts/**', '**/dist/**', '**/dist-test/**', '**/node_modules/**', '**/source/**'] },
   eslint.configs.recommended,
   ...tseslint.configs.recommended,
   {
@@ -10,7 +10,7 @@ export default tseslint.config(
     languageOptions: { globals: { module: 'readonly', setTimeout: 'readonly', clearTimeout: 'readonly' } },
   },
   {
-    files: ['test/fixtures/build-adapters/**/*.{js,mjs}'],
+    files: ['**/test/fixtures/build-adapters/**/*.{js,mjs}'],
     languageOptions: { globals: { console: 'readonly', fetch: 'readonly', Response: 'readonly' } },
   },
   {

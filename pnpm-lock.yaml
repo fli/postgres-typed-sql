@@ -11,6 +11,33 @@ importers:
       '@eslint/js':
         specifier: 9.31.0
         version: 9.31.0
+      eslint:
+        specifier: 9.31.0
+        version: 9.31.0
+      prettier:
+        specifier: 3.6.2
+        version: 3.6.2
+      typescript:
+        specifier: 5.8.3
+        version: 5.8.3
+      typescript-eslint:
+        specifier: 8.37.0
+        version: 8.37.0(eslint@9.31.0)(typescript@5.8.3)
+
+  packages/engine-build:
+    devDependencies:
+      '@types/node':
+        specifier: 24.0.14
+        version: 24.0.14
+      tsrs:
+        specifier: 7.1.0-rc.4
+        version: 7.1.0-rc.4
+
+  packages/postgres-typed-sql:
+    devDependencies:
+      '@postgres-typed-sql/engine-build':
+        specifier: workspace:*
+        version: link:../engine-build
       '@types/node':
         specifier: 24.0.14
         version: 24.0.14
@@ -20,24 +47,15 @@ importers:
       esbuild:
         specifier: 0.25.12
         version: 0.25.12
-      eslint:
-        specifier: 9.31.0
-        version: 9.31.0
       pg:
         specifier: 8.23.1
         version: 8.23.1
-      prettier:
-        specifier: 3.6.2
-        version: 3.6.2
       tsrs:
         specifier: 7.1.0-rc.4
         version: 7.1.0-rc.4
       typescript:
         specifier: 5.8.3
         version: 5.8.3
-      typescript-eslint:
-        specifier: 8.37.0
-        version: 8.37.0(eslint@9.31.0)(typescript@5.8.3)
 
 packages:
 

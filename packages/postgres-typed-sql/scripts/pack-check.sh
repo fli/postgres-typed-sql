@@ -2,14 +2,16 @@
 set -eu
 
 project_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-pack_dir="$project_root/artifacts/npm-pack"
-consumer="$project_root/artifacts/npm-consumer"
-
-rm -rf "$pack_dir" "$consumer"
-mkdir -p "$pack_dir" "$consumer"
-
-pack_json=$(npm pack "$project_root" --ignore-scripts --pack-destination "$pack_dir" --json)
-tarball=$(node -e "const value=JSON.parse(process.argv[1]); process.stdout.write(value[0].filename)" "$pack_json")
+pack_dir="$project_root/../../artifacts/npm-pack/postgres-typed-sql"
+consumer=$(mktemp -d)
+trap 'rm -rf "$consumer"' EXIT
+rm -rf "$pack_dir"
+mkdir -p "$pack_dir"
+cd "$project_root"
+pnpm pack --pack-destination "$pack_dir"
+set -- "$pack_dir"/*.tgz
+test "$#" -eq 1 && test -f "$1" || exit 1
+tarball=$(basename "$1")
 
 cp -R "$project_root/test/consumer/." "$consumer/"
 cd "$consumer"
@@ -28,7 +30,7 @@ if [ "$before" != "$after" ]; then
   exit 1
 fi
 
-node -e "const p=require('./node_modules/postgres-typed-sql/package.json'); for (const key of ['preinstall','install','postinstall','prepare']) if (p.scripts?.[key]) throw new Error('lifecycle script: '+key)"
+node -e "const p=require('./node_modules/postgres-typed-sql/package.json'); if (JSON.stringify(p).includes('workspace:')) throw new Error('unresolved workspace range'); for (const key of ['preinstall','install','postinstall','prepare']) if (p.scripts?.[key]) throw new Error('lifecycle script: '+key)"
 
 if ! tar -tzf "$pack_dir/$tarball" | grep -Fx 'package/SECURITY.md' >/dev/null; then
   echo 'The npm tarball does not contain SECURITY.md.' >&2
