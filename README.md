@@ -1,14 +1,14 @@
 # PostgreSQL tools
 
-[postgres-typed-sql](packages/postgres-typed-sql/README.md) compiles SQL against PostgreSQL and generates typed TypeScript APIs. Install the public package with `pnpm add --save-exact postgres-typed-sql@beta`. The workspace root coordinates development and releases.
+[postgres-typed-sql](packages/postgres-typed-sql/README.md) compiles SQL against PostgreSQL and generates typed TypeScript APIs. Install the public package with `pnpm add --save-exact postgres-typed-sql`. The workspace root coordinates development and releases.
 
 [`postgres-typed-sql-migrate`](packages/migrate/README.md) replays ordinary SQL on native PostgreSQL, derives `db/schema.sql` and compiles queries against that revision. It can prepare a contribution on a moving branch and qualify an immutable release. Start with [the isolated walkthrough](packages/migrate/README.md#try-it-locally).
 
 For a project using both tools, install the matching pair. The compiler provides the application runtime.
 
 ```sh
-pnpm add --save-exact postgres-typed-sql@0.1.0-beta.39
-pnpm add --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.1
+pnpm add --save-exact postgres-typed-sql
+pnpm add --save-dev --save-exact postgres-typed-sql-migrate
 pnpm exec pts-migrate --help
 ```
 
@@ -38,7 +38,13 @@ The [scope selector](tools/workspace/ci-scope.mjs) compares a PR merge candidate
 
 ## Packaging
 
-`pnpm pack:check` creates a compiler tarball under `artifacts/npm-pack/postgres-typed-sql` and installs it in a temporary directory. `pnpm pack:check:direct` reuses that archive. `pnpm pack:check:migrate` installs it with the migration tarball using npm and pnpm, verifies both resolve one compiler, type-checks external consumers and exercises both packages against Git and native PostgreSQL. [Runtime diagrams](docs/runtime-evidence.md) come from the installed code. CI binds each archive to the tested commit through [the package receipt](tools/release/package-receipt.mjs) and uses the same bytes for Node compatibility and publication. The manual release workflow checks the registry before and after a publish attempt. It holds a conflicting version and accepts an exact existing digest on retry. Select `compiler` in the Release workflow to publish the compiler alone. Select `both` to verify both receipts and confirm the exact compiler bytes on npm before publishing the migration package. Both use the `beta` tag. Each package needs its own npm trusted publisher for `release.yml` in the `npm` environment.
+`pnpm pack:check` creates a compiler tarball under `artifacts/npm-pack/postgres-typed-sql` and installs it in a temporary directory. `pnpm pack:check:direct` reuses that archive. `pnpm pack:check:migrate` installs it with the migration tarball using npm and pnpm, verifies both resolve one compiler, type-checks external consumers and exercises both packages against Git and native PostgreSQL. [Runtime diagrams](docs/runtime-evidence.md) come from the installed code. CI binds each archive to the tested commit through [the package receipt](tools/release/package-receipt.mjs) and uses the same bytes for Node compatibility and publication. The manual Release workflow uses the `beta` tag and requires a trusted publisher for each package scoped to `release.yml` and the `npm` environment.
+
+- `compiler` publishes the compiler alone.
+- `migrate` tests the exact migration archive with its already published compiler in a read-only job. The publishing job verifies both digests and can only submit the migration archive. Use this when the compiler version is unchanged. A fresh compiler build may contain different database template bytes.
+- `both` validates both archives up front and confirms the compiler on npm before submitting the migration package.
+
+The publisher checks npm first. A matching digest completes the step. A conflict stops the release. After a submission the publisher checks for up to six minutes per package, even if the network response was lost. It never retries a write within the run. If confirmation times out, check the registry and reconcile the same CI archives before starting a new release.
 
 To test the optional native paths with PostgreSQL 18 development files and Rust installed, run
 

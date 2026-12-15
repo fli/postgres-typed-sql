@@ -4,9 +4,12 @@ import { channel } from 'node:diagnostics_channel'
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, URL } from 'node:url'
+import { performance } from 'node:perf_hooks'
 import { setTimeout as delay } from 'node:timers/promises'
 
-const registry = 'https://registry.npmjs.org/'
+export const registry = 'https://registry.npmjs.org/'
+const confirmationWindow = 6 * 60_000
+const clock = { now: () => performance.now(), wait: delay }
 const receiptTool = fileURLToPath(new URL('./package-receipt.mjs', import.meta.url))
 const events = channel('postgres-typed-sql.lifecycle')
 
@@ -37,6 +40,10 @@ function lifecycle() {
   }
 }
 
+export function archiveIntegrity(bytes) {
+  return 'sha512-' + createHash('sha512').update(bytes).digest('base64')
+}
+
 export function selectedPackage(directory, commit, product = 'compiler') {
   const tarball = execFileSync(process.execPath, [receiptTool, 'verify', directory, commit, product], {
     encoding: 'utf8',
@@ -48,15 +55,15 @@ export function selectedPackage(directory, commit, product = 'compiler') {
     name: receipt.name,
     version: receipt.version,
     tarball,
-    integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64'),
+    integrity: archiveIntegrity(bytes),
   }
 }
 
-export async function observePackage(selection, base = registry) {
+export async function observePackage(selection, base = registry, timeout = 15000) {
   const name = encodeURIComponent(selection.name)
   const version = encodeURIComponent(selection.version)
   const response = await globalThis.fetch(new URL(name + '/' + version, base), {
-    signal: globalThis.AbortSignal.timeout(15000),
+    signal: globalThis.AbortSignal.timeout(timeout),
     cache: 'no-store',
   })
   if (response.status === 404) {
@@ -76,7 +83,7 @@ export async function observePackage(selection, base = registry) {
 
 // Only an observed 404 can authorize an attempt. Losing the response permits
 // another read of this version, never a second publish in the same run.
-export async function publishSelected(selection, submit, base = registry) {
+export async function publishSelected(selection, submit, base = registry, timer = clock) {
   const step = lifecycle()
   step('verify')
   try {
@@ -93,31 +100,66 @@ export async function publishSelected(selection, submit, base = registry) {
       failure = error
       step('unknown')
     }
-    for (const ms of [0, 1000, 3000, 6000]) {
-      if (ms) {
-        step('retryRead')
-        await delay(ms)
-      }
-      if ((await observePackage(selection, base)) === 'present') {
+    // npm can acknowledge an upload minutes before the version is readable.
+    // Include registry latency in the budget and only retry reads.
+    const deadline = timer.now() + confirmationWindow
+    let backoff = 1000
+    while (timer.now() < deadline) {
+      const timeout = Math.max(1, Math.min(15000, Math.ceil(deadline - timer.now())))
+      if ((await observePackage(selection, base, timeout)) === 'present') {
         step('present')
         return 'confirmed'
       }
+      const remaining = deadline - timer.now()
+      if (remaining <= 0) break
+      const wait = Math.min(backoff, remaining)
+      await timer.wait(wait)
+      if (wait >= remaining) break
+      step('retryRead')
+      backoff = Math.min(backoff * 2, 15_000)
     }
-    throw new Error('Publication could not be confirmed. Reconcile the same receipt before retrying.', {
-      cause: failure,
-    })
+    throw new Error(
+      `Could not confirm ${selection.name}@${selection.version} within six minutes. Reconcile the same receipt before retrying.`,
+      { cause: failure }
+    )
   } catch (error) {
     step('reject')
     throw error
   }
 }
 
+export function compilerPeer() {
+  const { version } = JSON.parse(
+    readFileSync(new URL('../../packages/postgres-typed-sql/package.json', import.meta.url), 'utf8')
+  )
+  return { name: 'postgres-typed-sql', version }
+}
+
+// A fresh compiler build can have different PostgreSQL template bytes even
+// at the same version. A migration-only release must use the published peer
+// exercised by the read-only job. Never submit the compiler in this mode.
+export async function selectRelease(products, directory, commit, proof = {}, base = registry) {
+  if (!['compiler', 'both', 'migrate'].includes(products)) throw new Error('Unknown release selection')
+  const migration = () => selectedPackage(join(directory, 'migrate'), commit, 'migrate')
+  if (products === 'migrate') {
+    const selected = migration()
+    if (!proof.compiler || proof.migration !== selected.integrity)
+      throw new Error('Missing or mismatched published peer check')
+    if ((await observePackage({ ...compilerPeer(), integrity: proof.compiler }, base)) !== 'present')
+      throw new Error('The tested compiler is missing from npm')
+    return [selected]
+  }
+  const compiler = selectedPackage(join(directory, 'postgres-typed-sql'), commit)
+  return products === 'both' ? [compiler, migration()] : [compiler]
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [, , directory, commit, migrationDirectory] = process.argv
-  // Verify the complete selection before submitting either archive. Confirm
-  // the compiler on npm before publishing anything that depends on it.
-  const packages = [selectedPackage(directory, commit)]
-  if (migrationDirectory) packages.push(selectedPackage(migrationDirectory, commit, 'migrate'))
+  const [, , products, commit] = process.argv
+  // Verify every selected archive before the first possible write.
+  const packages = await selectRelease(products, 'artifacts/npm-pack', commit, {
+    compiler: process.env.TESTED_COMPILER,
+    migration: process.env.TESTED_MIGRATION,
+  })
   for (const selected of packages) {
     const result = await publishSelected(selected, (tarball) => {
       execFileSync(
