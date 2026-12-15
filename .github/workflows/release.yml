@@ -41,6 +41,4 @@ jobs:
           test -n "$run_id" || { echo 'No successful main push CI run for this commit' >&2; exit 1; }
           gh run download "$run_id" --name npm-package --dir artifacts/npm-pack/postgres-typed-sql
       - name: Verify and publish tested package
-        run: |
-          tarball=$(node tools/release/package-receipt.mjs verify artifacts/npm-pack/postgres-typed-sql "$GITHUB_SHA")
-          npm publish "$tarball" --access public --provenance --tag beta
+        run: node tools/release/publish.mjs artifacts/npm-pack/postgres-typed-sql "$GITHUB_SHA"
