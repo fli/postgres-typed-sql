@@ -203,6 +203,8 @@ Pass a retained artifact as the fourth argument and a new generation for an appl
 
 **Ordinary SQL.** One file is one transaction with its completion row. PostgreSQL refuses commands that cannot be used in that block. The runner never falls back to executing a failed file outside the transaction. Use ordinary raw SQL for transactional data fixes.
 
+Use `ANALYZE` after loading a staging table if later statements need fresh planner statistics. The runner rejects `VACUUM` and `VACUUM ANALYZE` because PostgreSQL requires them to run outside a transaction.
+
 On the actual target, each retained release's checks apply from its starting position onwards. The new application's checks apply at the final position. When checks are due, the runner flushes pending deferred constraints, switches the open transaction to read-only and checks its uncommitted changes before committing the completion row. A failed check rolls back that file. A later retry reuses earlier commits. Checks also run when reconciling an already complete target. Keep checks inexpensive enough to run with locks held.
 
 A standalone concurrent index can already exist when a check fails. Its attempt remains available for inspection. A backfill checks retained invariants before committing each batch. Sequence counters, external effects and nontransactional user-defined functions do not gain transactional semantics through this package.

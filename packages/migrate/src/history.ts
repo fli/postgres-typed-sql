@@ -116,7 +116,6 @@ export async function classify(source: Source): Promise<Execution> {
     requireThat(
       ![
         'TransactionStmt',
-        'VacuumStmt',
         'CreatedbStmt',
         'DropdbStmt',
         'CreateTableSpaceStmt',
@@ -134,6 +133,8 @@ export async function classify(source: Source): Promise<Execution> {
         'PrepareStmt',
         'ExecuteStmt',
       ].includes(tag) &&
+        // PostgreSQL also parses standalone ANALYZE as VacuumStmt.
+        !('VacuumStmt' in node && node.VacuumStmt.is_vacuumcmd) &&
         !('DropStmt' in node && node.DropStmt.concurrent) &&
         !('VariableSetStmt' in node && !node.VariableSetStmt.is_local),
       'UNSUPPORTED_SQL',
