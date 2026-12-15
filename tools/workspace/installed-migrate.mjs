@@ -10,17 +10,19 @@ import { trace } from './trace.mjs'
 const [consumer, compiler, archive] = process.argv.slice(2)
 const root = await realpath(consumer)
 const require = createRequire(join(root, 'package.json'))
-const api = await import(pathToFileURL(require.resolve('@postgres-typed-sql/migrate')))
+const api = await import(pathToFileURL(require.resolve('postgres-typed-sql-migrate')))
 const { nodePostgres } = await import(pathToFileURL(require.resolve('postgres-typed-sql/adapters/node-postgres')))
 const { Client } = require('pg')
-const installed = JSON.parse(
-  await readFile(join(root, 'node_modules/@postgres-typed-sql/migrate/package.json'), 'utf8')
+const installed = JSON.parse(await readFile(join(root, 'node_modules/postgres-typed-sql-migrate/package.json'), 'utf8'))
+assert.equal(installed.name, 'postgres-typed-sql-migrate')
+assert.equal(installed.private, undefined)
+assert.ok(
+  (await readFile(join(root, 'node_modules/postgres-typed-sql-migrate/LICENSE'), 'utf8')).includes('MIT License')
 )
-assert.equal(installed.private, true)
 const peer = JSON.parse(await readFile(join(root, 'node_modules/postgres-typed-sql/package.json'), 'utf8'))
 assert.equal(installed.peerDependencies['postgres-typed-sql'], peer.version)
 assert.equal(installed.dependencies['postgres-typed-sql'], undefined)
-const fromMigrate = createRequire(require.resolve('@postgres-typed-sql/migrate'))
+const fromMigrate = createRequire(require.resolve('postgres-typed-sql-migrate'))
 for (const entry of ['postgres-typed-sql/project', 'postgres-typed-sql/reader'])
   assert.equal(fromMigrate.resolve(entry), require.resolve(entry))
 assert.ok(!JSON.stringify(installed).includes('workspace:'))
@@ -28,7 +30,7 @@ assert.ok(!JSON.stringify(installed).includes('workspace:'))
 // isolated copy with an incompatible peer requirement, without changing
 // either installed package or starting a database.
 const mismatch = join(root, 'mismatch')
-await cp(join(root, 'node_modules/@postgres-typed-sql/migrate'), mismatch, { recursive: true })
+await cp(join(root, 'node_modules/postgres-typed-sql-migrate'), mismatch, { recursive: true })
 await writeFile(
   join(mismatch, 'package.json'),
   JSON.stringify({ ...installed, peerDependencies: { 'postgres-typed-sql': '0.0.0-incompatible' } })

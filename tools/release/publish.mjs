@@ -37,8 +37,10 @@ function lifecycle() {
   }
 }
 
-export function selectedPackage(directory, commit) {
-  const tarball = execFileSync(process.execPath, [receiptTool, 'verify', directory, commit], { encoding: 'utf8' })
+export function selectedPackage(directory, commit, product = 'compiler') {
+  const tarball = execFileSync(process.execPath, [receiptTool, 'verify', directory, commit, product], {
+    encoding: 'utf8',
+  })
   const receipt = JSON.parse(readFileSync(join(directory, 'receipt.json'), 'utf8'))
   const bytes = readFileSync(tarball)
   if (createHash('sha256').update(bytes).digest('hex') !== receipt.sha256) throw new Error('Selected archive changed')
@@ -111,14 +113,19 @@ export async function publishSelected(selection, submit, base = registry) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [, , directory, commit] = process.argv
-  const selected = selectedPackage(directory, commit)
-  const result = await publishSelected(selected, (tarball) => {
-    execFileSync(
-      'npm',
-      ['publish', tarball, '--access', 'public', '--provenance', '--tag', 'beta', '--registry', registry],
-      { stdio: 'inherit' }
-    )
-  })
-  process.stdout.write(`${selected.name}@${selected.version} ${result}\n`)
+  const [, , directory, commit, migrationDirectory] = process.argv
+  // Verify the complete selection before submitting either archive. Confirm
+  // the compiler on npm before publishing anything that depends on it.
+  const packages = [selectedPackage(directory, commit)]
+  if (migrationDirectory) packages.push(selectedPackage(migrationDirectory, commit, 'migrate'))
+  for (const selected of packages) {
+    const result = await publishSelected(selected, (tarball) => {
+      execFileSync(
+        'npm',
+        ['publish', tarball, '--access', 'public', '--provenance', '--tag', 'beta', '--registry', registry],
+        { stdio: 'inherit' }
+      )
+    })
+    process.stdout.write(`${selected.name}@${selected.version} ${result}\n`)
+  }
 }

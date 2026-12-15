@@ -23,7 +23,7 @@ npm install --ignore-scripts --no-audit --no-fund "$1" "$2"
 node_modules/.bin/postgres-typed-sql --help > "$work/installed-help"
 cmp "$work/local-help" "$work/installed-help"
 cat > consumer.mts <<'TYPES'
-import {openPreview, activate, status, type Controller, type Deployment, type Revision} from '@postgres-typed-sql/migrate'
+import {openPreview, activate, status, type Controller, type Deployment, type Revision} from 'postgres-typed-sql-migrate'
 export async function inspect(root:string,input:Deployment,controller:Controller) {
   const session = await openPreview(root)
   try {
@@ -49,7 +49,7 @@ cat >package.json <<MANIFEST
   "type": "module",
   "dependencies": {
     "postgres-typed-sql": "file:./compiler.tgz",
-    "@postgres-typed-sql/migrate": "file:./migrate.tgz"
+    "postgres-typed-sql-migrate": "file:./migrate.tgz"
   }
 }
 MANIFEST
@@ -61,7 +61,7 @@ import { createRequire } from 'node:module'
 import { writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 const consumer = createRequire(import.meta.url)
-const migrate = createRequire(consumer.resolve('@postgres-typed-sql/migrate'))
+const migrate = createRequire(consumer.resolve('postgres-typed-sql-migrate'))
 for (const api of ['postgres-typed-sql/project', 'postgres-typed-sql/reader']) {
   assert.equal(migrate.resolve(api), consumer.resolve(api))
 }

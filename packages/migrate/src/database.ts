@@ -21,7 +21,7 @@ function verifyCompiler() {
   const own = findPackageJSON(import.meta.url)
   const peer = findPackageJSON(import.meta.resolve('postgres-typed-sql/project'))
   const reader = findPackageJSON(import.meta.resolve('postgres-typed-sql/reader'))
-  const message = 'Install postgres-typed-sql and @postgres-typed-sql/migrate from the same workspace build.'
+  const message = 'Install the exact postgres-typed-sql version required by postgres-typed-sql-migrate.'
   requireThat(own && peer && peer === reader, 'COMPILER_VERSION', message)
   const expected = JSON.parse(readFileSync(own, 'utf8')).peerDependencies?.['postgres-typed-sql']
   const { name, version } = JSON.parse(readFileSync(peer, 'utf8'))

@@ -3,7 +3,7 @@
 Generate TypeScript queries using embedded PostgreSQL analysis, then execute them through a lossless, driver-independent runtime.
 
 ```sh
-npm install postgres-typed-sql
+npm install --save-exact postgres-typed-sql@beta
 ```
 
 Create `postgres-typed-sql.config.mjs`:

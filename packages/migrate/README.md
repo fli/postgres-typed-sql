@@ -2,14 +2,22 @@
 
 Write SQL in `db/migrations`. PostgreSQL builds the worktree database and renders `db/schema.sql`. The compiler checks the same revision that local code uses. The submission host fixes the order on main. Each deployed database records its own progress.
 
-This workspace member is private. Use the built CLI from this checkout or install **both** tarballs produced by the same workspace build. The packed migration tool takes an exact peer dependency on the matching compiler. The CLI also checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. A package manager may only warn about an incompatible peer. The migration package adds no runtime dependency to applications using only the public compiler.
+Install the matching pair in your project. Keep the compiler in dependencies if your application imports its runtime.
+
+```sh
+pnpm add --save-exact postgres-typed-sql@0.1.0-beta.39
+pnpm add --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.1
+pnpm exec pts-migrate --help
+```
+
+The migration tool takes an exact peer dependency on the matching compiler. The CLI also checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. A package manager may only warn about an incompatible peer. The migration package adds no runtime dependency to applications using only the public compiler.
 
 ## Try it locally
 
-Use Node 22.15 or later and a non-root Linux or macOS account with native PostgreSQL 18 tools. The [workspace setup](../../README.md#developing) prepares the compiler. Run the following from the built workspace. It creates a disposable project and needs no existing database.
+Use Node 22.15 or later and a non-root Linux or macOS account with native PostgreSQL 18 tools. Set `PTS_PG_BIN` to the directory containing `initdb`, `postgres` and `pg_dump` if `pg_config --bindir` picks a different version. Start in the project where you installed both packages. This example creates a disposable Git repository and needs no existing database.
 
 ```sh
-tool="$PWD/packages/migrate/dist/cli.js"
+tool="$PWD/node_modules/postgres-typed-sql-migrate/dist/cli.js"
 demo="$(mktemp -d)"
 cd "$demo"
 git init -q -b main
@@ -36,15 +44,6 @@ node "$tool" check
 node "$tool" dev -- node -e 'console.log(process.env.PTS_MIGRATE_REVISION)'
 git add db colour.typed.sql
 git commit -qm 'Introduce lesson tags'
-```
-
-To try both archives in a separate consumer, set `workspace` to the absolute path of a checkout that has run `pnpm test:all`. Run the following in that consumer.
-
-```sh
-pnpm add --save-dev --strict-peer-dependencies \
-  "$workspace"/artifacts/npm-pack/postgres-typed-sql/*.tgz \
-  "$workspace"/artifacts/npm-pack/migrate/*.tgz
-pnpm exec pts-migrate --help
 ```
 
 Each command accepts `--root <directory>` and `--json` before any `--` separator. Options pointing at individual files, such as `--reader`, `--request` or `--out`, are relative to the invoking process. To run from the workspace use `pnpm migrate history --root /path/to/app`. In an installed consumer the command is `pts-migrate`.
@@ -79,7 +78,7 @@ Default discovery includes `*.typed.sql`. The built-in compiler configuration us
 For a watch server, have the existing watcher call the session on changes. No additional filesystem watcher is required.
 
 ```ts
-import { openPreview } from '@postgres-typed-sql/migrate'
+import { openPreview } from 'postgres-typed-sql-migrate'
 
 const session = await openPreview(projectRoot)
 try {
@@ -237,4 +236,4 @@ Store known follow-up work with the owning application. Include the change ident
 
 Use `legacyInventory` and `legacyStatus` with the application's existing checksum policy for approved historical mismatches. The CLI has no blanket checksum override. The adapter reports non-SQL entries without executing them. Keep the original runner responsible for historical phases, specialized retries, hooks and checksums. There is no automatic conversion of an existing database into the new ledger format.
 
-See [the installed package exercise](../../tools/workspace/installed-migrate.mjs) and [runtime evidence](../../docs/runtime-evidence.md) for working examples of the host and target APIs.
+See [the installed package exercise](https://github.com/fli/postgres-typed-sql/blob/main/tools/workspace/installed-migrate.mjs) and [runtime evidence](https://github.com/fli/postgres-typed-sql/blob/main/docs/runtime-evidence.md) for working examples of the host and target APIs.

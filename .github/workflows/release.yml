@@ -7,6 +7,14 @@ on:
         description: Verified main commit to publish
         required: true
         type: string
+      packages:
+        description: Public packages to publish under beta
+        required: true
+        type: choice
+        default: compiler
+        options:
+          - compiler
+          - both
 
 permissions:
   actions: read
@@ -19,6 +27,8 @@ jobs:
     environment: npm
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      PACKAGES: ${{ inputs.packages }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,5 +50,13 @@ jobs:
             jq -r --arg sha "$GITHUB_SHA" '[.[] | select(.headSha == $sha and .headBranch == "main" and .event == "push" and .conclusion == "success")][0].databaseId // empty')
           test -n "$run_id" || { echo 'No successful main push CI run for this commit' >&2; exit 1; }
           gh run download "$run_id" --name npm-package --dir artifacts/npm-pack/postgres-typed-sql
-      - name: Verify and publish tested package
-        run: node tools/release/publish.mjs artifacts/npm-pack/postgres-typed-sql "$GITHUB_SHA"
+          if [[ "$PACKAGES" == both ]]; then
+            gh run download "$run_id" --name npm-migrate --dir artifacts/npm-pack/migrate
+          fi
+      - name: Verify and publish tested packages
+        run: |
+          case "$PACKAGES" in
+            compiler) node tools/release/publish.mjs artifacts/npm-pack/postgres-typed-sql "$GITHUB_SHA" ;;
+            both) node tools/release/publish.mjs artifacts/npm-pack/postgres-typed-sql "$GITHUB_SHA" artifacts/npm-pack/migrate ;;
+            *) exit 1 ;;
+          esac

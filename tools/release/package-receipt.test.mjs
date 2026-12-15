@@ -47,3 +47,36 @@ test('package receipt binds the tested tarball, commit, and package version', (t
   rmSync(tarball)
   assert.notEqual(run('verify').status, 0)
 })
+
+test('migration receipt requires the selected public package and its exact compiler', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'migration-receipt-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  mkdirSync(join(root, 'package'))
+  const { name, version } = JSON.parse(
+    readFileSync(resolve(import.meta.dirname, '../../packages/migrate/package.json'), 'utf8')
+  )
+  const peerDependencies = { [metadata.name]: metadata.version }
+  const pack = (override = {}) => {
+    writeFileSync(join(root, 'package/package.json'), JSON.stringify({ name, version, peerDependencies, ...override }))
+    execFileSync('tar', ['-czf', 'migration.tgz', 'package'], { cwd: root })
+  }
+  const run = (mode, product = 'migrate') =>
+    spawnSync(process.execPath, [script, mode, root, commit, product], { encoding: 'utf8' })
+  pack()
+  assert.equal(run('create').status, 0)
+  assert.equal(run('verify').stdout, join(root, 'migration.tgz'))
+  assert.notEqual(run('verify', 'compiler').status, 0)
+  assert.notEqual(run('create', 'engine-build').status, 0)
+  for (const override of [
+    { private: true },
+    { name: metadata.name },
+    { name: '@postgres-typed-sql/engine-build' },
+    { peerDependencies: {} },
+    { peerDependencies: { [metadata.name]: '^' + metadata.version } },
+    { peerDependencies: { [metadata.name]: 'workspace:*' } },
+    { dependencies: { '@postgres-typed-sql/engine-build': '0.0.0' } },
+  ]) {
+    pack(override)
+    assert.notEqual(run('create').status, 0)
+  }
+})

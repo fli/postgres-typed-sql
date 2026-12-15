@@ -1,10 +1,30 @@
 {
-  "name": "@postgres-typed-sql/migrate",
-  "private": true,
-  "version": "0.0.0",
+  "name": "postgres-typed-sql-migrate",
+  "version": "0.1.0-beta.1",
   "description": "PostgreSQL migration preparation, typed previews and release verification",
   "type": "module",
   "license": "MIT",
+  "author": "Francis Li",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fli/postgres-typed-sql.git",
+    "directory": "packages/migrate"
+  },
+  "bugs": {
+    "url": "https://github.com/fli/postgres-typed-sql/issues"
+  },
+  "homepage": "https://github.com/fli/postgres-typed-sql/tree/main/packages/migrate#readme",
+  "keywords": [
+    "postgres",
+    "postgresql",
+    "sql",
+    "migrations",
+    "typescript"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "tag": "beta"
+  },
   "engines": {
     "node": ">=22.15"
   },
@@ -20,7 +40,7 @@
     }
   },
   "bin": {
-    "pts-migrate": "./dist/cli.js"
+    "pts-migrate": "dist/cli.js"
   },
   "scripts": {
     "build": "rm -rf dist && tsrs -p tsconfig.build.json",

@@ -82,7 +82,9 @@ jobs:
           path: artifacts/lifecycles
           if-no-files-found: error
       - if: steps.scope.outputs.scope == 'full'
-        run: node tools/release/package-receipt.mjs create artifacts/npm-pack/postgres-typed-sql "$GITHUB_SHA"
+        run: |
+          node tools/release/package-receipt.mjs create artifacts/npm-pack/postgres-typed-sql "$GITHUB_SHA"
+          node tools/release/package-receipt.mjs create artifacts/npm-pack/migrate "$GITHUB_SHA" migrate
       - uses: actions/upload-artifact@v4
         if: steps.scope.outputs.scope == 'full'
         with:
@@ -90,6 +92,14 @@ jobs:
           path: |
             artifacts/npm-pack/postgres-typed-sql/*.tgz
             artifacts/npm-pack/postgres-typed-sql/receipt.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: steps.scope.outputs.scope == 'full'
+        with:
+          name: npm-migrate
+          path: |
+            artifacts/npm-pack/migrate/*.tgz
+            artifacts/npm-pack/migrate/receipt.json
           if-no-files-found: error
 
   node-20-compatibility:
