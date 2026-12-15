@@ -1,7 +1,7 @@
 import { prepare, type AdmissionOptions, type Candidate, type Contribution } from './admission.js'
 import { flow } from './flow.js'
-import { ancestor, git, revision, storeBlob } from './git.js'
-import { hash, MigrationError, requireThat } from './io.js'
+import { ancestor, git, location, revision, storeBlob } from './git.js'
+import { hash, identity, MigrationError, requireThat } from './io.js'
 
 export interface Landing {
   readonly id: string
@@ -23,6 +23,12 @@ function receiptRef(ref: string, id: string) {
 }
 
 export async function lookup(root: string, ref: string, request: Contribution): Promise<Landing | undefined> {
+  const { project } = await location(root)
+  requireThat(
+    project === request.project && request.digest === identity([project, request.base, request.source]),
+    'REQUEST_CHANGED',
+    'Project, source or original base changed.'
+  )
   const receipt = receiptRef(ref, request.id)
   const found = await git(root, ['for-each-ref', '--format=%(objectname)', receipt])
   if (!found.length) return
@@ -74,20 +80,17 @@ export async function submitLocal(root: string, request: Contribution, host: Loc
     const ref = host.ref
     const input = Object.freeze({ ...request })
     await checkBranch(root, ref)
-    requireThat(
-      input.digest === hash(JSON.stringify([input.base, input.source])),
-      'REQUEST_CHANGED',
-      'Source or original base changed.'
-    )
     let unknown: unknown
     for (let attempt = 0; attempt <= 3; attempt++) {
+      // Observe the parent before looking up the receipt. If another retry
+      // lands in this gap, we will see it or lose the parent comparison.
+      const head = await revision(root, ref)
       const landed = await lookup(root, ref, input)
       if (landed) {
         state.go(attempt ? 'confirmed' : 'duplicate')
         return landed
       }
       if (attempt === 3) break
-      const head = await revision(root, ref)
       state.go('prepare')
       const candidate = Object.freeze(await prepare(root, input, { ...host, head }))
       state.go('candidate')

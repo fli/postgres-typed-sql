@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { MigrationError, reason, requireThat, utf8 } from './io.js'
 
@@ -12,6 +12,9 @@ export type Files = Map<string, Blob>
 export interface Snapshot {
   commit: string
   tree: string
+  repository: string
+  project: string
+  whole: Files
   files: Files
 }
 
@@ -80,12 +83,46 @@ function utf8Tree(raw: Buffer) {
   return text.split('\0').filter(Boolean)
 }
 
+export async function location(root: string) {
+  const repository = await realpath((await git(root, ['rev-parse', '--show-toplevel'])).toString().trimEnd())
+  const project = relative(repository, await realpath(root)) || '.'
+  requireThat(
+    project !== '..' && !project.startsWith('../'),
+    'GIT_ROOT',
+    'The project must be inside the Git worktree.'
+  )
+  return { repository, project }
+}
+
+export function prefixFor(project: string) {
+  return project === '.' ? '' : project + '/'
+}
+
+// Only this package's query inventory and generated files belong to the
+// database tool. All outside blobs stay in the full Git candidate.
+export function projectFiles(whole: Files, project: string) {
+  const prefix = prefixFor(project)
+  if (!prefix) return whole
+  const files: Files = new Map()
+  for (const [name, blob] of whole) if (name.startsWith(prefix)) files.set(name.slice(prefix.length), blob)
+  return files
+}
+
+export function replaceProject(whole: Files, project: string, files: Files) {
+  const prefix = prefixFor(project)
+  if (!prefix) return files
+  const result = new Map(whole)
+  for (const path of result.keys()) if (path.startsWith(prefix)) result.delete(path)
+  for (const [path, blob] of files) result.set(prefix + path, blob)
+  return result
+}
+
 export async function snapshot(root: string, ref: string): Promise<Snapshot> {
-  const top = await realpath((await git(root, ['rev-parse', '--show-toplevel'])).toString().trimEnd())
-  requireThat(top === (await realpath(root)), 'GIT_ROOT', 'Run submission and release commands at the repository root.')
+  const { repository, project } = await location(root)
   const commit = await revision(root, ref)
   const tree = await revision(root, commit, 'tree')
-  return { commit, tree, files: await filesAt(root, tree) }
+  const whole = await filesAt(repository, tree)
+  return { commit, tree, repository, project, whole, files: projectFiles(whole, project) }
 }
 
 export async function readBlob(root: string, blob: Blob) {
@@ -135,11 +172,11 @@ export async function mergeFiles(
   head: Snapshot,
   managed: (path: string) => boolean
 ) {
-  const files = new Map(head.files)
-  for (const path of new Set([...base.files.keys(), ...source.files.keys()])) {
-    const original = base.files.get(path),
-      proposed = source.files.get(path),
-      current = head.files.get(path)
+  const files = new Map(head.whole)
+  for (const path of new Set([...base.whole.keys(), ...source.whole.keys()])) {
+    const original = base.whole.get(path),
+      proposed = source.whole.get(path),
+      current = head.whole.get(path)
     if (managed(path) || same(original, proposed) || same(current, proposed)) continue
     if (same(original, current)) {
       if (proposed) files.set(path, proposed)

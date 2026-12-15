@@ -3,7 +3,10 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
 import { capture, prepare, verifyCandidate, type Candidate } from '../src/admission.js'
-import { withPreview } from '../src/preview.js'
+import { diff, show } from '../src/inspect.js'
+import { hash } from '../src/io.js'
+import { check, withPreview } from '../src/preview.js'
+import { qualify, describeRelease } from '../src/release.js'
 import { lookup, submitLocal } from '../src/submit.js'
 import { failure, fixture } from './fixtures.js'
 
@@ -160,3 +163,115 @@ test('deleting an old assertion does not hide that the proposed change breaks it
   const request = await capture(root, { base, source: commit('remove both') })
   await assert.rejects(prepare(root, request, { head: base }), failure('ASSERTION_FAILED'))
 })
+
+test('a nested database project owns just its SQL while admission and release bind the entire repository', async (t) => {
+  const { root, write, git, commit } = await fixture(t)
+  const location = 'packages/db'
+  const project = join(root, location)
+  const path = location + '/db/migrations/'
+  await write(path + '000001_initial.sql', 'CREATE TABLE tags(id integer);')
+  await write('packages/web/other.typed.sql', 'SELECT external FROM a_different_database')
+  await write('packages/web/other.typed-sql.ts', 'unrelated generated file')
+  const shared = 'packages/web/shared.txt'
+  const content = 'one\n2\n3\n4\n5\n6\n7\n8\nnine'
+  await write(shared, content)
+  await withPreview(project, async () => {})
+  const base = commit('monorepo')
+  await write(path + '000002_change.sql', 'ALTER TABLE tags ADD quantity integer')
+  await write('packages/web/main.ts', 'app on main')
+  await write(shared, content.replace('one', 'main'))
+  const head = commit('main')
+  git('branch', 'integration', head)
+  git('switch', '-q', '-c', 'feature', base)
+  await write(path + '000002_change.sql', 'ALTER TABLE tags ADD colour text')
+  await write(location + '/tag.typed.sql', 'SELECT colour FROM tags')
+  await write('packages/web/feature.ts', 'app on branch')
+  await write(shared, content.replace('nine', 'feature'))
+  await withPreview(project, async () => {})
+  const source = commit('feature')
+  await check(project, { base })
+  assert.match((await show(project, 'tags', source)).definitions.join(' '), /colour text/u)
+  assert.match((await diff(project, 'tags', base)).added.join(' '), /colour text/u)
+  const request = await capture(project, { base, source })
+  await assert.rejects(prepare(root, request, { head }), failure('REQUEST_CHANGED'))
+  await assert.rejects(prepare(root, await capture(root, { base, source }), { head }), failure('PROJECT_SCOPE'))
+  const ref = 'refs/heads/integration'
+  const accepted = await submitLocal(project, request, {
+    ref,
+    async admit(candidate) {
+      assert.equal(candidate.assigned[0]?.file, '000003_change.sql')
+      return git('commit-tree', candidate.tree, '-p', candidate.parent, '-m', 'both')
+    },
+  })
+  assert.equal(git('show', ref + ':packages/web/main.ts'), 'app on main')
+  assert.equal(git('show', ref + ':' + shared), content.replace('one', 'main').replace('nine', 'feature'))
+  assert.equal(git('show', ref + ':packages/web/feature.ts'), 'app on branch')
+  assert.equal(git('show', ref + ':packages/web/other.typed-sql.ts'), 'unrelated generated file')
+  assert.match(git('show', ref + ':' + location + '/db/schema.sql'), /quantity integer,\s+colour text/u)
+  const release = await describeRelease(await qualify(project, { ref, application: hash('bundle') }))
+  assert.deepEqual(release.source, { commit: accepted.commit, tree: accepted.tree, project: location })
+  assert.equal(release.position, 3)
+  await assert.rejects(lookup(root, ref, request), failure('REQUEST_CHANGED'))
+  assert.deepEqual(await lookup(project, ref, request), accepted)
+  assert.equal(git('status', '--porcelain'), '')
+})
+
+test('inspection reads an old framed dump with trailing SQL without executing any statement', async (t) => {
+  const { root, write, commit } = await fixture(t)
+  const snapshot = 'db/schema.sql'
+  const dump = `-- PostgreSQL database dump
+\\restrict dbmate
+SELECT 1/0;
+SELECT 'γ';
+CREATE TABLE public.tags(id int primary key);
+CREATE TABLE public.items (id int REFERENCES public.tags);
+\\unrestrict dbmate
+INSERT INTO legacy.ledger VALUES(42);
+`
+  await write(snapshot, dump)
+  const revision = commit('old database snapshot')
+  const { sha256, definitions } = await show(root, 'tags', revision)
+  assert.equal(sha256, hash(dump))
+  assert.deepEqual(definitions, [
+    'CREATE TABLE public.tags(id int primary key);',
+    'CREATE TABLE public.items (id int REFERENCES public.tags);',
+  ])
+  await write(snapshot, dump.replace('unrestrict dbmate', 'unrestrict other'))
+  await assert.rejects(show(root, 'tags'), failure('DUMP_FORMAT'))
+  await write(snapshot, dump + '\\unrestrict dbmate\n')
+  await assert.rejects(show(root, 'tags'), failure('DUMP_FORMAT'))
+})
+
+test(
+  'two simultaneous deliveries of the same request agree on the single published commit',
+  { timeout: 20000 },
+  async (t) => {
+    const { root, write, git, commit } = await fixture(t)
+    const base = commit('base')
+    const ref = 'refs/heads/integration'
+    git('branch', 'integration', base)
+    await write('README.md', 'proposed')
+    const request = await capture(root, { base, source: commit('docs'), id: 'one-request' })
+    let release!: () => void
+    const ready = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let count = 0
+    async function admit(candidate: Candidate) {
+      const attempt = ++count
+      const oid = git('commit-tree', candidate.tree, '-p', candidate.parent, '-m', 'delivery ' + attempt)
+      if (attempt === 2) release()
+      await ready
+      return oid
+    }
+    const [a, b] = await Promise.all([
+      submitLocal(root, request, { ref, admit }),
+      submitLocal(root, request, { ref, admit }),
+    ])
+    assert.deepEqual(a, b)
+    assert.equal(git('rev-list', '--count', base + '..' + ref), '1')
+    assert.equal(git('rev-parse', ref), a.commit)
+    assert.equal((await verifyCandidate(root, request, { head: base }, ref)).tree, a.tree)
+    assert.deepEqual(await lookup(root, ref, request), a)
+  }
+)

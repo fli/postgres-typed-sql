@@ -9,8 +9,12 @@ import {
   ancestor,
   captureFile,
   git,
+  location,
   materialize,
   mergeFiles,
+  prefixFor,
+  projectFiles,
+  replaceProject,
   revision,
   snapshot,
   storeTree,
@@ -25,6 +29,7 @@ import { assertions, replay } from './runner.js'
 
 export interface Contribution {
   readonly id: string
+  readonly project: string
   readonly base: string
   readonly source: string
   readonly digest: string
@@ -61,7 +66,8 @@ export async function capture(
   await ancestor(root, base, source)
   const id = options.id ?? randomUUID()
   requireThat(id.trim() && id.length <= 256, 'INVALID_REQUEST', 'Expected a nonempty submission ID.')
-  return Object.freeze({ id, base, source, digest: identity([base, source]) })
+  const { project } = await location(root)
+  return Object.freeze({ id, project, base, source, digest: identity([project, base, source]) })
 }
 
 function managed(path: string) {
@@ -69,9 +75,9 @@ function managed(path: string) {
 }
 
 function changed(base: Snapshot, source: Snapshot) {
-  return [...new Set([...base.files.keys(), ...source.files.keys()])].filter((path) => {
-    const a = base.files.get(path),
-      b = source.files.get(path)
+  return [...new Set([...base.whole.keys(), ...source.whole.keys()])].filter((path) => {
+    const a = base.whole.get(path),
+      b = source.whole.get(path)
     return a?.mode !== b?.mode || a?.oid !== b?.oid
   })
 }
@@ -145,11 +151,11 @@ export async function prepare(root: string, request: Contribution, options: Admi
     prepared: {},
     held: {},
   })
-  const { base, source, id, digest } = request
+  const { base, source, id, project, digest } = request
   const fixture = options.fixture ? { ...options.fixture } : undefined
   const checked = await capture(root, { base, source, id })
   requireThat(
-    checked.digest === digest && base === checked.base && source === checked.source,
+    checked.digest === digest && checked.project === project && base === checked.base && source === checked.source,
     'REQUEST_CHANGED',
     'The original request was modified.'
   )
@@ -171,10 +177,25 @@ export async function prepare(root: string, request: Contribution, options: Admi
   }
   try {
     life.go('combine')
-    const files = await mergeFiles(root, original, submitted, latest, managed)
+    const prefix = prefixFor(project)
+    const edits = changed(original, submitted)
+    for (const path of edits)
+      requireThat(
+        !/(^|\/)db\/migrations\//u.test(path) || path.startsWith(prefix + migrations + '/'),
+        'PROJECT_SCOPE',
+        path + ' belongs to a different migration directory. Select its project root.'
+      )
+    const whole = await mergeFiles(
+      latest.repository,
+      original,
+      submitted,
+      latest,
+      (path) => path.startsWith(prefix) && managed(path.slice(prefix.length))
+    )
+    const files = projectFiles(whole, project)
     const parent = latest.commit
     async function candidate(assigned: Candidate['assigned'], selected?: Revision) {
-      const tree = await storeTree(root, files)
+      const tree = await storeTree(latest.repository, replaceProject(whole, project, files))
       const revision = selected?.revision
       const evidence = identity([checked, parent, tree, revision, assigned, fixture, options.retainedPrograms])
       life.go(selected ? 'checked' : 'inherit')
@@ -186,7 +207,7 @@ export async function prepare(root: string, request: Contribution, options: Admi
       !fixture &&
       !options.programs?.length &&
       !options.retainedPrograms?.length &&
-      changed(original, submitted).every((path) => /^(README\.md|docs\/.+\.md)$/u.test(path))
+      edits.every((path) => /^(README\.md|docs\/.+\.md)$/u.test(path))
     )
       return await candidate([])
     const currentDir = await copy(latest.files)
@@ -267,9 +288,14 @@ export async function verifyCandidate(
   candidateRef: string
 ) {
   const candidate = await prepare(root, request, options)
-  const tree = await revision(root, candidateRef, 'tree')
-  if (candidateRef !== tree) {
-    const commit = await revision(root, candidateRef)
+  // A candidate can be a moving branch. Pin it once so both its tree
+  // and parent are verified against the same immutable Git object.
+  const object = (await git(root, ['rev-parse', '--verify', '--end-of-options', candidateRef + '^{}']))
+    .toString()
+    .trim()
+  const tree = await revision(root, object, 'tree')
+  if (object !== tree) {
+    const commit = await revision(root, object)
     const parents = (await git(root, ['show', '--no-patch', '--format=%P', commit])).toString().trim()
     requireThat(parents === candidate.parent, 'WRONG_CANDIDATE', 'The candidate does not have the checked parent.')
   }

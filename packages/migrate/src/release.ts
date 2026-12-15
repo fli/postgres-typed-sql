@@ -24,7 +24,7 @@ export interface Artifact {
 interface Payload {
   format: 1
   producer: string
-  source: { commit: string; tree: string }
+  source: { commit: string; tree: string; project: string }
   application: string
   version: number
   schema: string
@@ -237,7 +237,7 @@ export async function qualify(root: string, options: Qualification): Promise<Art
       const payload: Payload = {
         format: 1,
         producer: await producer(),
-        source: { commit: source.commit, tree: source.tree },
+        source: { commit: source.commit, tree: source.tree, project: source.project },
         application,
         version,
         schema: revision.schema,
