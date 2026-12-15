@@ -27,7 +27,7 @@
   },
   "packageManager": "pnpm@10.13.1",
   "bin": {
-    "postgres-typed-sql": "./dist/cli.js"
+    "postgres-typed-sql": "./scripts/workspace-cli.mjs"
   },
   "exports": {
     ".": {
@@ -111,7 +111,10 @@
     "@postgres-typed-sql/engine-build": "workspace:*"
   },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "bin": {
+      "postgres-typed-sql": "./dist/cli.js"
+    }
   },
   "typescript": {
     "contentMapper": {

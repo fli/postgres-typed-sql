@@ -16,6 +16,12 @@ mkdir "$consumer" "$work/pnpm"
 cd "$consumer"
 printf '%s\n' '{"private":true,"type":"module"}' >package.json
 npm install --ignore-scripts --no-audit --no-fund "$1" "$2"
+
+# A clean workspace links binaries before dist exists. The packed consumer
+# and the workspace command must run the same compiler after the build.
+"$root/packages/migrate/node_modules/.bin/postgres-typed-sql" --help > "$work/local-help"
+node_modules/.bin/postgres-typed-sql --help > "$work/installed-help"
+cmp "$work/local-help" "$work/installed-help"
 cat > consumer.mts <<'TYPES'
 import {openPreview, activate, status, type Controller, type Deployment, type Revision} from '@postgres-typed-sql/migrate'
 export async function inspect(root:string,input:Deployment,controller:Controller) {
