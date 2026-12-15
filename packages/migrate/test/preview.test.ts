@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { channel } from 'node:diagnostics_channel'
 import { readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -191,4 +192,53 @@ test('the serial check guards accepted data-only steps even when the generated s
   const current = await check(root, { base: head })
   assert.equal(current.schema, accepted.schema)
   assert.notEqual(current.history.digest, accepted.history.digest)
+})
+
+test('edits and withdrawals replay only work missing from an exact private prefix', async (t) => {
+  const { root, write } = await fixture(t)
+  const first = 'db/migrations/000001_tags.sql'
+  const second = 'db/migrations/000002_adjust.sql'
+  await write(first, 'CREATE TABLE tags(id integer); INSERT INTO tags VALUES(10)')
+  const preview = await openPreview(root)
+  t.after(() => preview.close())
+  let committed = 0
+  const events = channel('postgres-typed-sql.lifecycle')
+  const count = (entry: unknown) => {
+    if (entry && typeof entry === 'object' && 'id' in entry && entry.id === 'Target.executing.committed.verifying')
+      committed++
+  }
+  events.subscribe(count)
+  t.after(() => {
+    events.unsubscribe(count)
+  })
+  async function read(expectedCommits: number, value: number) {
+    committed = 0
+    const selected = await preview.refresh()
+    assert.equal(committed, expectedCommits)
+    await withClient(selected.url, async (c) => {
+      assert.deepEqual((await c.query('SELECT id FROM tags')).rows, [{ id: value }])
+      await c.query('INSERT INTO tags VALUES(123)')
+    })
+  }
+  await read(1, 10)
+  await write(second, 'UPDATE tags SET id=id+1')
+  await read(1, 11)
+  await write(second, 'UPDATE tags SET id=id*2')
+  await read(1, 20)
+  await rm(join(root, second))
+  await read(0, 10)
+  await write(second, 'UPDATE tags SET id=id*3')
+  await write('db/checks/enabled.sql', 'SELECT false')
+  await assert.rejects(preview.refresh(), failure('ASSERTION_FAILED'))
+  await assert.rejects(preview.select(), failure('STALE'))
+  await write('db/checks/enabled.sql', 'SELECT true')
+  await read(0, 30)
+  await write(first, 'CREATE TABLE tags(id integer); INSERT INTO tags VALUES(4)')
+  await read(2, 12)
+  await write(second, 'UPDATE tags SET id=id*10')
+  const third = await write('db/migrations/000003_fails.sql', 'SELECT 1/0')
+  await assert.rejects(preview.refresh(), /division by zero/u)
+  await assert.rejects(preview.select(), failure('STALE'))
+  await rm(third)
+  await read(2, 40)
 })

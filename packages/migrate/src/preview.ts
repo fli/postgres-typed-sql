@@ -45,14 +45,25 @@ export async function openPreview(directory: string, options: ProjectOptions = {
   const cluster = await startCluster()
   const life = flow('Preview', 'empty', {
     empty: { request: 'queued', stop: 'closing' },
-    queued: { request: 'queued', start: 'building', stop: 'closing' },
+    queued: { request: 'queued', start: 'planning', stop: 'closing' },
+    planning: {
+      request: 'queued',
+      reuse: 'building',
+      extend: 'replaying',
+      rebuild: 'replaying',
+      failed: 'stale',
+      stop: 'closing',
+    },
+    replaying: { request: 'queued', replayed: 'building', failed: 'stale', stop: 'closing' },
     building: { request: 'queued', select: 'ready', failed: 'stale', stop: 'closing' },
     ready: { request: 'queued', invalidated: 'stale', failed: 'stale', stop: 'closing' },
     stale: { request: 'queued', stop: 'closing' },
     closing: { released: 'closed' },
     closed: {},
   })
-  let template: { database: Scratch; history: History } | undefined
+  // At most two complete replays, longest first. Editing a draft should
+  // not require running the whole accepted prefix again.
+  let templates: { database: Scratch; history: History }[] = []
   let active: { database: Scratch; selection: Selection } | undefined
   let ticket = 0
   let tail = Promise.resolve()
@@ -67,28 +78,40 @@ export async function openPreview(directory: string, options: ProjectOptions = {
     let database: Scratch | undefined
     try {
       const history = await readHistory(root)
-      const previous = template?.history
-      const extendsPrevious = previous?.steps.every((step) => history.steps[step.position - 1]?.key === step.key)
-      let source = template?.database
-      if (!source || previous?.digest !== history.digest) {
-        draft = await cluster.database(extendsPrevious ? source : undefined)
-        await replay(draft, history)
-        source = draft
-      }
       guard(id)
+      const match = templates.find((saved) =>
+        saved.history.steps.every((step) => step.key === history.steps[step.position - 1]?.key)
+      )
+      let source: Scratch
+      if (match && match.history.digest === history.digest) {
+        life.go('reuse')
+        source = match.database
+      } else {
+        life.go(match ? 'extend' : 'rebuild')
+        draft = await cluster.database(match?.database)
+        await replay(draft, history)
+        guard(id)
+        // Only cache after every SQL file committed. Query and check failures
+        // can keep this private template, but cannot publish a selection.
+        const obsolete = templates.filter((saved) => saved !== match)
+        source = draft
+        templates = [{ database: source, history }]
+        if (match) templates.push(match)
+        draft = undefined
+        for (const saved of obsolete) await saved.database.dispose()
+        guard(id)
+        life.go('replayed')
+      }
       const result = await evaluate(root, source, history, 'refresh', options, () => guard(id))
       database = await cluster.database(source)
       await verifyFiles(root, result)
       guard(id)
       const selection = Object.freeze({ ...result, url: database.url })
       const retired = active?.database
-      const replaced = draft ? template?.database : undefined
-      template = { history, database: source }
       active = { database, selection }
-      draft = database = undefined
+      database = undefined
       life.go('select')
       await retired?.dispose()
-      await replaced?.dispose()
       guard(id)
       return selection
     } catch (error) {

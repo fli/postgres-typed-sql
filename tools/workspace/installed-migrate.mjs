@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -145,7 +145,14 @@ const observed = await trace('migrate', [compiler, archive], async () => {
     const reader = compiled.compilation.prepared
     const module = join(root, 'query.mts')
     await writeFile(module, reader.compile(source, query))
-    const execute = (await import(pathToFileURL(module))).default
+    // Compile the actual output with the consumer's module settings. The
+    // minimum supported Node release does not load .mts files by default.
+    execFileSync(
+      join(import.meta.dirname, '../../node_modules/.bin/tsc'),
+      ['--strict', '--noEmitOnError', '--target', 'ES2022', '--module', 'nodenext', module],
+      { cwd: root, stdio: 'inherit' }
+    )
+    const execute = (await import(pathToFileURL(join(root, 'query.mjs')))).default
     const client = new Client({ connectionString: url })
     await client.connect()
     try {
@@ -228,6 +235,32 @@ const observed = await trace('migrate', [compiler, archive], async () => {
     } finally {
       await writer.end()
     }
+    // An application clone was used as a deployment target. Reusing the
+    // empty private database must not import any of its history or rows.
+    const clean = await db.refresh()
+    assert.equal(clean.history.steps.length, 0)
+    const scratch = join(empty, 'db/migrations/000001_scratch.sql')
+    await mkdir(join(empty, 'db/migrations'), { recursive: true })
+    await writeFile(scratch, 'CREATE TABLE scratch(id integer)')
+    const expanded = await db.refresh()
+    assert.equal(expanded.history.steps.length, 1)
+    assert.notEqual(expanded.catalog, clean.catalog)
+    await writeFile(scratch, 'SELECT 1/0')
+    await assert.rejects(db.refresh(), /division by zero/u)
+    await assert.rejects(db.select(), /current/u)
+    await rm(scratch)
+    const original = await db.refresh()
+    assert.equal(original.revision, clean.revision)
+    const fresh = new Client({ connectionString: original.url })
+    await fresh.connect()
+    try {
+      assert.deepEqual(
+        (await fresh.query("SELECT to_regclass('tags') AS tags, to_regclass('scratch') AS scratch")).rows,
+        [{ tags: null, scratch: null }]
+      )
+    } finally {
+      await fresh.end()
+    }
   } finally {
     await db.close()
   }
@@ -239,6 +272,10 @@ const observed = await trace('migrate', [compiler, archive], async () => {
 for (const expected of [
   'Admission.checking.checked.prepared',
   'Preview.building.select.ready',
+  'Preview.planning.reuse.building',
+  'Preview.planning.extend.replaying',
+  'Preview.planning.rebuild.replaying',
+  'Preview.replaying.failed.stale',
   'Qualification.upgrades.freeze.qualified',
   'ConcurrentIndex.checking.commit.recorded',
   'Target.verifying.verified.complete',
