@@ -1,0 +1,226 @@
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { trace } from './trace.mjs'
+
+const [consumer, compiler, archive] = process.argv.slice(2)
+const root = await realpath(consumer)
+const require = createRequire(join(root, 'package.json'))
+const api = await import(pathToFileURL(require.resolve('@postgres-typed-sql/migrate')))
+const { nodePostgres } = await import(pathToFileURL(require.resolve('postgres-typed-sql/adapters/node-postgres')))
+const { Client } = require('pg')
+const installed = JSON.parse(
+  await readFile(join(root, 'node_modules/@postgres-typed-sql/migrate/package.json'), 'utf8')
+)
+assert.equal(installed.private, true)
+assert.ok(!JSON.stringify(installed).includes('workspace:'))
+const app = join(root, 'app')
+const cli = join(root, 'node_modules/.bin/pts-migrate')
+const git = (...args) =>
+  execFileSync('git', args, {
+    cwd: app,
+    encoding: 'utf8',
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+  }).trim()
+function run(args, { status = 0, url } = {}) {
+  const result = spawnSync(cli, [...args, '--json'], {
+    cwd: app,
+    encoding: 'utf8',
+    env: { ...process.env, PTS_MIGRATE_URL: url ?? '' },
+  })
+  assert.equal(result.status, status, result.stderr + ' ' + result.stdout)
+  return JSON.parse(status === 1 ? result.stderr : result.stdout)
+}
+
+const observed = await trace('migrate', [compiler, archive], async () => {
+  await mkdir(app)
+  git('init', '-q', '-b', 'main')
+  git('config', 'user.name', 'Package test')
+  git('config', 'user.email', 'test@example.invalid')
+  await writeFile(join(app, '.gitignore'), 'node_modules/\n')
+  git('add', '.')
+  git('commit', '-qm', 'base')
+  const base = git('rev-parse', 'HEAD')
+  const { file } = run(['new', 'tags'])
+  assert.equal(file, 'db/migrations/000001_tags.sql')
+  const sql = `CREATE TABLE tags(id integer primary key, position integer);
+    INSERT INTO tags VALUES (1,10),(2,NULL);
+    ALTER TABLE tags ALTER position SET DEFAULT 0;
+    ALTER TABLE tags ADD CONSTRAINT required CHECK(position IS NOT NULL) NOT VALID;`
+  await writeFile(join(app, file), sql)
+  const lookup = run(['new', 'lookup'])
+  await writeFile(join(app, lookup.file), 'CREATE INDEX CONCURRENTLY tags_position ON tags(position);')
+  const source = join(app, 'read.typed.sql')
+  const query = 'SELECT position FROM tags WHERE id=:id'
+  await writeFile(source, query)
+  const draft = run(['refresh', '--reader', join(root, 'snapshot.pts')])
+  assert.equal(draft.queries, 1)
+  assert.equal(run(['check']).revision, draft.revision)
+  assert.match(run(['show', 'tags']).definitions.join('\n'), /CREATE INDEX tags_position/u)
+  const dev = spawnSync(
+    cli,
+    [
+      'dev',
+      '--',
+      process.execPath,
+      '--input-type=module',
+      '-e',
+      `
+    import {Client} from 'pg'
+    import {openImmutableProject} from 'postgres-typed-sql/reader'
+    const reader=await openImmutableProject(process.cwd(),JSON.parse(process.env.PTS_MIGRATE_READER))
+    if (process.env.PTS_MIGRATE_URL || process.env.PGPASSWORD) throw new Error('Target settings leaked into dev.')
+    const client=new Client()
+    await client.connect()
+    try {
+      const rows=(await client.query('select position from tags where id=1')).rows
+      process.stdout.write(JSON.stringify([reader.sources.length,rows[0].position,process.env.PTS_MIGRATE_REVISION]))
+    } finally {await client.end()}`,
+    ],
+    {
+      cwd: app,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PGPASSWORD: 'ambient',
+        PGHOST: 'invalid.example',
+        PGUSER: 'other',
+        PGDATABASE: 'other',
+        PTS_MIGRATE_URL: 'ignored',
+        DATABASE_URL: 'ignored',
+      },
+    }
+  )
+  assert.equal(dev.status, 0, dev.stderr)
+  assert.deepEqual(JSON.parse(dev.stdout), [1, 10, draft.revision])
+  git('add', '.')
+  git('commit', '-qm', 'draft')
+  const request = await api.capture(app, { base })
+  const prepared = await api.prepare(app, request, { head: base })
+  assert.equal(prepared.tree, git('rev-parse', 'HEAD^{tree}'))
+  assert.equal(git('status', '--porcelain'), '')
+  git('branch', 'integrate', base)
+  const ref = 'refs/heads/integrate'
+  const landing = await api.submitLocal(app, request, {
+    ref,
+    async admit(candidate) {
+      assert.equal(prepared.tree, candidate.tree)
+      return git('commit-tree', candidate.tree, '-p', candidate.parent, '-m', 'Host attested')
+    },
+  })
+  assert.equal(git('rev-parse', ref), landing.commit)
+  assert.deepEqual(
+    await api.submitLocal(app, request, { ref, admit: async () => assert.fail('duplicate commit') }),
+    landing
+  )
+  const application = createHash('sha256').update('app').digest('hex')
+  const artifact = await api.qualify(app, { application })
+  const path = join(root, 'release.json')
+  await api.writeArtifact(path, artifact)
+  const empty = join(root, 'target')
+  await mkdir(empty)
+  const db = await api.openPreview(empty)
+  try {
+    const { url } = await db.refresh()
+    const { key: target } = run(['target'], { url })
+    const options = { target, url, artifact }
+    const args = [path, '--sha256', artifact.sha256, '--target', target]
+    assert.equal(run(['status', ...args], { status: 2, url }).remaining.length, 2)
+    await assert.rejects(api.apply({ ...options, target: 'wrong' }), /target|database/u)
+    const attempts = await Promise.all([api.apply(options), api.apply(options)])
+    assert.deepEqual(attempts.map((a) => a.applied.length).sort(), [0, 2])
+    assert.equal(run(['apply', ...args], { url }).applied.length, 0)
+    assert.equal(run(['status', ...args], { url }).status, 'complete')
+    await assert.rejects(db.select(), /changed|differs|matches/u)
+    const compiled = await api.check(app)
+    const reader = compiled.compilation.prepared
+    const module = join(root, 'query.mts')
+    await writeFile(module, reader.compile(source, query))
+    const execute = (await import(pathToFileURL(module))).default
+    const client = new Client({ connectionString: url })
+    await client.connect()
+    try {
+      await client.query(
+        "SET DateStyle='ISO,YMD'; SET IntervalStyle=postgres; SET TimeZone='UTC'; SET extra_float_digits=3"
+      )
+      const row = await execute(nodePostgres({ client }), { id: 1 })
+      assert.equal(row.position, 10)
+    } finally {
+      await client.end()
+    }
+    const { suggestions } = await api.inspectCleanup(url, target)
+    assert.equal(suggestions.length, 1)
+    const task = {
+      origin: artifact.sha256,
+      owner: 'team',
+      reason: 'finish validation',
+      targets: [target],
+      outcome: 'validated',
+      subject: suggestions[0].subject,
+    }
+    assert.equal((await api.reconcileCleanup(task, [options])).phase, 'proposed')
+    const batch = run(['new', 'fill'])
+    await writeFile(join(app, batch.file), "CALL _pts_migrate.backfill_default('public','tags','position');")
+    const validation = run(['new', 'validate'])
+    await writeFile(join(app, validation.file), 'ALTER TABLE tags VALIDATE CONSTRAINT required;')
+    await api.withPreview(app, async () => {})
+    git('add', '.')
+    git('commit', '-qm', 'enforce')
+    const nextApp = createHash('sha256').update('new').digest('hex')
+    const next = await api.qualify(app, { application: nextApp, from: [artifact] })
+    const input = { ...options, artifact: next }
+    const accepted = { ...task, release: next.sha256 }
+    assert.equal((await api.reconcileCleanup(accepted, [input])).phase, 'blocked')
+    assert.equal((await api.apply(input)).applied.length, 2)
+    assert.equal((await api.reconcileCleanup(accepted, [input])).phase, 'verified')
+    // This small host serves objects selected by refs. The real Git
+    // transaction must compare its selection at the point of switching.
+    const selected = { generation: 1, release: next.sha256, application: nextApp }
+    const choice = join(root, 'choice.json')
+    await writeFile(choice, JSON.stringify(selected))
+    const oid = git('hash-object', '-w', choice)
+    git('update-ref', 'refs/deployment/selected', oid)
+    const controller = {
+      async serving() {
+        if (!git('for-each-ref', 'refs/deployment/active')) return
+        return JSON.parse(git('cat-file', 'blob', 'refs/deployment/active'))
+      },
+      async activateIfSelected(request) {
+        assert.deepEqual(request, selected)
+        execFileSync('git', ['update-ref', '--stdin'], {
+          cwd: app,
+          input: `verify refs/deployment/selected ${oid}\ncreate refs/deployment/active ${oid}\n`,
+        })
+        throw new Error('response lost')
+      },
+    }
+    assert.deepEqual(await api.activate(input, 1, controller), selected)
+    assert.deepEqual(await controller.serving(), selected)
+  } finally {
+    await db.close()
+  }
+  await writeFile(join(app, file), sql + ' ALTER TABLE tags ADD unexpected int;')
+  assert.equal(run(['check'], { status: 1 }).code, 'STALE_SCHEMA')
+  await assert.rejects(api.check(app), /differs from PostgreSQL/u)
+})
+for (const expected of [
+  'Admission.checking.checked.prepared',
+  'Preview.building.select.ready',
+  'Qualification.upgrades.freeze.qualified',
+  'ConcurrentIndex.checking.commit.recorded',
+  'Target.verifying.verified.complete',
+  'Target.observing.stop.held',
+  'Submission.reconciling.confirmed.accepted',
+  'Submission.reconciling.duplicate.accepted',
+  'Backfill.working.batch.ready',
+  'Cleanup.observing.wait.blocked',
+  'Cleanup.observing.confirmed.verified',
+  'Activation.switching.unknown.observing',
+  'Activation.observing.confirmed.serving',
+])
+  assert.ok(observed.has(expected), 'Missing runtime transition ' + expected)
+process.stdout.write('Installed migration CLI, release, concurrency and native query verified.\n')

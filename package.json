@@ -4,13 +4,14 @@
   "type": "module",
   "packageManager": "pnpm@10.13.1",
   "engines": {
-    "node": ">=20.19"
+    "node": ">=22.15"
   },
   "scripts": {
     "setup:worktree": "pnpm install --frozen-lockfile --ignore-scripts && pnpm engine:prepare",
     "engine:prepare": "pnpm --filter @postgres-typed-sql/engine-build engine:prepare",
     "build:engine": "pnpm --filter @postgres-typed-sql/engine-build build",
-    "build": "pnpm --filter postgres-typed-sql build",
+    "build": "pnpm -r --filter postgres-typed-sql --filter @postgres-typed-sql/migrate run build",
+    "migrate": "node packages/migrate/dist/cli.js",
     "clean": "pnpm -r run clean",
     "typecheck": "pnpm -r run typecheck",
     "format": "prettier --write .",
@@ -19,9 +20,10 @@
     "scan:independence": "node tools/workspace/check-independence.mjs",
     "test:build": "pnpm -r run test:build",
     "test": "pnpm -r run test",
-    "test:all": "pnpm scan:independence && pnpm lint && pnpm format:check && pnpm build && pnpm typecheck && pnpm test:build && pnpm test && pnpm pack:check && pnpm pack:check:direct && node --test tools/release/package-receipt.test.mjs",
+    "test:all": "pnpm scan:independence && pnpm lint && pnpm format:check && pnpm build && pnpm typecheck && pnpm test:build && pnpm test && pnpm pack:check && pnpm pack:check:direct && pnpm pack:check:migrate && node --test tools/release/*.test.mjs",
     "pack:check": "pnpm --filter postgres-typed-sql pack:check",
-    "pack:check:direct": "pnpm --filter postgres-typed-sql pack:check:direct"
+    "pack:check:direct": "pnpm --filter postgres-typed-sql pack:check:direct",
+    "pack:check:migrate": "sh tools/workspace/pack-migrate.sh"
   },
   "devDependencies": {
     "@eslint/js": "9.31.0",

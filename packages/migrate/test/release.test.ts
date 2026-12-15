@@ -1,0 +1,245 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { join } from 'node:path'
+import test from 'node:test'
+import { inspectCleanup, reconcileCleanup } from '../src/cleanup.js'
+import { startCluster, withClient } from '../src/database.js'
+import { hash } from '../src/io.js'
+import { inspectTarget } from '../src/ledger.js'
+import { withPreview } from '../src/preview.js'
+import { apply, describeRelease, qualify, status, writeArtifact, type Deployment } from '../src/release.js'
+import { failure, fixture } from './fixtures.js'
+
+function interrupt(input: Deployment, archive: string, edge: string) {
+  const program = `
+    import {channel} from 'node:diagnostics_channel'
+    import {apply,readArtifact} from '${new URL('../src/release.js', import.meta.url).href}'
+    const artifact=await readArtifact(process.env.ARCHIVE,process.env.DIGEST)
+    channel('postgres-typed-sql.lifecycle').subscribe(({id})=>{
+      if(id===process.env.EDGE)process.kill(process.pid,'SIGKILL')
+    })
+    await apply({url:process.env.SCRATCH,target:process.env.TARGET,artifact})`
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', program], {
+    encoding: 'utf8',
+    timeout: 20000,
+    env: {
+      ...process.env,
+      ARCHIVE: archive,
+      DIGEST: input.artifact.sha256,
+      EDGE: edge,
+      SCRATCH: input.url,
+      TARGET: input.target,
+    },
+  })
+  assert.equal(child.signal, 'SIGKILL', child.stderr)
+}
+
+test('freeze committed bytes, serialize concurrent index builds, reconcile killed runners and fail closed on drift', async (t) => {
+  const { root, write, commit } = await fixture(t)
+  const cluster = await startCluster()
+  t.after(() => cluster.close())
+  const initial = 'CREATE TABLE tags(id integer); INSERT INTO tags VALUES(1);'
+  const path = 'db/migrations/000001_tags.sql'
+  await write(path, initial)
+  await withPreview(root, async () => {})
+  commit('tags')
+  const first = await qualify(root, { application: hash('first') })
+  const index = 'CREATE UNIQUE INDEX CONCURRENTLY tags_id ON tags(id);'
+  await write('db/migrations/000002_lookup.sql', index)
+  await write('db/migrations/000003_update.sql', 'UPDATE tags SET id=id+1;')
+  await write('db/checks/nonempty.sql', 'SELECT count(*)>0 FROM tags;')
+  await write('db/upgrade/seed.sql', 'INSERT INTO tags VALUES(100)')
+  await withPreview(root, async () => {})
+  const revision = commit('unique index and data fix')
+  await write(path, 'DROP TABLE tags;')
+  const artifact = await qualify(root, { application: hash('second'), from: [first] })
+  const manifest = await describeRelease(artifact)
+  assert.equal(manifest.source.commit, revision)
+  assert.equal(manifest.position, 3)
+  const archive = join(root, 'second.json')
+  await writeArtifact(archive, artifact)
+  await assert.rejects(writeArtifact(archive, first), failure('ARTIFACT_EXISTS'))
+  async function target() {
+    const db = await cluster.database()
+    const descriptor = await inspectTarget(db.url)
+    return { url: db.url, target: descriptor.key, artifact }
+  }
+  const live = await target()
+  const sql = (d: Deployment, text: string) => withClient(d.url, async (c) => (await c.query(text)).rows)
+  await assert.rejects(apply({ ...live, artifact: { ...artifact, sha256: first.sha256 } }), failure('ARTIFACT_DIGEST'))
+  await assert.rejects(apply({ ...live, target: 'a'.repeat(64) }), failure('WRONG_TARGET'))
+  assert.equal((await status(live)).remaining.length, 3)
+  assert.deepEqual(await sql(live, "SELECT to_regnamespace('_pts_migrate') AS name"), [{ name: null }])
+  const results = await Promise.all([apply(live), apply(live), apply(live)])
+  assert.deepEqual(results.map((r) => r.applied.length).sort(), [0, 0, 3])
+  assert.deepEqual(await sql(live, 'select * from tags'), [{ id: 2 }])
+  assert.equal((await status(live)).status, 'complete')
+  await sql(live, 'ALTER TABLE tags ADD stray integer')
+  await assert.rejects(status(live), failure('CATALOG_DRIFT'))
+  await sql(live, 'ALTER TABLE tags DROP stray')
+  await sql(live, "UPDATE _pts_migrate.applied SET sha256='incorrect' WHERE position=1")
+  await assert.rejects(apply(live), failure('DIVERGENT_HISTORY'))
+
+  const partial = await target()
+  interrupt(partial, archive, 'Target.executing.committed.verifying')
+  assert.deepEqual(await sql(partial, 'select position from _pts_migrate.applied'), [{ position: 1 }])
+  interrupt(partial, archive, 'ConcurrentIndex.building.inspect.checking')
+  assert.equal((await status(partial)).attempt, 2)
+  assert.deepEqual(await sql(partial, "select indisvalid from pg_index where indexrelid='tags_id'::regclass"), [
+    { indisvalid: true },
+  ])
+  assert.equal((await apply(partial)).applied.length, 2)
+  assert.equal((await apply(partial)).applied.length, 0)
+  assert.deepEqual(await sql(partial, 'select id from tags'), [{ id: 2 }])
+
+  const invalid = await target()
+  await apply({ ...invalid, artifact: first })
+  await sql(invalid, 'insert into tags values(1)')
+  await assert.rejects(apply(invalid), /could not create unique index/u)
+  await assert.rejects(apply(invalid), failure('INDEX_INVALID'))
+  await sql(invalid, 'DROP INDEX tags_id')
+  await sql(invalid, 'CREATE INDEX tags_id ON tags(id)')
+  await assert.rejects(apply(invalid), failure('INDEX_CONFLICT'))
+  assert.deepEqual(await sql(invalid, 'select position from _pts_migrate.applied'), [{ position: 1 }])
+  await sql(invalid, 'DROP INDEX tags_id')
+  await sql(invalid, 'TRUNCATE tags')
+  await sql(invalid, 'INSERT INTO tags VALUES(42)')
+  await apply(invalid)
+  assert.deepEqual(await sql(invalid, 'select id from tags'), [{ id: 43 }])
+  await sql(invalid, 'TRUNCATE tags')
+  await assert.rejects(status(invalid), failure('ASSERTION_FAILED'))
+})
+
+test('a populated upgrade enforces actual SQL and ledger atomicity before advancing a release', async (t) => {
+  const { root, write, commit } = await fixture(t)
+  const cluster = await startCluster()
+  t.after(() => cluster.close())
+  const db = await cluster.database()
+  const target = (await inspectTarget(db.url)).key
+  await write('db/migrations/000001_tags.sql', 'CREATE TABLE tags(id int,position integer);')
+  await withPreview(root, async () => {})
+  commit('base')
+  const initial = await qualify(root, { application: hash('app') })
+  await apply({ url: db.url, target, artifact: initial })
+  await withClient(db.url, (c) => c.query('insert into tags values(1,null)'))
+  await write(
+    'db/migrations/000002_required.sql',
+    'CREATE TABLE side_effect(id int); ALTER TABLE tags ALTER position SET NOT NULL;'
+  )
+  await withPreview(root, async () => {})
+  commit('empty replay succeeds')
+  const unqualified = await qualify(root, { application: hash('new') })
+  await assert.rejects(apply({ url: db.url, target, artifact: unqualified }), failure('UNQUALIFIED_START'))
+  const release = await qualify(root, { application: hash('new'), from: [initial] })
+  await assert.rejects(apply({ url: db.url, target, artifact: release }), /contains null values/u)
+  await withClient(db.url, async (c) => {
+    assert.deepEqual(
+      (await c.query("select to_regclass('side_effect') as relation, max(position) as last from _pts_migrate.applied"))
+        .rows,
+      [{ relation: null, last: 1 }]
+    )
+  })
+  await write('db/upgrade/seed.sql', 'insert into tags values(1,null)')
+  commit('reproduce the old writer')
+  await assert.rejects(qualify(root, { application: hash('new'), from: [initial] }), /contains null values/u)
+})
+
+test('committed batches survive a killed runner, write protection and cleanup span two real targets', async (t) => {
+  const { root, write, commit } = await fixture(t)
+  const cluster = await startCluster()
+  t.after(() => cluster.close())
+  const schema = `CREATE TABLE tags(id int primary key, position integer);
+    INSERT INTO tags (id) SELECT generate_series(1,2050);
+    ALTER TABLE tags ALTER position SET DEFAULT 0;
+    ALTER TABLE tags ADD CONSTRAINT required CHECK(position IS NOT NULL) NOT VALID;`
+  await write('db/migrations/000001_guard.sql', schema)
+  await withPreview(root, async () => {})
+  commit('guard')
+  const prior = await qualify(root, { application: hash('guard') })
+  const targets: Deployment[] = []
+  for (let i = 0; i < 2; i++) {
+    const { url } = await cluster.database()
+    const { key: target } = await inspectTarget(url)
+    const plan = { target, url, artifact: prior }
+    await apply(plan)
+    targets.push(plan)
+  }
+  const [one, two] = targets
+  assert.ok(one && two)
+  const observation = await inspectCleanup(one.url, one.target)
+  const subject = observation.suggestions[0]?.subject
+  assert.ok(subject)
+  const task = {
+    origin: prior.sha256,
+    owner: 'database',
+    reason: 'validate after filling legacy rows',
+    subject,
+    outcome: 'validated' as const,
+    targets: targets.map((t) => t.target),
+  }
+  assert.equal((await reconcileCleanup(task, targets)).phase, 'proposed')
+  await write('db/migrations/000002_batch.sql', "CALL _pts_migrate.backfill_default('public','tags','position');")
+  await write(
+    'db/migrations/000003_validate.sql',
+    'ALTER TABLE tags VALIDATE CONSTRAINT required; ALTER TABLE tags ALTER position SET NOT NULL;'
+  )
+  const file = await write('query.typed.sql', 'SELECT position FROM tags WHERE id=:id')
+  await withPreview(root, async (s) => {
+    assert.match(
+      s.compilation?.prepared?.declarations(file, 'SELECT position FROM tags WHERE id=:id') ?? '',
+      /position: number\n/u
+    )
+  })
+  commit('backfill and enforce')
+  const release = await qualify(root, { application: hash('strict'), from: [prior] })
+  const output = join(root, 'backfill.json')
+  await writeArtifact(output, release)
+  const a = { ...one, artifact: release },
+    b = { ...two, artifact: release }
+  interrupt(a, output, 'Backfill.working.batch.ready')
+  assert.equal((await status(a)).processed, '1000')
+  await withClient(a.url, async (client) => {
+    assert.deepEqual((await client.query('SELECT count(*)::int AS n FROM tags WHERE position IS NULL')).rows, [
+      { n: 1050 },
+    ])
+    await assert.rejects(client.query('insert into tags values(4001,null)'), /violates check/u)
+    await client.query('insert into tags(id) values(4002)')
+  })
+  await apply(a)
+  await withClient(a.url, async (client) => {
+    assert.deepEqual((await client.query('SELECT count(*)::int AS n FROM tags WHERE position=0')).rows, [{ n: 2051 }])
+  })
+  const accepted = { ...task, release: release.sha256 }
+  assert.equal((await reconcileCleanup(accepted, [a, b])).phase, 'blocked')
+  assert.equal((await reconcileCleanup(accepted, [a])).phase, 'blocked')
+  await apply(b)
+  const confirmed = await reconcileCleanup(accepted, [a, b])
+  assert.deepEqual(confirmed.blockers, [])
+  assert.equal(confirmed.phase, 'verified')
+})
+
+test('upgrade selection distinguishes different releases at the same height and carries application-only changes', async (t) => {
+  const { root, write, commit } = await fixture(t)
+  const cluster = await startCluster()
+  t.after(() => cluster.close())
+  await write('db/migrations/000001_base.sql', 'CREATE TABLE tags(id integer);')
+  await withPreview(root, async () => {})
+  commit('schema')
+  const initial = await qualify(root, { application: hash('one') })
+  const other = await qualify(root, { application: hash('different') })
+  await write('styles.css', 'body { color: black; }')
+  commit('app only')
+  const css = await qualify(root, { application: hash('styles'), from: [initial] })
+  const { url } = await cluster.database()
+  const target = (await inspectTarget(url)).key
+  await apply({ url, target, artifact: initial })
+  assert.deepEqual((await apply({ url, target, artifact: css })).applied, [])
+  await write('db/migrations/000002_tags.sql', 'ALTER TABLE tags ADD colour text;')
+  await withPreview(root, async () => {})
+  commit('new column')
+  const unsupported = await qualify(root, { application: hash('two'), from: [other] })
+  await assert.rejects(apply({ url, target, artifact: unsupported }), failure('UNQUALIFIED_START'))
+  const supported = await qualify(root, { application: hash('two'), from: [css] })
+  assert.deepEqual((await apply({ url, target, artifact: supported })).applied, ['000002_tags.sql'])
+  await assert.rejects(apply({ url, target, artifact: initial }), failure('DIVERGENT_HISTORY'))
+})

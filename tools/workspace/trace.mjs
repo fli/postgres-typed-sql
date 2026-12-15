@@ -26,7 +26,7 @@ export async function trace(product, archives, exercise) {
   )
   const diagrams = new Map()
   for (const item of observed) {
-    const { owner, from, event, to, id, version } = item
+    const { owner, from, event, to, id } = item
     assert.deepEqual(item, { version: 1, owner, from, event, to, id: [owner, from, event, to].join('.') })
     assert.match(id, /^[A-Za-z0-9_.]+$/u)
     if (!diagrams.has(owner)) diagrams.set(owner, new Set())

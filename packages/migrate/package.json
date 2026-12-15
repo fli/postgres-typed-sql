@@ -1,0 +1,42 @@
+{
+  "name": "@postgres-typed-sql/migrate",
+  "private": true,
+  "version": "0.0.0",
+  "description": "PostgreSQL migration preparation, typed previews and release verification",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "pts-migrate": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsrs -p tsconfig.build.json",
+    "clean": "rm -rf dist dist-test",
+    "test:build": "rm -rf dist-test && tsrs -p tsconfig.test.json",
+    "test": "node --test --test-concurrency=1 dist-test/test/*.test.js",
+    "typecheck": "tsrs -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@types/pg": "8.23.1",
+    "libpg-query": "18.3.0",
+    "pg": "8.23.1",
+    "postgres-typed-sql": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "24.0.14",
+    "tsrs": "7.1.0-rc.4"
+  }
+}

@@ -2,24 +2,31 @@
 
 [postgres-typed-sql](packages/postgres-typed-sql/README.md) compiles SQL against PostgreSQL and generates typed TypeScript APIs. Install the public package with `pnpm add postgres-typed-sql`. The workspace root coordinates development and releases.
 
+[`@postgres-typed-sql/migrate`](packages/migrate/README.md) is the private migration package. It replays ordinary SQL on native PostgreSQL, derives `db/schema.sql` and compiles queries against that revision. It can prepare a contribution on a moving branch and qualify an immutable release. Start with [the isolated walkthrough](packages/migrate/README.md#try-it-locally).
+
+The root and [engine build](packages/engine-build/) are private. pnpm orders the workspace by package dependencies. The compiler consumes the engine at build time and the migration package uses the compiler's public project and reader exports.
+
 ## Developing
 
-Use Node 20.19 or later and the pinned pnpm version. The first engine build uses Docker. Run commands at the workspace root.
+Use Node 22.15 or later for the workspace and pnpm 10.13.1. CI uses Node 24. The public compiler still supports Node 20.19. The first engine build uses Docker. Migration tests need a non-root Unix account, Git with `merge-file --object-id`, and native PostgreSQL 18 server and client tools. Set `PTS_PG_BIN` to the directory containing `initdb`, `postgres` and `pg_dump` if `pg_config --bindir` selects another version.
+
+Run commands at the workspace root. Point `POSTGRES_TYPED_SQL_TEST_URL` at a disposable PostgreSQL 18 database before the full suite.
 
 ```sh
 pnpm setup:worktree
-pnpm build:engine
+pnpm --filter @postgres-typed-sql/engine-build verify || pnpm build:engine
 pnpm build
+pnpm migrate --help
 pnpm test:all
 ```
 
 `setup:worktree` installs the lockfile without lifecycle scripts and restores verified engine inputs from the shared Git cache when available. `build:engine` builds the pinned PostgreSQL analyzer and PGlite in [engine-build](packages/engine-build/). The compiler stages the engine and native source in its own distribution. Only the compiler ships to npm.
 
-For focused changes, run `pnpm typecheck`, `pnpm lint`, or `pnpm --filter postgres-typed-sql test:build` followed by `pnpm --filter postgres-typed-sql test`. Use a disposable PostgreSQL 18 database for `POSTGRES_TYPED_SQL_TEST_URL`. See [compiler benchmarks](docs/compiler-benchmarks.md) for performance work.
+For focused changes, run `pnpm typecheck`, `pnpm lint`, or `pnpm --filter postgres-typed-sql test:build` followed by `pnpm --filter postgres-typed-sql test`. After `pnpm build`, `pnpm --filter @postgres-typed-sql/migrate test:build` and `pnpm --filter @postgres-typed-sql/migrate test` run the focused migration suite on isolated clusters. See [compiler benchmarks](docs/compiler-benchmarks.md) for performance work.
 
 ## Packaging
 
-`pnpm pack:check` creates a compiler tarball under `artifacts/npm-pack/postgres-typed-sql` and installs it in a temporary directory. `pnpm pack:check:direct` reuses that archive. CI binds it to the tested commit through [the package receipt](tools/release/package-receipt.mjs) and uses the same bytes for Node compatibility and publication. To test the optional native paths with PostgreSQL 18 development files and Rust installed, run
+`pnpm pack:check` creates a compiler tarball under `artifacts/npm-pack/postgres-typed-sql` and installs it in a temporary directory. `pnpm pack:check:direct` reuses that archive. `pnpm pack:check:migrate` installs it with the private migration tarball, type-checks an external consumer, and exercises both packages against Git and native PostgreSQL. [Runtime diagrams](docs/runtime-evidence.md) come from the installed code. CI binds it to the tested commit through [the package receipt](tools/release/package-receipt.mjs) and uses the same bytes for Node compatibility and publication. The manual release workflow checks the registry before and after a publish attempt. It holds a conflicting version and accepts an exact existing digest on retry. To test the optional native paths with PostgreSQL 18 development files and Rust installed, run
 
 ```sh
 node packages/postgres-typed-sql/scripts/native-package-check.mjs artifacts/npm-pack/postgres-typed-sql/*.tgz

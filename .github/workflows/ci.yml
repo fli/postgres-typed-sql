@@ -35,8 +35,34 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm build:engine
+      - name: Install the PostgreSQL 18 tools for disposable clusters
+        run: |
+          if [[ ! -x /usr/lib/postgresql/18/bin/initdb ]]; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-common
+            echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+            sudo apt-get install -y --no-install-recommends postgresql-18 postgresql-client-18
+          fi
+          echo 'PTS_PG_BIN=/usr/lib/postgresql/18/bin' >> "$GITHUB_ENV"
+      - id: engine
+        run: sh packages/engine-build/scripts/prepare-engine.sh --print-identity | sed -n '1p' >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          key: engine-v1-${{ steps.engine.outputs.key }}-${{ hashFiles('packages/engine-build/scripts/**', 'packages/engine-build/patches/**') }}
+          path: |
+            packages/engine-build/source/pglite/.postgres-typed-sql-build-identity
+            packages/engine-build/source/pglite/LICENSE
+            packages/engine-build/source/pglite/postgres-pglite/COPYRIGHT
+            packages/engine-build/source/pglite/postgres-pglite/dist/extensions/other/postgres_typed_sql_analyzer.tar.gz
+            packages/engine-build/source/pglite/packages/pglite/dist
+      - run: pnpm --filter @postgres-typed-sql/engine-build verify || pnpm build:engine
       - run: pnpm test:all
+      - uses: actions/upload-artifact@v4
+        with:
+          name: observed-lifecycles
+          path: artifacts/lifecycles
+          if-no-files-found: error
       - run: node tools/release/package-receipt.mjs create artifacts/npm-pack/postgres-typed-sql "$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
         with:
