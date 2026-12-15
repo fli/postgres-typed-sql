@@ -1,3 +1,4 @@
+import { serialSession } from './lifecycle.js'
 import { watch, type FSWatcher } from 'node:fs'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import {
@@ -50,8 +51,7 @@ export async function openIncrementalProject(configPath: string, options: Option
   let structural = false
   let uncertain = false
   let lastScan = 0
-  let closed = false
-  let queue = Promise.resolve()
+  const session = serialSession('IncrementalProject', 'Incremental project is closed.')
   const stop = () => {
     for (const w of watchers) w.close()
     watchers.length = 0
@@ -127,15 +127,9 @@ export async function openIncrementalProject(configPath: string, options: Option
     }
   }
   function enqueue<T>(run: () => Promise<T>, invalidate = true) {
-    if (closed) return Promise.reject(new Error('Incremental project is closed.'))
-    const task = queue.then(run)
-    queue = task.then(
-      () => undefined,
-      () => {
-        if (invalidate) uncertain = true
-      }
-    )
-    return task
+    return session.enqueue(run, () => {
+      if (invalidate) uncertain = true
+    })
   }
   async function reconcile() {
     // A periodic inventory pass can keep the existing database and projection
@@ -255,12 +249,12 @@ export async function openIncrementalProject(configPath: string, options: Option
         return result
       })
     },
-    async close() {
-      closed = true
-      options.signal?.removeEventListener('abort', abort)
-      await queue
-      stop()
-      await project.close()
+    close() {
+      return session.close(async () => {
+        options.signal?.removeEventListener('abort', abort)
+        stop()
+        await project.close()
+      })
     },
   }
   function abort() {

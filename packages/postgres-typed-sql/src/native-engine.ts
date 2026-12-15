@@ -11,7 +11,7 @@ import {
   supportedExtensions,
   type AnalysisDatabase,
   type CreateAnalysisDatabaseOptions,
-} from './engine.js'
+} from './analysis-schema.js'
 
 const run = promisify(execFile)
 

@@ -1,3 +1,4 @@
+import { lifecycle } from './lifecycle.js'
 import { analysisSchedule } from './analysis-scheduler.js'
 import { createHash } from 'node:crypto'
 import { open, readFile } from 'node:fs/promises'
@@ -143,9 +144,18 @@ async function startProject(
   let remainingBytes = 32 * 1024 * 1024
   let preparedSnapshot: PreparedSnapshot | undefined
   let nextId = 0
-  let closed = false
-  const markClosed = () => {
-    closed = true
+  const worker = lifecycle(
+    'QueryWorker',
+    {
+      opening: { ready: 'accepting', stop: 'closing', exit: 'closed' },
+      accepting: { request: 'accepting', stop: 'closing', exit: 'closed' },
+      closing: { exit: 'closed' },
+      closed: {},
+    },
+    'opening'
+  )
+  const close = () => {
+    if (worker.allows('stop')) worker.step('stop')
     verifiedBytes.clear()
     preparedSnapshot = undefined
   }
@@ -163,7 +173,6 @@ async function startProject(
   }
   let databaseOpened = false
   let lastReuse: ProjectReuse | undefined
-  let ready = false
   let closePromise: Promise<void> | undefined
   let openingFailure: Error | undefined
   let cleanupStartup: (() => void) | undefined
@@ -174,9 +183,9 @@ async function startProject(
       pending.clear()
     }
     const stopStartup = (error: Error): void => {
-      if (ready || closed) return
+      if (worker.state !== 'opening') return
       openingFailure = error
-      closePromise ??= closeWorker(child, markClosed)
+      closePromise ??= closeWorker(child, close)
     }
     const cancel = () => stopStartup(new Error('SQL analysis project opening was canceled.'))
     const timeout = setTimeout(
@@ -190,11 +199,13 @@ async function startProject(
     }
     child.on('error', fail)
     child.on('exit', (code) => {
-      markClosed()
+      worker.step('exit')
+      verifiedBytes.clear()
+      preparedSnapshot = undefined
       fail(openingFailure ?? new Error(`SQL analysis worker exited (${code}). ${stderr}`))
     })
     child.on('message', (message: unknown) => {
-      if (closed) return
+      if (worker.state === 'closing' || worker.state === 'closed') return
       if (!message || typeof message !== 'object') return fail(new Error('Invalid SQL worker response.'))
       if ('id' in message && typeof message.id === 'number') {
         const request = pending.get(message.id)
@@ -233,7 +244,7 @@ async function startProject(
                 const size = bytes.buffer.byteLength
                 if (
                   matches &&
-                  !closed &&
+                  worker.allows('request') &&
                   bytes.length >= 256 * 1024 &&
                   size <= remainingBytes &&
                   !verifiedBytes.has(hash)
@@ -301,9 +312,10 @@ async function startProject(
             | { paths: readonly string[]; measure?: boolean },
           boundary?: ScanBoundary | 'authoritative'
         ): Promise<unknown> => {
-          if (closed) throw new Error('SQL analysis project is closed.')
+          if (!worker.allows('request')) throw new Error('SQL analysis project is closed.')
           if (boundary !== 'end' && boundary !== 'authoritative') await verify()
-          if (closed) throw new Error('SQL analysis project is closed.')
+          if (!worker.allows('request')) throw new Error('SQL analysis project is closed.')
+          worker.step('request')
           metrics.workerRequests++
           const id = nextId++
           const value = await new Promise<unknown>((resolve, reject) => {
@@ -316,7 +328,7 @@ async function startProject(
             })
           })
           if (boundary !== 'start' && boundary !== 'authoritative') await verify()
-          if (closed) throw new Error('SQL analysis project is closed.')
+          if (!worker.allows('request')) throw new Error('SQL analysis project is closed.')
           return value
         }
         const inventory = async (phase: ScanBoundary) => (await request('inventory', undefined, phase)) as string[]
@@ -435,7 +447,7 @@ async function startProject(
             reuse: { hits, misses: statements.length - hits, databaseOpened: opened },
           }
         }
-        ready = true
+        worker.step('ready')
         const project: QueryProject = {
           configIdentity: message.configIdentity,
           watchedFiles: message.watchedFiles,
@@ -608,7 +620,7 @@ async function startProject(
           verify: verifySnapshot,
           close() {
             closePromise ??= closeWorker(child, () => {
-              markClosed()
+              close()
               fail(new Error('SQL analysis project is closed.'))
             })
             return closePromise
@@ -658,7 +670,7 @@ async function startProject(
     verifiedByProject.set(project, verifiedBytes)
     return project
   } catch (error) {
-    await (closePromise ??= closeWorker(child, markClosed))
+    await (closePromise ??= closeWorker(child, close))
     throw new QueryProjectError(error instanceof Error ? error.message : String(error), [
       ...new Set([...knownInputs, ...(error instanceof QueryProjectError ? error.watchedFiles : [])]),
     ])

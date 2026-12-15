@@ -1,3 +1,4 @@
+import { serialSession } from './lifecycle.js'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
@@ -113,9 +114,8 @@ async function scanWatchedFiles(project: BuildSession, previous?: WatchedFile[])
 export class SqlBuildProject {
   readonly #options: BuildOptions
   #active: { project: BuildSession; files: WatchedFile[] } | undefined
-  #queue: Promise<void> = Promise.resolve()
+  readonly #session = serialSession('BuildProject', 'SQL build project is closed.')
   #watchedFiles: readonly string[]
-  #closed = false
 
   constructor(input: BuildOptions) {
     const options = (this.#options = resolveBuildOptions(input))
@@ -131,15 +131,6 @@ export class SqlBuildProject {
     return this.#watchedFiles
   }
 
-  #enqueue<T>(operation: () => Promise<T>): Promise<T> {
-    const result = this.#queue.then(operation)
-    this.#queue = result.then(
-      () => undefined,
-      () => undefined
-    )
-    return result
-  }
-
   async #discard(): Promise<void> {
     const active = this.#active
     this.#active = undefined
@@ -147,8 +138,8 @@ export class SqlBuildProject {
   }
 
   async compile(sourcePath: string, content: string): Promise<string> {
-    return this.#enqueue(async () => {
-      if (this.#closed) throw new Error('SQL build project is closed.')
+    return this.#session.enqueue(async () => {
+      if (this.#session.stopping) throw new Error('SQL build project is closed.')
       try {
         if (
           this.#active &&
@@ -180,11 +171,11 @@ export class SqlBuildProject {
   }
 
   invalidate(): Promise<void> {
-    return this.#enqueue(() => this.#discard())
+    if (this.#session.stopping) return this.close()
+    return this.#session.enqueue(() => this.#discard())
   }
 
   close(): Promise<void> {
-    this.#closed = true
-    return this.invalidate()
+    return this.#session.close(() => this.#discard())
   }
 }

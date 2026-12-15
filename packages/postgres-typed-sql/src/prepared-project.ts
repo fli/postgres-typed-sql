@@ -1,3 +1,4 @@
+import { lifecycle } from './lifecycle.js'
 import { storedModules, storedDeclarations } from './analysis-index.js'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
@@ -83,7 +84,36 @@ function openReader(bytes: Buffer, identity: string, header: Header): Reader {
   }
 }
 
-function decode(bytes: Buffer, identity: string, root: string) {
+function artifact(start: 'encoded' | 'received') {
+  return lifecycle(
+    'PreparedReader',
+    {
+      received: { verified: 'encoded', reject: 'refused' },
+      encoded: { decoded: 'ready', reject: 'refused' },
+      ready: {
+        compile: 'ready',
+        declarations: 'ready',
+        mismatch: 'ready',
+        publish: 'ready',
+        written: 'ready',
+        error: 'ready',
+      },
+      refused: {},
+    },
+    start
+  )
+}
+
+function decode(bytes: Buffer, identity: string, root: string, life = artifact('encoded')) {
+  try {
+    return openSnapshot(bytes, identity, root, life)
+  } catch (error) {
+    life.step('reject')
+    throw error
+  }
+}
+
+function openSnapshot(bytes: Buffer, identity: string, root: string, life: ReturnType<typeof artifact>) {
   const end = bytes.indexOf(10)
   if (end < 0) throw new Error('Invalid prepared SQL header.')
   const header: Header = JSON.parse(bytes.toString('utf8', 0, end))
@@ -99,19 +129,37 @@ function decode(bytes: Buffer, identity: string, root: string) {
     if (index === undefined) throw new Error(`Prepared SQL source does not match: ${source}`)
     return index
   }
+  life.step('decoded')
+  function read(source: string, content: string, output: 'compile' | 'declarations') {
+    try {
+      const value = reader.read(indexOf(source), content, output === 'declarations')
+      life.step(output)
+      return value
+    } catch (error) {
+      life.step('mismatch')
+      throw error
+    }
+  }
   let sha256: string | undefined
   const prepared: PreparedProject = Object.freeze({
     configIdentity: identity,
     sources: Object.freeze([...entries.keys()]),
     compile(source: string, content: string) {
-      return reader.read(indexOf(source), content, false)
+      return read(source, content, 'compile')
     },
     declarations(source: string, content: string) {
-      return reader.read(indexOf(source), content, true)
+      return read(source, content, 'declarations')
     },
     async write(file: string) {
       const path = resolve(file)
-      await publish(path, bytes)
+      life.step('publish')
+      try {
+        await publish(path, bytes)
+        life.step('written')
+      } catch (error) {
+        life.step('error')
+        throw error
+      }
       sha256 ??= digest(bytes)
       return { file: path, sha256 }
     },
@@ -222,10 +270,17 @@ export async function openImmutableProject(
   receipt: PreparedFile & { readonly configIdentity: string }
 ): Promise<PreparedProject> {
   const { file, configIdentity, sha256 } = receipt
-  if (!/^[a-f0-9]{64}$/u.test(configIdentity))
-    throw new Error('An immutable SQL project requires the expected config identity.')
-  const root = resolve(rootDir)
-  const bytes = await readFile(file)
-  if (digest(bytes) !== sha256) throw new Error('Prepared SQL artifact digest mismatch.')
-  return decode(bytes, configIdentity, root).prepared
+  const life = artifact('received')
+  let bytes: Buffer
+  try {
+    if (!/^[a-f0-9]{64}$/u.test(configIdentity))
+      throw new Error('An immutable SQL project requires the expected config identity.')
+    bytes = await readFile(file)
+    if (digest(bytes) !== sha256) throw new Error('Prepared SQL artifact digest mismatch.')
+    life.step('verified')
+  } catch (error) {
+    life.step('reject')
+    throw error
+  }
+  return decode(bytes, configIdentity, resolve(rootDir), life).prepared
 }

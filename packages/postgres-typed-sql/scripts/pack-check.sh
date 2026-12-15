@@ -20,6 +20,7 @@ npm install --ignore-scripts --no-audit --no-fund "$pack_dir/$tarball"
 before=$(find node_modules -type f -exec shasum -a 256 {} \; | sort | shasum -a 256 | awk '{print $1}')
 node smoke.mjs
 node smoke.cjs
+node "$project_root/../../tools/workspace/installed-compiler.mjs" "$consumer" "$pack_dir/$tarball"
 "$project_root/node_modules/.bin/tsrs" --project tsconfig.json
 "$project_root/node_modules/.bin/tsrs" --project tsconfig.runtime.json
 node compiled/execute.mjs

@@ -1,3 +1,4 @@
+import { serialSession } from './lifecycle.js'
 import { once } from 'node:events'
 import { chmod, mkdir, lstat, readFile } from 'node:fs/promises'
 import { createConnection, createServer, type Socket } from 'node:net'
@@ -47,7 +48,7 @@ export async function serveProject(
   let project: QueryProject | undefined
   let live: IncrementalProject | undefined
   let previous: { snapshot: Pick<PreparedProject, 'write' | 'sources'>; receipt: PreparedFile } | undefined
-  let queue = Promise.resolve()
+  const session = serialSession('CompilerServer', 'SQL compiler server is closed.')
   async function publish(snapshot: Pick<PreparedProject, 'write' | 'sources'>) {
     if (previous?.snapshot === snapshot) {
       const info = await lstat(output).catch(() => undefined)
@@ -105,7 +106,7 @@ export async function serveProject(
   function schedule(client: Socket) {
     waiting.push(client)
     if (waiting.length !== 1) return
-    queue = queue.then(async () => {
+    void session.enqueue(async () => {
       await new Promise<void>((resolve) => setImmediate(resolve))
       const group = waiting.filter((c) => !c.destroyed)
       waiting = []
@@ -122,19 +123,18 @@ export async function serveProject(
   }
   const watchers = new Map<Socket, { revision: string; until: number }>()
   let tick: ReturnType<typeof setTimeout> | undefined
-  let stopping = false
   const reply = (client: Socket, data: unknown) => {
     watchers.delete(client)
     if (!client.destroyed) client.end(JSON.stringify(data) + '\n')
   }
   const failure = (error: unknown) => ({ error: error instanceof Error ? error.message : String(error) })
   function nextTick() {
-    if (tick || stopping || !options.watch || !live) return
+    if (tick || session.stopping || !options.watch || !live) return
     tick = setTimeout(
       () => {
         tick = undefined
-        queue = queue.then(async () => {
-          if (!live || stopping) return
+        void session.enqueue(async () => {
+          if (!live || session.stopping) return
           try {
             const snapshot = await live.update()
             for (const [client, w] of watchers) {
@@ -246,6 +246,7 @@ export async function serveProject(
     client.setTimeout(10000, () => client.destroy())
     void line(client, 8 * 1024 * 1024).then(
       (request) => {
+        if (session.stopping) return client.destroy()
         let fields
         try {
           fields = JSON.parse(request)
@@ -268,7 +269,7 @@ export async function serveProject(
           return
         }
         const req = fields[2]
-        queue = queue.then(async () => {
+        void session.enqueue(async () => {
           if (client.destroyed) return
           try {
             await direct(client, req)
@@ -282,10 +283,15 @@ export async function serveProject(
       () => client.destroy()
     )
   })
+  const release = async () => {
+    await live?.close()
+    await project?.close()
+  }
   const stop = () => {
-    stopping = true
+    if (session.stopping) return
+    void session.close(release)
     clearTimeout(tick)
-    server.close()
+    if (server.listening) server.close()
     for (const connection of connections) connection.destroy()
   }
   try {
@@ -295,7 +301,7 @@ export async function serveProject(
     process.once('SIGINT', stop)
     process.once('SIGTERM', stop)
     if (options.prewarm)
-      queue = queue.then(async () => {
+      void session.enqueue(async () => {
         try {
           if (options.watch) live = await openIncrementalProject(config, options)
           else {
@@ -313,9 +319,7 @@ export async function serveProject(
   } finally {
     process.off('SIGINT', stop)
     process.off('SIGTERM', stop)
-    if (server.listening) stop()
-    await queue
-    await live?.close()
-    await project?.close()
+    stop()
+    await session.close(release)
   }
 }

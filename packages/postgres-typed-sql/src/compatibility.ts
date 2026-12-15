@@ -18,6 +18,7 @@ const clients = new Set([
 ])
 const bootstrap = new Set([
   'engine.js',
+  'analysis-schema.js',
   'embedded.js',
   'load-embedded.js',
   'native-engine.js',
