@@ -96,7 +96,8 @@ export function compatible(file: string, prior: QueryDescriptor | Requirements, 
       expected.columns.every((nullable, i) => nullable || !actual.columns[i]?.nullable) &&
       expected.parameters.every((nullable, i) => !nullable || actual.parameters[i]?.nullable),
     'CHANGED_RESULT',
-    file + ' can no longer rely on the same result, parameter or row guarantees. Recheck the retained application.'
+    file + ' can no longer rely on the same result, parameter or row guarantees. Recheck the retained application.',
+    { file, expected, actual: requirements(actual) }
   )
 }
 

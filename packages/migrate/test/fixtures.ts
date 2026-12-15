@@ -3,7 +3,9 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { TestContext } from 'node:test'
-import { MigrationError } from '../src/io.js'
+import type { Artifact } from '../src/artifact.js'
+import type { Source } from '../src/history.js'
+import { MigrationError, hash } from '../src/io.js'
 
 export function failure(code: string) {
   return (error: unknown) => {
@@ -39,4 +41,17 @@ export async function fixture(t: TestContext) {
   git('config', 'user.email', 'fixture@example.invalid')
   await write('.gitignore', 'node_modules/\n')
   return { root, write, git, commit }
+}
+
+// These clusters are private and have no external callers.
+export const isolated = async (): Promise<string[]> => []
+
+// Preserve beta.4/5 evidence in compatibility tests. Only an earlier
+// producer may carry the retired conventions. Never execute it as a plan.
+export function priorRelease(source: Artifact, checks: Source[], exercises?: Source[]): Artifact {
+  const data = JSON.parse(Buffer.from(source.bytes).toString())
+  delete data.catalogChanges
+  delete data.generatedFiles
+  const bytes = Buffer.from(JSON.stringify({ ...data, producer: hash('prior runner'), checks, exercises }) + '\n')
+  return { bytes, sha256: hash(bytes) }
 }

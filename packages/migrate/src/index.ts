@@ -5,14 +5,13 @@ export {
   type AdmissionOptions,
   type Candidate,
   type Contribution,
-  type Fixture,
 } from './admission.js'
 export { baseline } from './adoption.js'
 export { cleanup, cleanupSubject, inspectCleanup, reconcileCleanup, type Obligation } from './cleanup.js'
 export { newMigration, readHistory, suffix, type History, type Step, type Source, type Execution } from './history.js'
 export { show, diff } from './inspect.js'
 export { MigrationError } from './io.js'
-export { inspectTarget, type Target } from './ledger.js'
+export { inspectTarget, inspectInstallation, type Installation, type Target } from './ledger.js'
 export { check, openPreview, withPreview, type CheckOptions, type Selection } from './preview.js'
 export { writeReader, type Revision, type ProjectOptions } from './project.js'
 export {
@@ -32,3 +31,5 @@ export {
   type Qualification,
 } from './release.js'
 export { lookup, submitLocal, type Landing, type LocalHost } from './submit.js'
+export { releaseQueries } from './artifact.js'
+export { withRehearsal, type Rehearsal, type RehearsalDatabase } from './rehearsal.js'

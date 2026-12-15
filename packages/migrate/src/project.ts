@@ -5,44 +5,42 @@ import { compileProject, type Compilation } from 'postgres-typed-sql/project'
 import { openImmutableProject } from 'postgres-typed-sql/reader'
 import { probe, verifyRoutines, type Probe } from './probes.js'
 import { stamp } from './catalog.js'
-import { exercise } from './exercises.js'
 import { withClient, type Scratch } from './database.js'
-import { readHistory, schema, statements, type History, type Source } from './history.js'
-import { atomicWrite, hash, identity, inBatches, missing, optionalFile, requireThat, utf8 } from './io.js'
-import { assertions } from './runner.js'
+import { readHistory, schema, type History, type Source } from './history.js'
+import { atomicWrite, hash, identity, inBatches, MigrationError, missing, optionalFile, requireThat } from './io.js'
 
 export const configuration = 'postgres-typed-sql.config.mjs'
 
-async function projectSql(root: string, kind: 'checks' | 'exercises') {
-  const directory = join(root, 'db', kind)
-  const names = await readdir(directory).catch((error) => {
-    if (missing(error)) return []
-    throw error
-  })
-  const result: Source[] = []
-  for (const file of names.sort()) {
-    const bytes = await optionalFile(join(directory, file))
-    requireThat(
-      file.endsWith('.sql') && bytes,
-      kind === 'checks' ? 'INVALID_CHECK' : 'INVALID_EXERCISE',
-      'Expected a regular SQL file in db/' + kind + ' at ' + file
-    )
-    result.push({ file, sql: utf8(bytes, file) })
-  }
-  return result
+const retired = ['db/checks', 'db/exercises', 'db/upgrade']
+
+export function retiredInput(name: string) {
+  return retired.some((path) => name === path || name.startsWith(path + '/'))
 }
 
-export async function checks(root: string) {
-  const result = await projectSql(root, 'checks')
-  for (const source of result) {
-    const nodes = await statements(source)
-    requireThat(
-      nodes.length === 1 && nodes[0] && 'SelectStmt' in nodes[0],
-      'INVALID_CHECK',
-      source.file + ' must contain one SELECT.'
-    )
+function refuse(path: string): never {
+  throw new MigrationError(
+    'REMOVED_INPUT',
+    path +
+      ' is no longer executed. Move application tests and upgrade data to your test suite. Keep conversion guards in the migration transaction.',
+    undefined,
+    { path }
+  )
+}
+
+// Check both Git (including admission's docs-only path) and the actual
+// worktree. An empty directory left behind by Git carries no contract.
+export function verifyLayout(files: Files) {
+  for (const file of files.keys()) if (retiredInput(file)) refuse(file)
+}
+
+async function verifyLayoutOnDisk(root: string) {
+  for (const path of retired) {
+    const entries = await readdir(join(root, path)).catch((error) => {
+      if (missing(error)) return []
+      throw error
+    })
+    if (entries.length) refuse(path + '/' + entries.sort()[0])
   }
-  return result
 }
 
 export function generated(path: string) {
@@ -152,8 +150,6 @@ export interface Revision {
   readonly catalog: string
   readonly revision: string
   readonly compilation?: Compilation
-  readonly checks: readonly Source[]
-  readonly exercises: readonly Source[]
 }
 
 export async function verifyFiles(root: string, revision: Revision) {
@@ -167,16 +163,7 @@ export async function verifyFiles(root: string, revision: Revision) {
     'STALE',
     'The generated schema changed during preparation.'
   )
-  requireThat(
-    identity(await checks(root)) === identity(revision.checks),
-    'STALE',
-    'Database checks changed during preparation.'
-  )
-  requireThat(
-    identity(await projectSql(root, 'exercises')) === identity(revision.exercises),
-    'STALE',
-    'Writer exercises changed during preparation.'
-  )
+  await verifyLayoutOnDisk(root)
   const analysis = revision.compilation?.analysis
   const files = await sources(root)
   requireThat(
@@ -209,6 +196,7 @@ export async function evaluate(
   guard: () => void = () => {}
 ) {
   root = await realpath(root)
+  await verifyLayoutOnDisk(root)
   const rendered = await database.dump()
   const expected = hash(rendered)
   const path = join(root, schema)
@@ -225,8 +213,6 @@ export async function evaluate(
     // impossible to see the new database shape and fix that query.
     await atomicWrite(path, rendered)
   }
-  const assertionsSql = await checks(root)
-  const exercises = await projectSql(root, 'exercises')
   guard()
   const compilation = await compile(root, expected, mode === 'refresh', options)
   const { catalog, probes } = await withClient(database.url, async (client) => {
@@ -234,22 +220,11 @@ export async function evaluate(
     const queries =
       compilation?.analysis?.statements.map((q) => ({ file: relative(root, q.source), sql: q.descriptor.text })) ?? []
     const probes = await probe(client, [...queries, ...(options.programs ?? [])])
-    await assertions(client, assertionsSql)
     return { catalog: await stamp(client), probes }
   })
   guard()
-  await exercise(database, exercises)
   const outputs = expectedOutputs(root, compilation)
-  const revision = identity([
-    history.digest,
-    expected,
-    catalog,
-    outputs,
-    compilation?.revision,
-    probes,
-    assertionsSql,
-    exercises,
-  ])
+  const revision = identity([history.digest, expected, catalog, outputs, compilation?.revision, probes])
   const result = {
     outputs,
     history,
@@ -258,8 +233,6 @@ export async function evaluate(
     catalog,
     revision,
     compilation,
-    checks: assertionsSql,
-    exercises,
   }
   await verifyFiles(root, result)
   guard()

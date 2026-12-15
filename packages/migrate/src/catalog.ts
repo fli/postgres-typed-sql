@@ -1,5 +1,5 @@
 import type { Client } from 'pg'
-import { identity, requireThat } from './io.js'
+import { hash, identity, MigrationError, requireThat } from './io.js'
 import type { Execution } from './history.js'
 
 const name = /^[a-z_][a-z0-9_]{0,62}$/u
@@ -145,6 +145,93 @@ export async function catalog(
 
 export async function stamp(client: Client, ignoreIndex?: IndexOperation, externalSchemas?: readonly string[]) {
   return identity(await catalog(client, ignoreIndex, externalSchemas))
+}
+
+// Store names and definition hashes once per change. A long history of
+// data migrations must never duplicate the full catalog in the archive.
+// Names and column definitions repeat heavily in a large application.
+// Intern them in canonical catalog order so archives stay deterministic.
+type Edit = [key: number[], digest: number | null]
+export interface CatalogChanges {
+  strings: string[]
+  deltas: Edit[][]
+}
+
+export function trackCatalog() {
+  const changes: CatalogChanges = { strings: [], deltas: [] }
+  const indices = new Map<string, number>()
+  function intern(value: string) {
+    const present = indices.get(value)
+    if (present !== undefined) return present
+    const index = changes.strings.push(value) - 1
+    indices.set(value, index)
+    return index
+  }
+  let previous = new Map<string, string>()
+  function capture(facts: Fact[]) {
+    const delta: Edit[] = []
+    const current = new Map<string, string>()
+    for (const fact of facts) {
+      const key = factKey(fact)
+      current.set(key, fact.definition)
+      if (previous.get(key) !== fact.definition)
+        delta.push([[fact.kind, ...fact.path].map(intern), intern(hash(fact.definition))])
+      previous.delete(key)
+    }
+    for (const key of previous.keys()) delta.push([JSON.parse(key).map(intern), null])
+    changes.deltas.push(delta)
+    previous = current
+  }
+  return { changes, capture }
+}
+
+export function catalogDigest(
+  facts: Fact[],
+  position: number,
+  changes?: CatalogChanges,
+  expected?: string,
+  code = 'CATALOG_DRIFT'
+) {
+  const actual = identity(facts)
+  if (expected === undefined || actual === expected) return actual
+  const expectedFacts = new Map<string, string>()
+  const differences: { kind: string; path: string[]; change: 'unexpected' | 'changed' | 'missing' }[] = []
+  if (changes) {
+    function read(index: number) {
+      const value = changes?.strings[index]
+      requireThat(typeof value === 'string', 'ARTIFACT_PROOF', 'Invalid catalog diagnostic entry.')
+      return value
+    }
+    for (const delta of changes.deltas.slice(0, position + 1))
+      for (const [names, digest] of delta) {
+        const key = JSON.stringify(names.map(read))
+        if (digest === null) expectedFacts.delete(key)
+        else expectedFacts.set(key, read(digest))
+      }
+    for (const { kind, path, definition } of facts) {
+      const key = factKey({ kind, path, definition })
+      const was = expectedFacts.get(key)
+      if (was !== hash(definition))
+        differences.push({ kind, path, change: was === undefined ? 'unexpected' : 'changed' })
+      expectedFacts.delete(key)
+    }
+    for (const key of expectedFacts.keys()) {
+      const [kind, ...path] = JSON.parse(key)
+      differences.push({ kind, path, change: 'missing' })
+    }
+  }
+  const first = differences[0]
+  const hint = first ? ' First difference is ' + first.change + ' ' + first.kind + ' ' + first.path.join('.') + '.' : ''
+  throw new MigrationError(
+    code,
+    'Observed catalog differs from qualified position ' +
+      position +
+      '.' +
+      hint +
+      ' Inspect the target before retrying.',
+    undefined,
+    { position, expected, actual, differences: differences.slice(0, 100), total: differences.length }
+  )
 }
 
 export async function candidates(client: Client) {

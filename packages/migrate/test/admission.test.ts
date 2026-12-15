@@ -14,14 +14,14 @@ test('a moved parent preserves identical draft filenames and the host records a 
   const { root, git, write, commit } = await fixture(t)
   await write(
     'db/migrations/000001_tags.sql',
-    'CREATE TABLE tags(id integer, price integer); INSERT INTO tags VALUES(1,10);'
+    'CREATE TABLE tags(id integer, price integer); INSERT INTO tags VALUES(1,10); CREATE TABLE sizes(id integer);'
   )
   await withPreview(root, async () => {})
   const base = commit('base')
   const ref = 'refs/heads/integration'
   git('branch', 'integration', base)
   const file = 'db/migrations/000002_adjust.sql'
-  await write(file, 'UPDATE tags SET price=price*2;')
+  await write(file, 'UPDATE sizes SET id=id*2;')
   const sourceA = commit('double')
   git('switch', '-q', '-c', 'plus', base)
   const sql = 'UPDATE tags SET price=price+5;'
@@ -33,7 +33,6 @@ test('a moved parent preserves identical draft filenames and the host records a 
   const candidates: Candidate[] = []
   const result = await submitLocal(root, request, {
     ref,
-    fixture: { expect: 'SELECT price IN (15,25) FROM tags' },
     async admit(candidate) {
       candidates.push(candidate)
       const id = host(candidate)
@@ -54,18 +53,8 @@ test('a moved parent preserves identical draft filenames and the host records a 
     submitLocal(root, { ...a, id: request.id }, { ref, admit: async (c) => host(c) }),
     failure('REQUEST_CONFLICT')
   )
-  const expected = await verifyCandidate(
-    root,
-    request,
-    { head: result.parent, fixture: { expect: 'SELECT price=25 FROM tags' } },
-    result.commit
-  )
+  const expected = await verifyCandidate(root, request, { head: result.parent }, result.commit)
   assert.equal(expected.tree, result.tree)
-  await assert.rejects(prepare(root, request, { head: result.parent }), failure('OVERLAPPING_DATA'))
-  await assert.rejects(
-    prepare(root, request, { head: result.parent, fixture: { expect: 'SELECT price=15 FROM tags' } }),
-    failure('ASSERTION_FAILED')
-  )
   assert.equal(git('rev-parse', 'HEAD'), sourceB)
   assert.equal(git('status', '--porcelain'), '')
   assert.equal(await readFile(join(root, file), 'utf8'), sql)
@@ -152,16 +141,54 @@ test('a matching tree on the wrong parent or a rebased request cannot impersonat
   )
 })
 
-test('deleting an old assertion does not hide that the proposed change breaks it', async (t) => {
-  const { root, commit, git, write } = await fixture(t)
-  await write('db/migrations/000001_tags.sql', 'CREATE TABLE tags(id integer); INSERT INTO tags VALUES (1)')
-  await write('db/checks/worker.sql', 'SELECT EXISTS(SELECT 1 FROM tags WHERE id=1)')
+test('overlapping updates never auto-merge even with a passing legacy fixture', async (t) => {
+  const { root, write, commit, git } = await fixture(t)
+  await write('db/migrations/000001_tags.sql', 'CREATE TABLE tags(price integer);INSERT INTO tags VALUES(10);')
   await withPreview(root, async () => {})
-  const base = commit('worker still needs a tag')
-  git('rm', '-q', 'db/checks/worker.sql')
-  await write('db/migrations/000002_remove.sql', 'DELETE FROM tags;')
-  const request = await capture(root, { base, source: commit('remove both') })
-  await assert.rejects(prepare(root, request, { head: base }), failure('ASSERTION_FAILED'))
+  const base = commit('base')
+  const path = 'db/migrations/000002_price.sql'
+  await write(path, 'UPDATE tags SET price=price*2;')
+  const head = commit('double')
+  git('switch', '-qc', 'other', base)
+  await write(path, 'UPDATE tags SET price=price+5;')
+  const request = await capture(root, { base, source: commit('add five') })
+  await assert.rejects(prepare(root, request, { head }), (error: Error & { details?: Record<string, unknown> }) => {
+    assert.equal(error.details?.table, 'public.tags')
+    assert.equal(error.details?.parent, head)
+    assert.ok(error.details?.proposed && error.details?.landed)
+    return failure('OVERLAPPING_DATA')(error)
+  })
+  const obsolete = { head, fixture: { expect: 'SELECT true' } }
+  await assert.rejects(prepare(root, request, obsolete), failure('REMOVED_FIXTURE'))
+  git('switch', '-qc', 'revised', head)
+  await write('db/migrations/000003_adjust.sql', 'UPDATE tags SET price=price+5 WHERE price=20')
+  const revised = await capture(root, { base: head, source: commit('adjust after doubling') })
+  assert.equal((await prepare(root, revised, { head })).assigned[0]?.file, '000003_adjust.sql')
+})
+
+test('retired inputs fail loudly, including on docs-only submissions, but can be removed in one upgrade', async (t) => {
+  const { root, write, commit, git } = await fixture(t)
+  await write('db/migrations/000001_tags.sql', 'CREATE TABLE tags(id integer);')
+  await withPreview(root, async () => {})
+  const base = commit('base')
+  for (const file of ['db/checks/a.sql', 'db/exercises/a.sql', 'db/upgrade/seed.sql']) {
+    await write(file, 'SELECT true')
+    await assert.rejects(check(root), failure('REMOVED_INPUT'))
+    const source = commit('retired input')
+    await assert.rejects(qualify(root, { application: hash('app') }), failure('REMOVED_INPUT'))
+    await assert.rejects(prepare(root, await capture(root, { base, source }), { head: base }), failure('REMOVED_INPUT'))
+    await write('README.md', file)
+    const docs = commit('documentation')
+    await assert.rejects(
+      prepare(root, await capture(root, { base: source, source: docs }), { head: source }),
+      failure('REMOVED_INPUT')
+    )
+    git('rm', '-q', file)
+    await write('db/migrations/000002_add.sql', 'ALTER TABLE tags ADD title text')
+    const removal = commit('move to app tests')
+    await prepare(root, await capture(root, { base: docs, source: removal }), { head: docs })
+    git('switch', '-q', '--detach', base)
+  }
 })
 
 test('a nested database project owns just its SQL while admission and release bind the entire repository', async (t) => {

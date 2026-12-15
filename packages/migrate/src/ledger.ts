@@ -22,8 +22,54 @@ export async function currentTarget(client: Client): Promise<Target> {
   return { key: identity([system, id, database, role]), database, role, version: await serverVersion(client) }
 }
 
-export function inspectTarget(url: string) {
-  return withClient(url, currentTarget)
+export function inspectTarget(connection: string | Client) {
+  return typeof connection === 'string' ? withClient(connection, currentTarget) : currentTarget(connection)
+}
+
+export interface Installation {
+  readonly initialized: boolean
+  readonly bound: boolean
+  readonly scope?: string
+  readonly count: number
+  readonly lastRelease?: string
+  readonly origin?: 'sql' | 'baseline' | 'enrollment'
+  readonly attempt?: {
+    readonly position: number
+    readonly release: string
+    readonly kind: 'backfill-default' | 'concurrent-index'
+    readonly processed: string
+    readonly step: string
+  }
+}
+
+/** An observation for host orchestration. Only reconciliation under the
+ * runner lock authorizes a write. Leave caller sessions and locks intact. */
+export async function inspectInstallation(connection: string | Client): Promise<Installation> {
+  if (typeof connection === 'string') return withClient(connection, inspectInstallation)
+  const info = await connection.query(`SELECT to_regnamespace('_pts_migrate') IS NOT NULL AS installed,
+    to_regclass('_pts_migrate.project') IS NOT NULL AS bound`)
+  const { installed, bound } = info.rows[0]
+  if (!installed) return { initialized: false, bound: false, count: 0 }
+  const {
+    rows: [row],
+  } = await connection.query(`SELECT
+    ${bound ? '(SELECT scope FROM _pts_migrate.project)' : 'NULL'} AS scope,
+    (SELECT count(*)::integer FROM _pts_migrate.applied) AS count,
+    (SELECT execution FROM _pts_migrate.applied WHERE position=1) AS origin,
+    (SELECT release FROM _pts_migrate.applied ORDER BY position DESC LIMIT 1) AS writer,
+    (SELECT json_build_object('position',position,'release',release,'step',step_key,
+      'kind',CASE WHEN definition='backfill-default' THEN definition ELSE 'concurrent-index' END,
+      'processed',processed::text) FROM _pts_migrate.attempt) AS attempt`)
+  requireThat(!bound || /^[0-9a-f]{64}$/u.test(row.scope), 'PROJECT_SCOPE', 'Missing or invalid project binding.')
+  return {
+    initialized: true,
+    bound,
+    count: row.count,
+    scope: row.scope ?? undefined,
+    lastRelease: row.writer ?? undefined,
+    origin: !row.count ? undefined : ['baseline', 'enrollment'].includes(row.origin) ? row.origin : 'sql',
+    attempt: row.attempt ?? undefined,
+  }
 }
 
 // One history per database. The lock deliberately does not include a release,

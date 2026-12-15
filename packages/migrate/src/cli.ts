@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { readFile, realpath, writeFile } from 'node:fs/promises'
-import { resolve } from 'node:path'
-import { parseArgs } from 'node:util'
+import { isAbsolute, resolve } from 'node:path'
+import { parseArgs, promisify } from 'node:util'
 import {
   apply,
   adopt,
@@ -52,6 +52,8 @@ const help = `pts-migrate <command> [--root project] [--json]
   adopt  <archive> --sha256 digest --target key
   apply  <archive> --sha256 digest --target key
 
+Shared status, adopt and apply require PTS_MIGRATE_CONSUMERS, an absolute path to the
+host inventory executable. It receives the target key and returns a JSON release ID array.
 Only apply and adopt mutate a shared database. Capture and prepare never publish a Git ref.
 A pending status or adoption exits with 2. A refused or failed operation exits with 1.`
 
@@ -97,8 +99,6 @@ function summary(result: Revision) {
     position: result.history.steps.length,
     schema: result.schema,
     queries: result.compilation?.analysis?.statements.length ?? 0,
-    checks: result.checks.length,
-    exercises: result.exercises.length,
   }
 }
 
@@ -180,7 +180,7 @@ async function run() {
         const preview = new URL(selection.url)
         const env = {
           ...Object.fromEntries(
-            Object.entries(process.env).filter(([name]) => !name.startsWith('PG') && name !== 'PTS_MIGRATE_URL')
+            Object.entries(process.env).filter(([name]) => !name.startsWith('PG') && !name.startsWith('PTS_MIGRATE_'))
           ),
           PGHOST: text(preview.searchParams.get('host')),
           PGUSER: preview.username,
@@ -249,7 +249,17 @@ async function run() {
       const target = required('target')
       const artifact = await readArtifact(arg(), required('sha256'))
       const operation = { adopt, apply, status }[command]
-      const result = await operation({ url: database(), target, artifact })
+      const provider = process.env.PTS_MIGRATE_CONSUMERS
+      requireThat(
+        provider && isAbsolute(provider),
+        'UNKNOWN_CONSUMERS',
+        'Set PTS_MIGRATE_CONSUMERS to the absolute path of the host inventory executable.'
+      )
+      const consumers = async (): Promise<readonly string[]> => {
+        const { stdout } = await promisify(execFile)(provider, [target], { timeout: 10000, encoding: 'utf8' })
+        return JSON.parse(stdout)
+      }
+      const result = await operation({ url: database(), target, artifact, consumers })
       if (result.status === 'pending') process.exitCode = 2
       return result
     }
@@ -267,6 +277,10 @@ try {
 } catch (error) {
   const code = error instanceof MigrationError ? error.code : 'FAILED'
   const message = reason(error)
-  process.stderr.write((argv.includes('--json') ? JSON.stringify({ code, message }) : code + ' — ' + message) + '\n')
+  process.stderr.write(
+    (argv.includes('--json')
+      ? JSON.stringify({ code, message, details: error instanceof MigrationError ? error.details : undefined })
+      : code + ' — ' + message) + '\n'
+  )
   process.exitCode = 1
 }

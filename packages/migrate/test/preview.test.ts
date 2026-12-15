@@ -163,7 +163,7 @@ test('generation is bound to both the selected SQL and the generated modules', a
   await assert.rejects(readFile(output), { code: 'ENOENT' })
 })
 
-test('quoted SQL bodies are revalidated, and data-dependent PL/pgSQL runs through real checks', async (t) => {
+test('quoted SQL bodies are revalidated, and application tests execute PL/pgSQL branches on the preview', async (t) => {
   const { root, write } = await fixture(t)
   const first = `CREATE TABLE tags(name text);
     CREATE VIEW old_tags AS SELECT name FROM tags;
@@ -180,19 +180,16 @@ test('quoted SQL bodies are revalidated, and data-dependent PL/pgSQL runs throug
     CREATE FUNCTION branch(flag boolean) RETURNS boolean LANGUAGE plpgsql AS $$
       BEGIN IF flag THEN PERFORM name FROM old_tags; END IF; RETURN true; END $$;`
   await write(remove, fixed)
-  await write('db/checks/branch.sql', 'SELECT branch(false);')
-  await session.refresh()
-  await write('db/checks/branch.sql', 'SELECT branch(true);')
-  await assert.rejects(session.refresh(), /old_tags.*does not exist/u)
-  await assert.rejects(session.select(), failure('STALE'))
+  const original = await session.refresh()
+  await withClient(original.url, async (c) => {
+    assert.equal((await c.query('SELECT branch(false) AS value')).rows[0].value, true)
+    await assert.rejects(c.query('SELECT branch(true)'), /old_tags.*does not exist/u)
+  })
   await write(remove, fixed.replace('PERFORM name FROM old_tags', 'PERFORM name FROM tags'))
-  await session.refresh()
-  await write('db/checks/branch.sql', "SELECT 'true'::jsonb")
-  await assert.rejects(session.refresh(), failure('ASSERTION_FAILED'))
-  await write('db/checks/branch.sql', "WITH attempt AS (INSERT INTO tags VALUES('no')) SELECT true")
-  await assert.rejects(session.refresh(), /read-only transaction/u)
-  await write('db/checks/branch.sql', 'SELECT true; SELECT true;')
-  await assert.rejects(session.refresh(), failure('INVALID_CHECK'))
+  const selected = await session.refresh()
+  await withClient(selected.url, async (c) =>
+    assert.equal((await c.query('SELECT branch(true) AS value')).rows[0].value, true)
+  )
 })
 
 test('the serial check guards accepted data-only steps even when the generated snapshot is identical', async (t) => {
@@ -249,9 +246,9 @@ test('edits and withdrawals replay only work missing from an exact private prefi
   await read(0, 10)
   await write(second, 'UPDATE tags SET id=id*3')
   await write('db/checks/enabled.sql', 'SELECT false')
-  await assert.rejects(preview.refresh(), failure('ASSERTION_FAILED'))
+  await assert.rejects(preview.refresh(), failure('REMOVED_INPUT'))
   await assert.rejects(preview.select(), failure('STALE'))
-  await write('db/checks/enabled.sql', 'SELECT true')
+  await rm(join(root, 'db/checks/enabled.sql'))
   await read(0, 30)
   await write(first, 'CREATE TABLE tags(id integer); INSERT INTO tags VALUES(4)')
   await read(2, 12)

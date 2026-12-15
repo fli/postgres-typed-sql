@@ -1,6 +1,6 @@
 import type { Node } from 'libpg-query'
 import type { Client } from 'pg'
-import { stamp } from './catalog.js'
+import { catalog, catalogDigest } from './catalog.js'
 import { dumpBody, withClient } from './database.js'
 import { flow } from './flow.js'
 import { classify, draft, parsed, statements, through } from './history.js'
@@ -152,11 +152,11 @@ export async function adoptBaseline(url: string, target: string, plan: VerifiedP
           'Adoption requires an uninitialized target or an exact retry at the original boundary.'
         )
         await verifyConsumers(plan, before.count)
-        const observed = await stamp(client, undefined, plan.externalSchemas)
-        requireThat(
-          observed === boundary.catalog,
-          'CATALOG_DRIFT',
-          'The application catalog differs from the qualified baseline.'
+        const observed = catalogDigest(
+          await catalog(client, undefined, plan.externalSchemas),
+          1,
+          plan.catalogChanges,
+          boundary.catalog
         )
         if (!remaining.length) await verifyProbes(client, plan.queries)
         if (!before.initialized) {
@@ -167,6 +167,7 @@ export async function adoptBaseline(url: string, target: string, plan: VerifiedP
           state.go('recorded')
         } else state.go('retry')
         await checkReadOnly(client, checks)
+        if (!before.initialized) await verifyConsumers(plan, 1)
         state.go('commit')
         return {
           target,

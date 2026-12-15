@@ -106,7 +106,8 @@ export async function startCluster(): Promise<Cluster> {
   const env = {
     ...Object.fromEntries(
       Object.entries(process.env).filter(
-        ([name]) => !name.startsWith('PG') && !['DATABASE_URL', 'PTS_MIGRATE_URL', 'NODE_OPTIONS'].includes(name)
+        ([name]) =>
+          !name.startsWith('PG') && !name.startsWith('PTS_MIGRATE_') && !['DATABASE_URL', 'NODE_OPTIONS'].includes(name)
       )
     ),
     LC_ALL: 'C',

@@ -9,7 +9,7 @@ import { inspectTarget } from '../src/ledger.js'
 import { probe, verifyProbes } from '../src/probes.js'
 import { withPreview } from '../src/preview.js'
 import { activate, apply, describeRelease, qualify, retain, type Serving, type Controller } from '../src/release.js'
-import { failure, fixture } from './fixtures.js'
+import { failure, fixture, isolated } from './fixtures.js'
 
 test('observe the app actually served after a lost response, supersession and app-only rollback', async (t) => {
   const { root, write, commit } = await fixture(t)
@@ -30,7 +30,7 @@ test('observe the app actually served after a lost response, supersession and ap
   t.after(() => cluster.close())
   const { url } = await cluster.database()
   const target = (await inspectTarget(url)).key
-  const input = { url, target, artifact }
+  const input = { consumers: isolated, url, target, artifact }
   let serving: Serving | undefined
   const router = createServer((_req, res) => {
     if (!serving) {
@@ -126,7 +126,17 @@ test('an intermediate break or untyped writer failure holds a release even when 
   await write(final, 'ALTER TABLE tags ALTER position SET NOT NULL;')
   await withPreview(root, async () => {})
   commit('required column')
-  await assert.rejects(qualify(root, { application: hash('new'), from: [star] }), failure('CHANGED_RESULT'))
+  await assert.rejects(
+    qualify(root, { application: hash('new'), from: [star, reader] }),
+    (error: Error & { details?: Record<string, unknown> }) => {
+      assert.equal(error.details?.file, 'handler')
+      assert.equal(error.details?.position, 2)
+      assert.equal(error.details?.migration, '000002_expand.sql')
+      assert.deepEqual(error.details?.releases, [star.sha256])
+      assert.notDeepEqual(error.details?.expected, error.details?.actual)
+      return failure('CHANGED_RESULT')(error)
+    }
+  )
   await assert.rejects(qualify(root, { application: hash('new'), from: [reader, writer] }), failure('MISSING_WRITE'))
   await write(final, 'ALTER TABLE tags ALTER position SET DEFAULT 0, ALTER position SET NOT NULL;')
   await withPreview(root, async () => {})
