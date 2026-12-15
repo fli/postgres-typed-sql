@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { channel } from 'node:diagnostics_channel'
 import { once } from 'node:events'
 import test from 'node:test'
 import { startCluster, withClient } from '../src/database.js'
@@ -7,7 +8,7 @@ import { hash } from '../src/io.js'
 import { inspectTarget } from '../src/ledger.js'
 import { probe, verifyProbes } from '../src/probes.js'
 import { withPreview } from '../src/preview.js'
-import { activate, apply, qualify, type Serving, type Controller } from '../src/release.js'
+import { activate, apply, describeRelease, qualify, type Serving, type Controller } from '../src/release.js'
 import { failure, fixture } from './fixtures.js'
 
 test('observe the app actually served after a lost response, supersession and app-only rollback', async (t) => {
@@ -113,11 +114,30 @@ test('an intermediate break or untyped writer failure holds a release even when 
   await withPreview(root, async () => {})
   commit('required column')
   await assert.rejects(qualify(root, { application: hash('new'), from: [star] }), failure('CHANGED_RESULT'))
-  await assert.rejects(qualify(root, { application: hash('new'), from: [writer] }), failure('MISSING_WRITE'))
+  await assert.rejects(qualify(root, { application: hash('new'), from: [reader, writer] }), failure('MISSING_WRITE'))
   await write(final, 'ALTER TABLE tags ALTER position SET DEFAULT 0, ALTER position SET NOT NULL;')
   await withPreview(root, async () => {})
   commit('protect older writers')
-  await qualify(root, { application: hash('new'), from: [reader, writer] })
+  // Two active releases share one history. Count production commits in
+  // the clean replay and the one populated upgrade, including its prefix.
+  const events = channel('postgres-typed-sql.lifecycle')
+  let committed = 0
+  const count = (entry: unknown) => {
+    if (entry && typeof entry === 'object' && 'id' in entry && entry.id === 'Target.executing.committed.verifying')
+      committed++
+  }
+  const application = hash('new')
+  events.subscribe(count)
+  const release = await qualify(root, { application, from: [reader, writer, reader] }).finally(() =>
+    events.unsubscribe(count)
+  )
+  const description = await describeRelease(release)
+  assert.equal(committed, description.position * 2)
+  assert.deepEqual(description.starts.map((s) => s.release).sort(), [reader.sha256, writer.sha256].sort())
+  const equivalent = await qualify(root, { application, from: [writer, reader] })
+  assert.equal(equivalent.sha256, release.sha256)
+  const invalid = { ...reader, bytes: writer.bytes }
+  await assert.rejects(qualify(root, { application, from: [reader, invalid] }), failure('ARTIFACT_DIGEST'))
 })
 
 test('recompile retired typed consumers and preserve non-null guarantees through an upgrade', async (t) => {

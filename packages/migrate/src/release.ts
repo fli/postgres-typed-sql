@@ -1,18 +1,16 @@
 import { readdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { withClient, withCluster, type Cluster } from './database.js'
+import { serverVersion, withClient, withCluster, type Cluster } from './database.js'
 import { verifyProbes, verifyRoutines, type Probe } from './probes.js'
 import { retainContracts, verifyContracts, type Contracts } from './contracts.js'
 import { flow } from './flow.js'
 import { materialize, snapshot } from './git.js'
-import { classify, history, statements, suffix, type History, type Source } from './history.js'
+import { classify, history, readHistory, statements, suffix, type History, type Source } from './history.js'
 import { hash, identity, MigrationError, optionalFile, requireThat, utf8 } from './io.js'
 import { stamp } from './catalog.js'
-import { serverVersion } from './database.js'
 import { evaluate, projectInputs, type ProjectOptions } from './project.js'
 import { assertions, reconcile, replay, withReconciled, type Proof, type VerifiedPlan } from './runner.js'
-import { readHistory } from './history.js'
 import type { Client } from 'pg'
 
 export interface Artifact {
@@ -130,21 +128,60 @@ async function open(artifact: Artifact, requireProducer = true) {
   return { plan, data }
 }
 
+type Retained = Awaited<ReturnType<typeof open>>
+
+// Applications with the same verified prefix share the populated replay.
+// Their distinct query contracts, checks and permitted writers still matter.
+async function retainedGroups(inputs: readonly Artifact[], current: History) {
+  const groups = new Map<string, Retained[]>()
+  const seen = new Set<string>()
+  for (const input of [...inputs].sort((a, b) => (a.sha256 < b.sha256 ? -1 : a.sha256 > b.sha256 ? 1 : 0))) {
+    // Verify even repeated digests before coalescing their work.
+    const retained = await open(input, false)
+    const { digest, history } = retained.plan
+    if (seen.has(digest)) continue
+    seen.add(digest)
+    suffix(history, current)
+    const group = groups.get(history.digest) ?? []
+    group.push(retained)
+    groups.set(history.digest, group)
+  }
+  return groups.values()
+}
+
+function support({ data, plan }: Retained) {
+  const position = plan.history.steps.length
+  // An application-only deployment does not rewrite the last migration
+  // row. Keep its proven writer lineage without inferring by height.
+  const writers = [
+    ...new Set([plan.digest, ...data.starts.filter((start) => start.position === position).flatMap((s) => s.writers)]),
+  ].sort()
+  return { position, release: plan.digest, writers, checks: data.checks }
+}
+
 async function rehearse(
   cluster: Cluster,
-  prior: Artifact,
+  group: Retained[],
   root: string,
   current: History,
   proof: Proof,
   options: ProjectOptions
 ) {
-  const { data, plan } = await open(prior, false)
-  suffix(plan.history, current)
+  const plan = group[0]?.plan
+  requireThat(plan, 'ARTIFACT_PROOF', 'Missing retained starting point.')
+  const checks = new Map<string, Source>()
+  const programs = new Map<string, Probe>()
+  const contracts = new Map<string, Contracts>()
+  for (const { data } of group) {
+    for (const check of data.checks) checks.set(check.sql, check)
+    for (const query of data.queries) programs.set(identity([query.sql, query.signature]), query)
+    if (data.contracts) contracts.set(identity(data.contracts), data.contracts)
+  }
   const database = await cluster.database()
   try {
     const start = await replay(database, plan.history, 'qualify')
     requireThat(
-      identity(start.proof) === identity(plan.proof),
+      group.every((previous) => identity(start.proof) === identity(previous.plan.proof)),
       'START_DRIFT',
       'The retained release no longer reproduces its qualified start.'
     )
@@ -155,8 +192,8 @@ async function rehearse(
       await withClient(database.url, (c) => c.query(source.sql))
     }
     const compatibility = async (client: Client) => {
-      await verifyProbes(client, data.queries)
-      await assertions(client, data.checks)
+      await verifyProbes(client, [...programs.values()])
+      await assertions(client, [...checks.values()])
     }
     await withClient(database.url, async (client) => {
       requireThat(
@@ -177,7 +214,10 @@ async function rehearse(
       await compatibility(client)
       if (lastCatalog !== catalog) {
         await verifyRoutines(client)
-        if (data.contracts) await verifyContracts(data.contracts, await database.dump())
+        if (contracts.size) {
+          const schema = await database.dump()
+          for (const contract of contracts.values()) await verifyContracts(contract, schema)
+        }
       }
       lastCatalog = catalog
     })
@@ -187,16 +227,7 @@ async function rehearse(
       'UPGRADE_DRIFT',
       'Populated upgrade and clean replay differ.'
     )
-    const position = plan.history.steps.length
-    // An application-only deployment does not rewrite the last migration
-    // row. Keep its proven writer lineage without inferring by height.
-    const writers = [
-      ...new Set([
-        plan.digest,
-        ...data.starts.filter((start) => start.position === position).flatMap((s) => s.writers),
-      ]),
-    ].sort()
-    return { position, release: plan.digest, writers, checks: data.checks }
+    return group.map(support)
   } finally {
     await database.dispose()
   }
@@ -232,8 +263,8 @@ export async function qualify(root: string, options: Qualification): Promise<Art
       const version = await withClient(db.url, serverVersion)
       state.go('checked')
       const starts: Payload['starts'] = []
-      for (const previous of options.from ?? [])
-        starts.push(await rehearse(cluster, previous, directory.dir, current, proof, options))
+      for (const group of await retainedGroups(options.from ?? [], current))
+        starts.push(...(await rehearse(cluster, group, directory.dir, current, proof, options)))
       const payload: Payload = {
         format: 1,
         producer: await producer(),
