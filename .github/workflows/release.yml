@@ -14,49 +14,91 @@ on:
         default: compiler
         options:
           - compiler
+          - migrate
           - both
 
 permissions:
   actions: read
   contents: read
-  id-token: write
 
 jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run_id: ${{ steps.ci.outputs.run_id }}
+      compiler: ${{ steps.peer.outputs.compiler }}
+      migration: ${{ steps.peer.outputs.migration }}
+    steps:
+      - name: Require the verified release revision
+        env:
+          EXPECTED_COMMIT: ${{ inputs.commit }}
+        run: test "$GITHUB_SHA" = "$EXPECTED_COMMIT"
+      - name: Select successful push CI
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --event push --status success --limit 100 \
+            --json databaseId,headSha,headBranch,event,conclusion | \
+            jq -r --arg sha "$GITHUB_SHA" '[.[] | select(.headSha == $sha and .headBranch == "main" and .event == "push" and .conclusion == "success")][0].databaseId // empty')
+          test -n "$run_id" || { echo 'No successful main push CI run for this commit' >&2; exit 1; }
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: inputs.packages == 'migrate'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: inputs.packages == 'migrate'
+        with:
+          node-version: 24
+      - name: Test the migration archive against the published compiler
+        if: inputs.packages == 'migrate'
+        id: peer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
+        run: |
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name npm-migrate --dir artifacts/npm-pack/migrate
+          unset GH_TOKEN
+          PTS_PG_BIN=/usr/lib/postgresql/18/bin node tools/release/verify-peer.mjs artifacts/npm-pack/migrate "$GITHUB_SHA" "$GITHUB_OUTPUT"
+
   publish:
+    needs: verify
     if: github.ref == 'refs/heads/main'
     environment: npm
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       PACKAGES: ${{ inputs.packages }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-      - name: Require the verified release revision
-        env:
-          EXPECTED_COMMIT: ${{ inputs.commit }}
-        run: test "$GITHUB_SHA" = "$EXPECTED_COMMIT"
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm install --global npm@11.16.0
-      - name: Download package from successful push CI
+      - run: npm install --global npm@11.21.3
+      - name: Download selected archives from the verified run
         env:
           GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ needs.verify.outputs.run_id }}
         run: |
-          run_id=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --event push --status success --limit 100 \
-            --json databaseId,headSha,headBranch,event,conclusion | \
-            jq -r --arg sha "$GITHUB_SHA" '[.[] | select(.headSha == $sha and .headBranch == "main" and .event == "push" and .conclusion == "success")][0].databaseId // empty')
-          test -n "$run_id" || { echo 'No successful main push CI run for this commit' >&2; exit 1; }
-          gh run download "$run_id" --name npm-package --dir artifacts/npm-pack/postgres-typed-sql
-          if [[ "$PACKAGES" == both ]]; then
-            gh run download "$run_id" --name npm-migrate --dir artifacts/npm-pack/migrate
+          if [[ "$PACKAGES" != migrate ]]; then
+            gh run download "$RUN_ID" --name npm-package --dir artifacts/npm-pack/postgres-typed-sql
+          fi
+          if [[ "$PACKAGES" != compiler ]]; then
+            gh run download "$RUN_ID" --name npm-migrate --dir artifacts/npm-pack/migrate
           fi
       - name: Verify and publish tested packages
-        run: |
-          case "$PACKAGES" in
-            compiler) node tools/release/publish.mjs artifacts/npm-pack/postgres-typed-sql "$GITHUB_SHA" ;;
-            both) node tools/release/publish.mjs artifacts/npm-pack/postgres-typed-sql "$GITHUB_SHA" artifacts/npm-pack/migrate ;;
-            *) exit 1 ;;
-          esac
+        env:
+          TESTED_COMPILER: ${{ needs.verify.outputs.compiler }}
+          TESTED_MIGRATION: ${{ needs.verify.outputs.migration }}
+        run: node tools/release/publish.mjs "$PACKAGES" "$GITHUB_SHA"

@@ -2,15 +2,23 @@
 
 Write SQL in `db/migrations`. PostgreSQL builds the worktree database and renders `db/schema.sql`. The compiler checks the same revision that local code uses. The submission host fixes the order on main. Each deployed database records its own progress.
 
-Install the matching pair in your project. Keep the compiler in dependencies if your application imports its runtime.
+Install the matching pair in your project with pnpm or npm. Keep the compiler in dependencies if your application imports its runtime. Check in the lockfile so other contributors and CI use the same versions.
 
 ```sh
-pnpm add --save-exact postgres-typed-sql@0.1.0-beta.39
-pnpm add --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.1
+pnpm add --save-exact postgres-typed-sql
+pnpm add --save-dev --save-exact postgres-typed-sql-migrate
 pnpm exec pts-migrate --help
 ```
 
-The migration tool takes an exact peer dependency on the matching compiler. The CLI also checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. A package manager may only warn about an incompatible peer. The migration package adds no runtime dependency to applications using only the public compiler.
+With npm, run
+
+```sh
+npm install --save-exact postgres-typed-sql
+npm install --save-dev --save-exact postgres-typed-sql-migrate
+npx pts-migrate --help
+```
+
+To reproduce this release, install `postgres-typed-sql@0.1.0-beta.39` with `postgres-typed-sql-migrate@0.1.0-beta.2`. Upgrade them together when the compiler requirement changes. The migration tool takes an exact peer dependency on the matching compiler. The CLI also checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. A package manager may only warn about an incompatible peer. The migration package adds no runtime dependency to applications using only the public compiler.
 
 ## Try it locally
 
