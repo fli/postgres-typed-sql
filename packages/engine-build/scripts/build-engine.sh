@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-project_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+project_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 source_dir=${PGLITE_SOURCE_DIR:-"$project_root/source/pglite"}
 
 identity=$("$project_root/scripts/prepare-engine.sh" --print-identity | sed -n 's/^key=//p' | sed -n '1p')
@@ -25,6 +25,7 @@ if ! docker image inspect "$builder_image" >/dev/null 2>&1; then
     # Match the daemon's build platform so the compiler runs natively.
     case $(docker info --format '{{.Architecture}}') in
       arm64|aarch64)
+        # shellcheck disable=SC2016 # Substitute the literal Dockerfile variable.
         sed 's/${EMSDK_VER} AS builder/${EMSDK_VER}-arm64 AS builder/' \
           "$builder_dockerfile" > "$builder_dockerfile.arm64"
         mv "$builder_dockerfile.arm64" "$builder_dockerfile"
@@ -46,5 +47,7 @@ if [ "$identity" != "$current_identity" ]; then
   echo 'Engine sources changed during the build. Rebuild before publishing its cache.' >&2
   exit 1
 fi
-printf '%s\n' "$identity" >"$source_dir/.postgres-typed-sql-build-identity"
+marker="$source_dir/.postgres-typed-sql-build-identity"
+printf '%s\n' "$identity" >"$marker.$"
+mv "$marker.$" "$marker"
 "$project_root/scripts/prepare-engine.sh" --mark-built

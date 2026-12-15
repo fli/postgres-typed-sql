@@ -196,6 +196,7 @@ async function patchSwitchFixture(context: test.TestContext) {
   const prepared = resolve(cache, 'entries', key, 'prepared')
   await cp(source, resolve(prepared, 'source'), { recursive: true })
   await writeFile(resolve(prepared, 'source/input'), 'second\n')
+  await writeFile(resolve(prepared, 'identity'), expected)
   await writeFile(resolve(prepared, 'complete'), '')
 
   return { root, source, prepared, prepare, expected }
@@ -233,4 +234,35 @@ test('switching decoding patches preserves local edits even if cache restoration
   const backup = (await readdir(resolve(root, 'source'))).find((name) => name.startsWith('.pglite.previous.'))
   assert.ok(backup)
   assert.equal(await readFile(resolve(root, 'source', backup, 'pglite/other'), 'utf8'), 'my edit\n')
+})
+
+test('a completion marker cannot publish a stale or truncated cache entry into a worktree', async (context) => {
+  const root = await copyIdentityFixture()
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const expected = identity(root)
+  const key = expected.match(/^key=(.+)$/m)?.[1]
+  assert.ok(key)
+  const cache = resolve(root, 'cache')
+  const built = resolve(cache, 'entries', key, 'built')
+  const source = resolve(built, 'source')
+  await createSourceTree(source)
+  await writeFile(resolve(built, 'identity'), expected + 'extra\n')
+  await writeFile(resolve(built, 'complete'), '')
+  await writeFile(resolve(source, '.postgres-typed-sql-build-identity'), key + '\n')
+  const run = () =>
+    execFileSync('sh', [resolve(root, 'scripts/prepare-engine.sh')], {
+      cwd: root,
+      stdio: 'pipe',
+      env: {
+        ...process.env,
+        POSTGRES_TYPED_SQL_ENGINE_CACHE_DIR: cache,
+        PGLITE_SOURCE_DIR: '',
+        GIT_ALLOW_PROTOCOL: 'file',
+      },
+    })
+  assert.throws(run, /stale shared engine entry/u)
+  await writeFile(resolve(built, 'identity'), expected)
+  assert.throws(run, /incomplete shared engine entry/u)
+  await assert.rejects(readFile(resolve(root, 'source/pglite/input')), { code: 'ENOENT' })
+  assert.equal(await readFile(resolve(source, 'input'), 'utf8'), 'original\n')
 })

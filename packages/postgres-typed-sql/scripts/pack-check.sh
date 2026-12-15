@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-project_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+project_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 pack_dir="$project_root/../../artifacts/npm-pack/postgres-typed-sql"
 consumer=$(mktemp -d)
 trap 'rm -rf "$consumer"' EXIT

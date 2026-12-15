@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-project_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+project_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 default_source_dir="$project_root/source/pglite"
 source_dir=${PGLITE_SOURCE_DIR:-"$default_source_dir"}
 pglite_repository=${PGLITE_SOURCE_REPOSITORY:-https://github.com/electric-sql/pglite.git}
@@ -275,16 +275,58 @@ copy_private_tree() {
   echo "Created private engine source via $copy_mode in ${elapsed}s." >&2
 }
 
+engine_assets_present() {
+  for asset in \
+    LICENSE postgres-pglite/COPYRIGHT \
+    packages/pglite/dist/index.js packages/pglite/dist/pglite.wasm packages/pglite/dist/pglite.data \
+    postgres-pglite/dist/extensions/other/postgres_typed_sql_analyzer.tar.gz
+  do
+    [ -s "$1/$asset" ] || return 1
+  done
+}
+
+# Writers build under tmp and rename once. The final path must therefore
+# be absent or a complete entry for this precise engine. A partial copy
+# at the final path cannot be repaired by nesting a new copy inside it.
+cache_state() {
+  if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+    echo absent
+  elif [ ! -f "$1/complete" ] || [ ! -d "$1/source/.git" ] || [ ! -s "$1/identity" ]; then
+    echo incomplete
+  elif ! printf 'key=%s\n%s\n' "$identity_key" "$identity" | cmp -s - "$1/identity"; then
+    echo stale
+  elif [ "$1" = "$prepared_cache" ]; then
+    echo prepared
+  elif [ ! -f "$1/source/.postgres-typed-sql-build-identity" ] ||
+       [ "$(sed -n '1p' "$1/source/.postgres-typed-sql-build-identity")" != "$identity_key" ]; then
+    echo stale
+  elif engine_assets_present "$1/source"; then
+    echo built
+  else
+    echo incomplete
+  fi
+}
+
+cache_ready() {
+  observed=$(cache_state "$1")
+  case "$observed" in
+    prepared|built) return 0 ;;
+    absent) return 1 ;;
+    *) echo "Cannot restore $observed shared engine entry $1. Inspect the entry or use a fresh POSTGRES_TYPED_SQL_ENGINE_CACHE_DIR." >&2
+       exit 1 ;;
+  esac
+}
+
 ensure_prepared_cache() {
   initialize_cache_paths
-  if [ -f "$prepared_cache/complete" ]; then
+  if cache_ready "$prepared_cache"; then
     return
   fi
 
   mkdir -p "$cache_root/tmp" "$cache_root/entries"
   acquire_cache_lock
   remove_abandoned_identity_temps
-  if [ -f "$prepared_cache/complete" ]; then
+  if cache_ready "$prepared_cache"; then
     release_lock
     lock_dir=
     trap - EXIT HUP INT TERM
@@ -307,7 +349,7 @@ ensure_prepared_cache() {
 
 seed_managed_source() {
   initialize_cache_paths
-  if [ -f "$built_cache/complete" ]; then
+  if cache_ready "$built_cache"; then
     cache_source="$built_cache/source"
     cache_kind=built
   else
@@ -343,14 +385,14 @@ publish_built_cache() {
     return
   fi
   initialize_cache_paths
-  if [ -f "$built_cache/complete" ]; then
+  if cache_ready "$built_cache"; then
     return
   fi
 
   mkdir -p "$cache_root/tmp" "$cache_root/entries" "$cache_entry"
   acquire_cache_lock
   remove_abandoned_identity_temps
-  if [ -f "$built_cache/complete" ]; then
+  if cache_ready "$built_cache"; then
     release_lock
     lock_dir=
     trap - EXIT HUP INT TERM
@@ -382,9 +424,10 @@ verify_built() {
     exit 1
   fi
 
-  test -d "$source_dir/packages/pglite/dist"
-  test -f \
-    "$source_dir/postgres-pglite/dist/extensions/other/postgres_typed_sql_analyzer.tar.gz"
+  if ! engine_assets_present "$source_dir"; then
+    echo 'Incomplete built engine. Restage a verified build before using it.' >&2
+    exit 1
+  fi
 }
 
 case "${1:-}" in
