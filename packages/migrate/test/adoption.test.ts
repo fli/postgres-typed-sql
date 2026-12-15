@@ -45,11 +45,7 @@ SET search_path = example;' $$;`
   assert.ok(draft.includes('café;\nSET search_path = example;'))
   assert.ok(!draft.includes('lock_timeout'))
   await assert.rejects(baseline(root, dump), failure('HISTORY_EXISTS'))
-  await write(file, draft + "\nINSERT INTO public.currency VALUES('CHF');")
-  await write(
-    'db/checks/denomination.sql',
-    "SELECT EXISTS(SELECT FROM currency WHERE code='CHF') AND NOT EXISTS(SELECT FROM account WHERE credit<0);"
-  )
+  await write('db/checks/credit.sql', 'SELECT NOT EXISTS(SELECT FROM account WHERE credit<0);')
   await withPreview(root, async () => {})
   const base = commit('first reviewed release')
   const options = { application: hash('app'), externalSchemas: ['platform', 'jobs'] }
@@ -60,9 +56,10 @@ SET search_path = example;' $$;`
     assert.deepEqual(await sql("SELECT to_regnamespace('_pts_migrate') IS NULL AS empty"), [{ empty: true }])
   await assert.rejects(adopt({ ...input, target: 'other' }), failure('WRONG_TARGET'))
   await assert.rejects(apply(input), failure('CATALOG_DRIFT'))
+  await sql('UPDATE account SET credit=-1')
   await assert.rejects(adopt(input), failure('ASSERTION_FAILED'))
   await untouched()
-  await sql("INSERT INTO currency VALUES('CHF'); ALTER TABLE account ADD extra int;")
+  await sql('UPDATE account SET credit=4; ALTER TABLE account ADD extra int;')
   await assert.rejects(adopt(input), failure('CATALOG_DRIFT'))
   await untouched()
   await sql('ALTER TABLE account DROP extra')
@@ -89,7 +86,7 @@ SET search_path = example;' $$;`
   assert.deepEqual((await apply(fresh)).applied, ['000001_baseline.sql'])
   await assert.rejects(adopt(fresh), failure('ADOPTION_CONFLICT'))
   await withClient(blank.url, async (c) => {
-    assert.deepEqual((await c.query('SELECT * FROM currency')).rows, [{ code: 'CHF' }])
+    assert.deepEqual((await c.query('SELECT * FROM currency')).rows, [])
     assert.deepEqual((await c.query('SELECT * FROM account')).rows, [])
   })
   await write('db/migrations/000002_correct.sql', 'UPDATE account SET credit=credit+1;')
@@ -98,15 +95,113 @@ SET search_path = example;' $$;`
   const next = await qualify(root, { ...options, base })
   const other = await cluster.database()
   await withClient(other.url, (c) => c.query(schema))
-  await assert.rejects(
-    adopt({ url: other.url, target: (await inspectTarget(other.url)).key, artifact: next }),
-    failure('INVALID_BASELINE')
-  )
+  const longer = { url: other.url, target: (await inspectTarget(other.url)).key, artifact: next }
+  const start = await adopt(longer)
+  assert.equal(start.status, 'pending')
+  assert.equal(start.history, receipts[0]?.history)
+  assert.deepEqual(start.remaining, ['000002_correct.sql'])
+  assert.equal((await adopt(longer)).created, false)
+  assert.deepEqual((await apply(longer)).applied, start.remaining)
+  await assert.rejects(adopt(longer), failure('ADOPTION_CONFLICT'))
   assert.deepEqual((await apply({ ...input, artifact: next })).applied, ['000002_correct.sql'])
   assert.deepEqual(await sql('SELECT * FROM account'), [{ id: 42, credit: 5 }])
   await assert.rejects(qualify(root, { application: hash('bad'), from: [artifact] }), failure('EXTERNAL_SCHEMA'))
   const widened = await qualify(root, { ...options, base, externalSchemas: ['jobs', 'platform', 'other'] })
   await assert.rejects(status({ ...fresh, artifact: widened }), failure('PROJECT_SCOPE'))
+})
+
+test('one real commit adopts only schema and runs reconciliation on both paths', async (t) => {
+  const { root, write, commit } = await fixture(t)
+  const schema = `
+    CREATE TABLE company(id bigint GENERATED ALWAYS AS IDENTITY (START WITH 41) PRIMARY KEY, region text);
+    CREATE TABLE market(code text PRIMARY KEY, currency text NOT NULL);
+    CREATE MATERIALIZED VIEW active AS SELECT id FROM company WITH NO DATA;`
+  const reconcile = `
+    INSERT INTO market VALUES ('CH','CHF') ON CONFLICT (code) DO NOTHING;
+    DO $$ BEGIN
+      IF (SELECT currency FROM market WHERE code='CH') IS DISTINCT FROM 'CHF' THEN
+        RAISE EXCEPTION 'Review the existing currency';
+      END IF;
+    END $$;
+    ALTER TABLE company ADD COLUMN currency text;
+    UPDATE company SET currency=(SELECT currency FROM market WHERE code=region);
+    ALTER TABLE company ALTER COLUMN currency SET NOT NULL;
+    REFRESH MATERIALIZED VIEW active;`
+  await write('db/migrations/000001_schema.sql', schema)
+  await write('db/migrations/000002_markets.sql', reconcile)
+  await write('company.typed.sql', 'SELECT currency FROM company WHERE id=:id')
+  await write('db/checks/supported.sql', "SELECT NOT EXISTS (SELECT FROM company WHERE currency <> 'CHF')")
+  await write('db/upgrade/seed.sql', "INSERT INTO company(region) VALUES('CH')")
+  await withPreview(root, async () => {})
+  const ref = commit('the real candidate contains both steps and the final typed query')
+  const options = { application: hash('release') }
+  const artifact = await qualify(root, options)
+  assert.equal((await describeRelease(artifact)).source.commit, ref)
+  assert.deepEqual((await describeRelease(artifact)).bases, [])
+  const cluster = await startCluster()
+  t.after(() => cluster.close())
+  const install = async () => {
+    const { url } = await cluster.database()
+    return { url, target: (await inspectTarget(url)).key, artifact }
+  }
+  const sql = (url: string, query: string) => withClient(url, async (client) => (await client.query(query)).rows)
+  const existing = await install()
+  await sql(existing.url, schema + "INSERT INTO company(region) VALUES('CH'); INSERT INTO market VALUES('CH','CHF');")
+  const receipt = await adopt(existing)
+  assert.equal(receipt.position, 1)
+  assert.equal(receipt.status, 'pending')
+  assert.deepEqual(receipt.remaining, ['000002_markets.sql'])
+  assert.deepEqual((await status(existing)).remaining, receipt.remaining)
+  await assert.rejects(
+    status({ ...existing, consumers: async () => [artifact.sha256] }),
+    failure('UNQUALIFIED_CONSUMER')
+  )
+  const results = await Promise.all([apply(existing), apply(existing)])
+  assert.deepEqual(
+    results.flatMap((r) => r.applied),
+    receipt.remaining
+  )
+  assert.deepEqual(await sql(existing.url, 'SELECT id::int,currency FROM company'), [{ id: 41, currency: 'CHF' }])
+  assert.deepEqual(await sql(existing.url, 'SELECT id::int FROM active'), [{ id: 41 }])
+  await assert.rejects(adopt(existing), failure('ADOPTION_CONFLICT'))
+  const fresh = await install()
+  assert.deepEqual((await apply(fresh)).applied, ['000001_schema.sql', '000002_markets.sql'])
+  assert.deepEqual(await sql(fresh.url, 'TABLE market'), [{ code: 'CH', currency: 'CHF' }])
+  assert.deepEqual(await sql(fresh.url, 'TABLE company'), [])
+  const conflict = await install()
+  await sql(conflict.url, schema + "INSERT INTO market VALUES('CH','NZD');")
+  await adopt(conflict)
+  await assert.rejects(apply(conflict), failure('POSTGRES'))
+  assert.equal((await status(conflict)).count, 1)
+  assert.deepEqual(await sql(conflict.url, 'TABLE market'), [{ code: 'CH', currency: 'NZD' }])
+  await write('db/upgrade/seed.sql', "INSERT INTO market VALUES('CH','NZD')")
+  commit('fixture exposes a conflict on the adopted path')
+  await assert.rejects(qualify(root, options), failure('POSTGRES'))
+})
+
+test('later cleanup cannot hide a seeded first boundary', async (t) => {
+  const { root, write, commit } = await fixture(t)
+  await write(
+    'db/migrations/000001_data.sql',
+    `
+    CREATE TABLE needed(id int PRIMARY KEY);
+    CREATE TABLE source(id int PRIMARY KEY);
+    CREATE FUNCTION populate() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN INSERT INTO needed VALUES(NEW.id); RETURN NEW; END $$;
+    CREATE CONSTRAINT TRIGGER populate AFTER INSERT ON source DEFERRABLE INITIALLY DEFERRED
+      FOR EACH ROW EXECUTE FUNCTION populate();
+    DO $$ BEGIN INSERT INTO source VALUES (1); END $$;`
+  )
+  await write('db/migrations/000002_clear.sql', 'DELETE FROM source; DELETE FROM needed;')
+  await write('db/checks/irrelevant.sql', 'SELECT true')
+  await withPreview(root, async () => {})
+  commit('both tables are empty after full replay')
+  const artifact = await qualify(root, { application: hash('app') })
+  await assert.rejects(adopt({ url: 'unused', target: 'unused', artifact }), failure('BASELINE_DATA'))
+  const cluster = await startCluster()
+  t.after(() => cluster.close())
+  const { url } = await cluster.database()
+  assert.equal((await apply({ url, target: (await inspectTarget(url)).key, artifact })).count, 2)
 })
 
 test('retry adoption with the same artifact after a real COMMIT whose response was lost', async (t) => {
@@ -142,7 +237,7 @@ test('retry adoption with the same artifact after a real COMMIT whose response w
   })
 })
 
-test('a removed enrollment option, data without checks and a no-op baseline cannot silently adopt a target', async (t) => {
+test('a removed enrollment option, skipped data and a no-op baseline cannot silently adopt a target', async (t) => {
   const { root, write, commit } = await fixture(t)
   const file = 'db/migrations/000001_base.sql'
   const options = { application: hash('app'), enrollment: { directory: 'history' } }
@@ -153,15 +248,39 @@ test('a removed enrollment option, data without checks and a no-op baseline cann
   const input = { url: 'unused', target: 'unused' }
   await assert.rejects(
     adopt({ ...input, artifact: await qualify(root, { application: options.application }) }),
-    failure('BASELINE_CHECKS')
+    failure('BASELINE_DATA')
+  )
+  await write('db/checks/meaningless.sql', 'SELECT true;')
+  commit('an unrelated passing assertion cannot waive the data rule')
+  await assert.rejects(
+    adopt({ ...input, artifact: await qualify(root, { application: options.application }) }),
+    failure('BASELINE_DATA')
   )
   await write(file, 'CREATE TABLE required AS SELECT 1 AS id;')
   await withPreview(root, async () => {})
   commit('seeded without an insert')
   await assert.rejects(
     adopt({ ...input, artifact: await qualify(root, { application: options.application }) }),
-    failure('BASELINE_CHECKS')
+    failure('BASELINE_DATA')
   )
+  for (const schema of [
+    'CREATE TABLE t(i int); UPDATE t SET i=7;',
+    'CREATE TABLE t(i int); WITH changed AS (DELETE FROM t RETURNING i) SELECT count(*) FROM changed;',
+    'CREATE TABLE t(i int); DO $$ BEGIN INSERT INTO t VALUES (7); END $$;',
+    'CREATE TABLE t(i int) PARTITION BY LIST(i); CREATE TABLE child PARTITION OF t DEFAULT; INSERT INTO t VALUES (7);',
+    "CREATE SEQUENCE seq; DO $$ BEGIN PERFORM setval('seq', 81, false); END $$;",
+    "CREATE SEQUENCE seq; DO $$ BEGIN PERFORM nextval('seq'); END $$;",
+    'CREATE MATERIALIZED VIEW snapshot AS SELECT 1 AS n;',
+    'CREATE TABLE t(i int); DO $$ BEGIN PERFORM lo_create(0); END $$;',
+  ]) {
+    await write(file, schema)
+    await withPreview(root, async () => {})
+    commit(schema)
+    await assert.rejects(
+      adopt({ ...input, artifact: await qualify(root, { application: options.application }) }),
+      failure('BASELINE_DATA')
+    )
+  }
   await write(file, 'SELECT 1;')
   await withPreview(root, async () => {})
   commit('empty')

@@ -100,14 +100,16 @@ async function verifyAdoption(url) {
     const here = ['--root', project]
     const { file } = run(['baseline', dump, ...here])
     assert.equal(file, 'db/migrations/000001_baseline.sql')
+    const second = '000002_reconcile.sql'
+    await writeFile(join(project, 'db/migrations', second), 'UPDATE account SET id=id+1;')
     run(['refresh', ...here])
     local('add', 'db')
     local('-c', 'user.name=Package test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'adopt')
     const appFile = join(root, 'application')
     await writeFile(appFile, 'standalone')
     const path = join(root, 'baseline.json')
-    const { digest, bases } = run(['qualify', '--app', appFile, '--out', path, '--base', 'HEAD', ...here])
-    assert.deepEqual(bases, [1])
+    const { digest, bases } = run(['qualify', '--app', appFile, '--out', path, ...here])
+    assert.deepEqual(bases, [])
     const artifact = await api.readArtifact(path, digest)
     const { key: target } = await api.inspectTarget(existing)
     const input = { url: existing, target, artifact }
@@ -115,13 +117,28 @@ async function verifyAdoption(url) {
     assert.equal(run(['apply', ...args], { url: existing, status: 1 }).code, 'CATALOG_DRIFT')
     await assert.rejects(api.adopt({ ...input, target: 'other' }), (error) => error.code === 'WRONG_TARGET')
     assert.equal((await api.adopt(input)).created, true)
-    assert.equal(run(['adopt', ...args], { url: existing }).created, false)
+    const retry = run(['adopt', ...args], { url: existing, status: 2 })
+    assert.equal(retry.created, false)
+    assert.equal(retry.status, 'pending')
+    assert.deepEqual(retry.remaining, [second])
     assert.equal((await api.adopt(input)).created, false)
-    assert.equal((await api.status(input)).status, 'complete')
+    assert.equal((await api.status(input)).status, 'pending')
     assert.deepEqual((await client.query('TABLE account')).rows, [{ id: 42 }])
     assert.deepEqual((await client.query('SELECT position,execution FROM _pts_migrate.applied')).rows, [
       { position: 1, execution: 'baseline' },
     ])
+    assert.deepEqual(run(['apply', ...args], { url: existing }).applied, [second])
+    assert.deepEqual((await api.apply(input)).applied, [])
+    assert.deepEqual((await client.query('TABLE account')).rows, [{ id: 43 }])
+    assert.equal((await api.status(input)).status, 'complete')
+    assert.equal(run(['adopt', ...args], { url: existing, status: 1 }).code, 'ADOPTION_CONFLICT')
+    const again = join(root, 'requalified.json')
+    const followup = run(['qualify', '--app', appFile, '--out', again, '--base', 'HEAD', ...here])
+    assert.deepEqual(followup.bases, [2])
+    assert.equal(
+      run(['status', again, '--sha256', followup.digest, '--target', target], { url: existing }).status,
+      'complete'
+    )
   } finally {
     await client.end()
   }

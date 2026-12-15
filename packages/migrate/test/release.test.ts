@@ -12,6 +12,7 @@ import { inspectTarget } from '../src/ledger.js'
 import { withPreview } from '../src/preview.js'
 import {
   activate,
+  adopt,
   apply,
   describeRelease,
   qualify,
@@ -118,6 +119,36 @@ test('only an identical requalification can resume an interrupted release across
       }
     })
   }
+})
+
+test('an index claim after adoption prevents re-adoption and premature activation', async (t) => {
+  const { root, write, commit } = await fixture(t)
+  const first = 'CREATE TABLE orders (id int PRIMARY KEY, issued int)'
+  await write('db/migrations/000001_schema.sql', first)
+  await write('db/migrations/000002_index.sql', 'CREATE INDEX CONCURRENTLY orders_date ON orders(issued)')
+  await withPreview(root, async () => {})
+  commit('schema and pending index')
+  const artifact = await qualify(root, { application: hash('app') })
+  const path = join(root, 'archive.json')
+  await writeArtifact(path, artifact)
+  const cluster = await startCluster()
+  t.after(() => cluster.close())
+  const { url } = await cluster.database()
+  await withClient(url, (client) => client.query(first))
+  const input = { url, target: (await inspectTarget(url)).key, artifact }
+  assert.equal((await adopt(input)).status, 'pending')
+  interrupt(input, path, 'ConcurrentIndex.observed.claim.claimed')
+  assert.equal((await status(input)).attempt, 2)
+  await assert.rejects(adopt(input), failure('ADOPTION_CONFLICT'))
+  await assert.rejects(
+    activate(input, 1, {
+      serving: async () => assert.fail('queried the router before the final boundary'),
+      activateIfSelected: async () => assert.fail('activated a pending release'),
+    }),
+    failure('PENDING')
+  )
+  assert.deepEqual((await apply(input)).applied, ['000002_index.sql'])
+  assert.equal((await status(input)).status, 'complete')
 })
 
 test('freeze committed bytes, serialize concurrent index builds, reconcile killed runners and fail closed on drift', async (t) => {

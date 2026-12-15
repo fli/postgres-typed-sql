@@ -1,7 +1,9 @@
+import type { Node } from 'libpg-query'
+import type { Client } from 'pg'
 import { stamp } from './catalog.js'
-import { dumpBody, withClient, type Scratch } from './database.js'
+import { dumpBody, withClient } from './database.js'
 import { flow } from './flow.js'
-import { classify, draft, parsed } from './history.js'
+import { classify, draft, parsed, statements, through } from './history.js'
 import { MigrationError, requireThat } from './io.js'
 import {
   bindProject,
@@ -17,6 +19,27 @@ import {
 import { verifyProbes } from './probes.js'
 import { checkReadOnly, checksAt, verifyConsumers, type VerifiedPlan } from './runner.js'
 
+// A direct data change can affect an existing installation even if it
+// affected zero rows during clean replay.
+function writesRows(node: Node): boolean {
+  if ('CreateTableAsStmt' in node && node.CreateTableAsStmt.query) return writesRows(node.CreateTableAsStmt.query)
+  if ('SelectStmt' in node) {
+    for (const item of node.SelectStmt.withClause?.ctes ?? []) {
+      if ('CommonTableExpr' in item && item.CommonTableExpr.ctequery && writesRows(item.CommonTableExpr.ctequery))
+        return true
+    }
+    return false
+  }
+  return (
+    'InsertStmt' in node ||
+    'UpdateStmt' in node ||
+    'DeleteStmt' in node ||
+    'MergeStmt' in node ||
+    'CopyStmt' in node ||
+    'TruncateStmt' in node
+  )
+}
+
 // Import a plain, schema-only PostgreSQL dump as an editable *first* migration.
 // Use the parser's byte offsets so that SETs in function bodies stay intact.
 export async function baseline(root: string, dump: string) {
@@ -26,14 +49,8 @@ export async function baseline(root: string, dump: string) {
   const parts: string[] = []
   let start = 0
   for (const { node, offset, length } of await parsed({ file, sql })) {
-    if (
-      'InsertStmt' in node ||
-      'UpdateStmt' in node ||
-      'DeleteStmt' in node ||
-      'MergeStmt' in node ||
-      'CopyStmt' in node
-    )
-      throw new MigrationError('DUMP_FORMAT', 'Use a schema-only dump. Add required reference rows deliberately.')
+    if (writesRows(node))
+      throw new MigrationError('DUMP_FORMAT', 'Use a schema-only dump. Reconcile required rows in the next migration.')
     if (!('VariableSetStmt' in node || 'SelectStmt' in node)) continue
     const end = offset + length
     requireThat(length > 0 && bytes[end] === 59, 'DUMP_FORMAT', 'Unexpected session command in the dump.')
@@ -62,28 +79,33 @@ export async function baseline(root: string, dump: string) {
   return draft(root, 'baseline', body)
 }
 
-// A function, writable CTE or CREATE TABLE AS can seed a table without
-// a top-level INSERT. Inspect actual replay contents, including partitions.
-// Keep this out of previews and multi-step qualifications.
-export async function emptyBaseline(database: Scratch) {
-  return withClient(database.url, async (client) => {
-    const { rows } = await client.query<{ name: string }>(`
-      SELECT format('%I.%I',n.nspname,c.relname) AS name
-      FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-      WHERE c.relkind='r' AND n.nspname !~ '^pg_'
-        AND n.nspname NOT IN ('_pts_migrate','information_schema')
-      ORDER BY 1`)
-    for (let i = 0; i < rows.length; i += 64) {
-      const tests = rows.slice(i, i + 64).map(({ name }) => 'EXISTS(SELECT FROM ONLY ' + name + ')')
-      const result = await client.query('SELECT ' + tests.join(' OR ') + ' AS populated')
-      if (result.rows[0].populated) return false
-    }
-    return true
-  })
+// A function, a deferred trigger or CREATE TABLE AS can leave data even
+// without an INSERT in the migration text. Observe the first clean commit
+// before a later migration can add or remove it. Never scan the live rows.
+export async function emptyBaseline(client: Client) {
+  const { rows } = await client.query<{ test: string }>(`
+    SELECT CASE c.relkind
+      WHEN 'S' THEN format('(SELECT is_called OR last_value <> %L::bigint FROM %I.%I)',
+                          s.seqstart,n.nspname,c.relname)
+      WHEN 'm' THEN 'true'
+      ELSE format('EXISTS (SELECT FROM ONLY %I.%I)',n.nspname,c.relname)
+    END AS test
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+    LEFT JOIN pg_catalog.pg_sequence s ON s.seqrelid=c.oid
+    WHERE (c.relkind IN ('r','S') OR (c.relkind='m' AND c.relispopulated))
+      AND n.nspname !~ '^pg_' AND n.nspname NOT IN ('_pts_migrate','information_schema')
+    UNION ALL SELECT 'EXISTS (SELECT FROM pg_catalog.pg_largeobject_metadata)'`)
+  for (let i = 0; i < rows.length; i += 64) {
+    const tests = rows.slice(i, i + 64).map(({ test }) => test)
+    const result = await client.query('SELECT ' + tests.join(' OR ') + ' AS populated')
+    if (result.rows[0].populated) return false
+  }
+  return true
 }
 
-// A dedicated first release gives us the exact checks, probes and catalog for
-// the boundary being adopted. Never infer those from a later application.
+// Only step one may be recorded without running its SQL. Never run the
+// final application's queries against an earlier schema or certify the suffix.
 export async function adoptBaseline(url: string, target: string, plan: VerifiedPlan) {
   const state = flow('Adoption', 'selected', {
     selected: { lock: 'waiting', reject: 'held' },
@@ -100,19 +122,17 @@ export async function adoptBaseline(url: string, target: string, plan: VerifiedP
     const step = plan.history.steps[0]
     const boundary = plan.proof.boundaries[0]
     requireThat(
-      step?.execution.kind === 'transaction' &&
-        plan.history.steps.length === 1 &&
-        boundary &&
-        boundary.catalog !== plan.proof.initial,
+      step?.execution.kind === 'transaction' && boundary && boundary.catalog !== plan.proof.initial,
       'INVALID_BASELINE',
-      'Adopt a release with exactly one transactional migration that creates the application schema.'
+      'Adoption requires a transactional first migration that creates the application schema.'
+    )
+    requireThat(
+      plan.emptyBaseline && !(await statements(step)).some(writesRows),
+      'BASELINE_DATA',
+      'Adopt a schema-only first migration. Initialize or reconcile data in the next migration on both paths.'
     )
     const checks = checksAt(plan, 1)
-    requireThat(
-      plan.emptyBaseline || plan.checks.length,
-      'BASELINE_CHECKS',
-      'Include db/checks assertions for data required by the baseline.'
-    )
+    const remaining = plan.history.steps.slice(1).map((s) => s.file)
     state.go('lock')
     const receipt = await withClient(url, async (client) => {
       await lock(client)
@@ -123,9 +143,13 @@ export async function adoptBaseline(url: string, target: string, plan: VerifiedP
         const before = await prefix(client, plan.history)
         requireThat(
           !before.initialized ||
-            (before.baseline && before.lastRelease === plan.digest && (await projectBinding(client, plan.scope))),
+            (before.baseline &&
+              before.count === 1 &&
+              !before.attempt &&
+              before.lastRelease === plan.digest &&
+              (await projectBinding(client, plan.scope))),
           'ADOPTION_CONFLICT',
-          'This database already has a different migration origin.'
+          'Adoption requires an uninitialized target or an exact retry at the original boundary.'
         )
         await verifyConsumers(plan, before.count)
         const observed = await stamp(client, undefined, plan.externalSchemas)
@@ -134,7 +158,7 @@ export async function adoptBaseline(url: string, target: string, plan: VerifiedP
           'CATALOG_DRIFT',
           'The application catalog differs from the qualified baseline.'
         )
-        await verifyProbes(client, plan.queries)
+        if (!remaining.length) await verifyProbes(client, plan.queries)
         if (!before.initialized) {
           state.go('match')
           await createLedger(client)
@@ -147,7 +171,9 @@ export async function adoptBaseline(url: string, target: string, plan: VerifiedP
         return {
           target,
           release: plan.digest,
-          history: plan.history.digest,
+          history: through(plan.history, step).digest,
+          status: remaining.length ? ('pending' as const) : ('complete' as const),
+          remaining,
           catalog: observed,
           position: 1,
           created: !before.initialized,

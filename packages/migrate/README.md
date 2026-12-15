@@ -6,7 +6,7 @@ Install the matching pair in your project with pnpm or npm. Keep the compiler in
 
 ```sh
 pnpm add --save-exact postgres-typed-sql@0.1.0-beta.39
-pnpm add --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.4
+pnpm add --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.5
 pnpm exec pts-migrate --help
 ```
 
@@ -14,13 +14,13 @@ With npm, run
 
 ```sh
 npm install --save-exact postgres-typed-sql@0.1.0-beta.39
-npm install --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.4
+npm install --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.5
 npx pts-migrate --help
 ```
 
 The migration tool requires the exact compiler version above. A package manager's release age policy can select an older compiler and only warn about the mismatch. Keep both pins and review the lockfile and any workspace policy changes. The CLI checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. Applications using only the public compiler have no dependency on this package.
 
-Upgrading from beta.3? [Read the transition instructions](#upgrading-a-beta3-installation) before changing runners. Beta.4 replaces `enroll` with a separate baseline release and `adopt`.
+[Beta.4](https://github.com/fli/postgres-typed-sql/tree/60ac8dd640accf1cfc1dcc6a32abe6a69889ce54/packages/migrate) requires a separate single-step adoption release. Starting with beta.5, adoption requires a schema-only first step and supports a pending suffix in the same release. If upgrading from beta.3, [read the transition instructions](#upgrading-a-beta3-installation) before changing runners.
 
 ## Try it locally
 
@@ -165,7 +165,7 @@ The API accepts `qualify(root, { ref, application, base: [commitA, commitB], fro
 
 Qualification reads committed files from Git and verifies generated files against clean replay. Each base must be an exact, nonempty prefix of the candidate's ordered SQL, including data-only changes. A consumer must identify the same repository-relative project and schema scope and reproduce its original catalog evidence. Each distinct position gets one upgrade rehearsal, regardless of how many callers share it. Reordering or repeating inputs leaves the result unchanged.
 
-Use `db/upgrade/seed.sql` for representative, transactional test data. It runs only on disposable copies of the requested starting positions. Each rehearsal checks every applicable retained caller from its supported position onward, including older callers on a later populated start. Every committed boundary must match clean replay.
+Use `db/upgrade/seed.sql` for representative, transactional test data. It runs on disposable copies of the requested starting positions. With no explicit starts, a multi-step release with an empty first schema rehearses this fixture after step one. The rehearsal alone never authorizes an existing ledger. Each rehearsal checks every applicable retained caller from its supported position onward, including older callers on a later populated start. Every committed boundary must match clean replay.
 
 - The PostgreSQL protocol parses and describes each supplied program without executing it. We compare parameter and result types, result column names and type modifiers. Catalog checks catch inserts omitting a required value without a default, including positional `VALUES`, explicit `DEFAULT`, inserts in common table expressions, and `MERGE` insert branches. An enforced `CHECK (column IS NOT NULL) NOT VALID` already constrains new writes. A trigger that supplies a value can make the check conservative. An insert from an arbitrary `SELECT` with no destination list still needs a writer exercise.
 - Retained typed sources are compiled against changed schemas, including intermediate ones. A newly nullable result, loss of a proven row bound or a changed decoder can break a caller even when PostgreSQL can still prepare it.
@@ -297,35 +297,46 @@ pts-migrate baseline "$dump"
 
 `baseline` creates `db/migrations/000001_baseline.sql` only in an empty migration history. It removes the paired psql framing, scopes restore settings to the transaction and leaves the runner's deadlines in force. Review the SQL before executing it. A dump can contain executable code. Handle extensions, grants, ownership and any application-specific prerequisites explicitly. A former migration table in a managed schema is an ordinary table in this comparison. Its rows stay in place and play no role in adoption.
 
-Prefer a schema-only baseline. If both paths need data initialization, use a subsequent transactional migration that reconciles existing values, rejects conflicts and verifies the result. Run it after adoption or fresh installation. Use constraints for persistent relationships. A schema-only baseline needs no `db/checks` directory.
-
-If baseline replay itself populates application tables, adoption requires read-only `db/checks/*.sql` assertions. These run on the actual database. Verify the data the application needs, including any required rows that could be missing. The runner cannot infer which rows matter or whether an assertion covers them. Matching catalogs alone cannot establish that a historical data correction ran.
+Keep step one schema-only. Put required data in step two as ordinary transactional SQL. Reconcile meaningful existing values, reject conflicts and use constraints to enforce durable relationships. Both files, the resulting `db/schema.sql` and the current application can land together. You need no separate baseline commit or `db/checks` directory.
 
 ```sh
 pts-migrate refresh
 pts-migrate check
-# Review and commit the migration, db/schema.sql, checks and generated files.
-# Build the selected application from that commit.
+# Review and commit the SQL, schema and generated files together.
+# Build the application from that commit.
 pts-migrate qualify --at "$commit" --app "$application" --out "$release"
 ```
 
-Qualify this first commit separately, before adding other steps. Use the resulting archive and its independently trusted digest for both paths. Rehearse each on a disposable database before cutover. Supply `PTS_MIGRATE_URL` separately for each target.
+Use the trusted artifact and digest on both paths. Rehearse the actual conversion before cutover. Supply `PTS_MIGRATE_URL` and the previously provisioned target key separately for each environment.
+
+For an **existing** database, record the verified schema, then apply any remaining steps.
 
 ```sh
-# Existing installation with the reviewed structure and data.
-pts-migrate adopt "$release" --sha256 "$digest" --target "$existing_target"
+result=0
+pts-migrate adopt "$release" --sha256 "$digest" --target "$existing_target" || result=$?
+case "$result" in
+  0|2) pts-migrate apply "$release" --sha256 "$digest" --target "$existing_target" ;;
+  *) exit "$result" ;;
+esac
+```
 
-# Fresh installation on an empty database.
+For a **fresh** database, run the whole history.
+
+```sh
 pts-migrate apply "$release" --sha256 "$digest" --target "$fresh_target"
 ```
 
-`adopt(deployment)` requires exactly one transactional step that changes the catalog. Under the deployment lock it checks the selected target and server version. In one repeatable-read transaction it compares the live application catalog and query descriptions with the qualified result, records the first step as `baseline` and runs the read-only checks. Failure rolls the ledger back. The baseline SQL never runs against existing rows. If the acknowledgement is lost, retry with the identical target and release. The runner verifies any committed adoption again and returns `created: false` for that case. Another origin or a different release is refused. A fresh `apply` executes the SQL and records a normal transaction.
+`adopt` records only the first transactional step and its catalog boundary. It never runs the baseline SQL against customer data. The release must change the catalog at step one. On clean replay, PostgreSQL checks for rows in application tables, including partition leaves, populated materialized views, changed sequences and large objects immediately after the first commit. The runner also rejects direct data changes, including an update that matched no rows. If step one fails this test, adoption returns `BASELINE_DATA` even with passing assertions. Ordinary `apply` still supports seeded SQL. For an existing native ledger keep the original files and use `apply`.
 
-Use ordinary numbered SQL after this point. For both paths, check `status` and follow the usual rollout process. Adoption does not switch traffic.
+These checks cannot infer the intent of arbitrary procedural code or prove an old correction ran. Keep data work out of the baseline. Explicitly verify installation-specific grants and other prerequisites outside the catalog comparison. Put one-time verification in the conversion transaction. Use `db/checks` only for ongoing read-only requirements of a deployed application.
+
+Under the database lock, adoption verifies the target, exact PostgreSQL version and first catalog. Its repeatable-read transaction records position one and runs checks due there. Failure rolls back that record. If the reply is lost, retry with the identical artifact while still at that boundary. A retry returns `created: false`. A different origin, advanced ledger or pending operation prevents re-adoption.
+
+If more steps are pending, the receipt lists `remaining`, returns `status: 'pending'` and the CLI exits with 2. Use `apply` with that same archive. Current application queries and checks run at the final boundary. Require a complete status before switching traffic.
 
 ### Upgrading a beta.3 installation
 
-Finish any previous enrollment and pending deployment with its original beta.3 archive and runner. Preserve the original native SQL files, ledger and receipt. Do not adopt again. This release removes the `legacy` and `enroll` commands, historical inventory adapters and `enrollment` qualification option. It still checks recorded beta.3 enrollment evidence.
+Finish any previous enrollment and pending deployment with its original beta.3 archive and runner. Preserve the original native SQL files, ledger and receipt. Do not adopt again. Beta.4 removed the `legacy` and `enroll` commands, historical inventory adapters and `enrollment` qualification option. It still checks recorded beta.3 enrollment evidence.
 
 For the first upgrade, include the full beta.3 archive that wrote the last applied migration, or a compact record derived from it, in `from`. Also include all supported consumers. The new runner can read a beta.3 release as evidence. To deploy, qualify a new release with the new runner. Use `apply` even for an application-only release to bind the project and schema scope once. `status` leaves that binding untouched. Subsequent deployments can use a committed base independently of the old writer.
 

@@ -65,7 +65,7 @@ export async function verifyConsumers(plan: VerifiedPlan, position: number) {
 type Checkpoint = (client: Client, step: Step) => Promise<void>
 type Mode =
   | { kind: 'preview'; checkpoint?: Checkpoint }
-  | { kind: 'qualify'; externalSchemas?: readonly string[] }
+  | { kind: 'qualify'; checkpoint?: Checkpoint; externalSchemas?: readonly string[] }
   | { kind: 'status' | 'apply'; plan: VerifiedPlan; target: string }
 
 export async function checkReadOnly(client: Client, checks: readonly Source[]) {
@@ -369,7 +369,7 @@ async function run(client: Client, history: History, mode: Mode) {
       }
       state.go('committed')
       boundaries.push(boundary)
-      if (mode.kind === 'preview') await mode.checkpoint?.(client, step)
+      if ('checkpoint' in mode) await mode.checkpoint?.(client, step)
       applied.push(step.file)
       active = undefined
     }
@@ -425,7 +425,7 @@ export async function replay(
   externalSchemas?: readonly string[]
 ) {
   return withClient(database.url, (client) =>
-    run(client, history, mode === 'qualify' ? { kind: mode, externalSchemas } : { kind: mode, checkpoint })
+    run(client, history, mode === 'qualify' ? { kind: mode, checkpoint, externalSchemas } : { kind: mode, checkpoint })
   )
 }
 
