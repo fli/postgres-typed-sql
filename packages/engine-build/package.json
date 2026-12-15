@@ -1,0 +1,19 @@
+{
+  "name": "@postgres-typed-sql/engine-build",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "engine:prepare": "sh scripts/prepare-engine.sh",
+    "build": "sh scripts/build-engine.sh",
+    "verify": "sh scripts/prepare-engine.sh --verify-built",
+    "clean": "rm -rf dist-test",
+    "test:build": "tsrs -p tsconfig.json",
+    "typecheck": "tsrs -p tsconfig.json --noEmit",
+    "test": "node --test dist-test/test/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "24.0.14",
+    "tsrs": "7.1.0-rc.4"
+  }
+}

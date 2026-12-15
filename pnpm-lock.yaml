@@ -11,6 +11,55 @@ importers:
       '@eslint/js':
         specifier: 9.31.0
         version: 9.31.0
+      eslint:
+        specifier: 9.31.0
+        version: 9.31.0
+      prettier:
+        specifier: 3.6.2
+        version: 3.6.2
+      typescript:
+        specifier: 5.8.3
+        version: 5.8.3
+      typescript-eslint:
+        specifier: 8.37.0
+        version: 8.37.0(eslint@9.31.0)(typescript@5.8.3)
+
+  packages/engine-build:
+    devDependencies:
+      '@types/node':
+        specifier: 24.0.14
+        version: 24.0.14
+      tsrs:
+        specifier: 7.1.0-rc.4
+        version: 7.1.0-rc.4
+
+  packages/migrate:
+    dependencies:
+      '@types/pg':
+        specifier: 8.23.1
+        version: 8.23.1
+      libpg-query:
+        specifier: 18.3.0
+        version: 18.3.0
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@types/node':
+        specifier: 24.0.14
+        version: 24.0.14
+      postgres-typed-sql:
+        specifier: workspace:*
+        version: link:../postgres-typed-sql
+      tsrs:
+        specifier: 7.1.0-rc.4
+        version: 7.1.0-rc.4
+
+  packages/postgres-typed-sql:
+    devDependencies:
+      '@postgres-typed-sql/engine-build':
+        specifier: workspace:*
+        version: link:../engine-build
       '@types/node':
         specifier: 24.0.14
         version: 24.0.14
@@ -20,24 +69,15 @@ importers:
       esbuild:
         specifier: 0.25.12
         version: 0.25.12
-      eslint:
-        specifier: 9.31.0
-        version: 9.31.0
       pg:
         specifier: 8.23.1
         version: 8.23.1
-      prettier:
-        specifier: 3.6.2
-        version: 3.6.2
       tsrs:
         specifier: 7.1.0-rc.4
         version: 7.1.0-rc.4
       typescript:
         specifier: 5.8.3
         version: 5.8.3
-      typescript-eslint:
-        specifier: 8.37.0
-        version: 8.37.0(eslint@9.31.0)(typescript@5.8.3)
 
 packages:
 
@@ -266,6 +306,9 @@ packages:
   '@nodelib/fs.walk@1.2.8':
     resolution: {integrity: sha512-oGB+UxlgWcgQkgwo8GcEGwemoTFt3FIO9ababBmaGwXIoBKZ+GTy0pP185beGg7Llih/NSHSV2XAs1lnznocSg==}
     engines: {node: '>= 8'}
+
+  '@pgsql/types@18.0.0':
+    resolution: {integrity: sha512-jtAY4JU7jdVYZ/Vv3zlZqVP+FRWZokyCLKPPCnAApiaJAElpyyiMC3HRiquBu29kSrVs+rkqZD50SUIb/zyEGw==}
 
   '@tsrs/darwin-arm64@7.1.0-rc.4':
     resolution: {integrity: sha512-lURTnUpShqa6uD23hEal3+IrQDLQ9D/0x2VI0k1lMremoIeDlN1Blu2KANz3uuHeanRgvtBMgwge5xHZz38nJA==}
@@ -608,6 +651,9 @@ packages:
   levn@0.4.1:
     resolution: {integrity: sha512-+bT2uH4E5LGE7h/n3evcS/sQlJXCpIp6ym8OWJ5eV6+67Dsql/LaaT7qJBAt2rzfoa/5QBGBhxDix1dMt2kQKQ==}
     engines: {node: '>= 0.8.0'}
+
+  libpg-query@18.3.0:
+    resolution: {integrity: sha512-JHoTTsuDC85VBQj74iUo61+k74dNU/ef/s3nTPnld7wX+jPUq8oNrAPi1g+CNtj0TK8YoRTQn9ROPGN4/RGVsQ==}
 
   locate-path@6.0.0:
     resolution: {integrity: sha512-iPZK6eYjbxRu3uB4/WZ3EsEIMJFMqAoopl3R+zuq0UjcAm/MO6KCweDgPfP3elTztoKP3KtnVHxTn2NHBSDVUw==}
@@ -972,6 +1018,8 @@ snapshots:
     dependencies:
       '@nodelib/fs.scandir': 2.1.5
       fastq: 1.20.1
+
+  '@pgsql/types@18.0.0': {}
 
   '@tsrs/darwin-arm64@7.1.0-rc.4':
     optional: true
@@ -1354,6 +1402,10 @@ snapshots:
     dependencies:
       prelude-ls: 1.2.1
       type-check: 0.4.0
+
+  libpg-query@18.3.0:
+    dependencies:
+      '@pgsql/types': 18.0.0
 
   locate-path@6.0.0:
     dependencies:

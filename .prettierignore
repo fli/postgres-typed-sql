@@ -1,7 +1,8 @@
-artifacts/
-dist/
-dist-test/
-node_modules/
+**/artifacts/
+**/dist/
+**/dist-test/
+**/node_modules/
 pnpm-lock.yaml
-source/
-native/reader/target/
+**/source/
+**/native/reader/target/
+packages/postgres-typed-sql/SECURITY.md

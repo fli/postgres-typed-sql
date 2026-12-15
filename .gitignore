@@ -3,6 +3,8 @@ dist-test/
 node_modules/
 artifacts/
 source/
-test/fixtures/**/*.typed-sql.ts
-test/fixtures/postgres-typed-sql.types.ts
-
+packages/postgres-typed-sql/test/fixtures/**/*.typed-sql.ts
+packages/postgres-typed-sql/test/fixtures/postgres-typed-sql.types.ts
+packages/postgres-typed-sql/LICENSE
+packages/postgres-typed-sql/NOTICE
+packages/postgres-typed-sql/SECURITY.md

@@ -1,147 +1,37 @@
 {
-  "name": "postgres-typed-sql",
-  "version": "0.1.0-beta.38",
-  "description": "PostgreSQL-native typed SQL generation for TypeScript",
+  "name": "postgres-typed-sql-workspace",
+  "private": true,
   "type": "module",
-  "license": "MIT",
-  "author": "Francis Li",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/fli/postgres-typed-sql.git"
-  },
-  "bugs": {
-    "url": "https://github.com/fli/postgres-typed-sql/issues"
-  },
-  "homepage": "https://github.com/fli/postgres-typed-sql#readme",
-  "keywords": [
-    "postgres",
-    "postgresql",
-    "sql",
-    "typescript",
-    "codegen",
-    "pglite"
-  ],
-  "engines": {
-    "node": ">=20.19"
-  },
   "packageManager": "pnpm@10.13.1",
-  "bin": {
-    "postgres-typed-sql": "./dist/cli.js"
+  "engines": {
+    "node": ">=22.15"
   },
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "default": "./dist/index.js"
-    },
-    "./runtime": {
-      "types": "./dist/runtime.d.ts",
-      "import": "./dist/runtime.js",
-      "default": "./dist/runtime.js"
-    },
-    "./adapters/node-postgres": {
-      "types": "./dist/adapters/node-postgres.d.ts",
-      "import": "./dist/adapters/node-postgres.js",
-      "default": "./dist/adapters/node-postgres.js"
-    },
-    "./scalars": {
-      "types": "./dist/scalars.d.ts",
-      "import": "./dist/scalars.js",
-      "default": "./dist/scalars.js"
-    },
-    "./values": {
-      "types": "./dist/values.d.ts",
-      "import": "./dist/values.js",
-      "default": "./dist/values.js"
-    },
-    "./esbuild": {
-      "types": "./dist/esbuild.d.ts",
-      "import": "./dist/esbuild.js",
-      "default": "./dist/esbuild.js"
-    },
-    "./reader": {
-      "types": "./dist/reader.d.ts",
-      "import": "./dist/reader.js",
-      "default": "./dist/reader.js"
-    },
-    "./project": {
-      "types": "./dist/project.d.ts",
-      "import": "./dist/project.js",
-      "default": "./dist/project.js"
-    },
-    "./turbopack-loader": {
-      "types": "./dist/turbopack-loader.d.cts",
-      "require": "./dist/turbopack-loader.cjs",
-      "default": "./dist/turbopack-loader.cjs"
-    },
-    "./vite": {
-      "types": "./dist/vite.d.ts",
-      "import": "./dist/vite.js",
-      "default": "./dist/vite.js"
-    }
-  },
-  "files": [
-    "dist",
-    "LICENSE",
-    "NOTICE",
-    "README.md",
-    "SECURITY.md",
-    "native/build.mjs",
-    "native/reader/Cargo.toml",
-    "native/reader/Cargo.lock",
-    "native/reader/*.rs"
-  ],
   "scripts": {
-    "build": "pnpm run clean && tsrs -p tsconfig.build.json && node scripts/stage-engine.mjs",
-    "build:engine": "sh scripts/build-engine.sh",
-    "clean": "rm -rf dist",
-    "engine:prepare": "sh scripts/prepare-engine.sh",
+    "setup:worktree": "pnpm install --frozen-lockfile --ignore-scripts && pnpm engine:prepare",
+    "engine:prepare": "pnpm --filter @postgres-typed-sql/engine-build engine:prepare",
+    "build:engine": "pnpm --filter @postgres-typed-sql/engine-build build",
+    "build": "pnpm -r --filter postgres-typed-sql --filter postgres-typed-sql-migrate run build",
+    "migrate": "node packages/migrate/dist/cli.js",
+    "clean": "pnpm -r run clean",
+    "typecheck": "pnpm -r run typecheck",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "lint": "eslint .",
-    "pack:check": "sh scripts/pack-check.sh",
-    "test": "node --test --test-concurrency=2 --test-reporter=spec dist-test/test/*.test.js",
-    "test:build": "tsrs -p tsconfig.test.json && node scripts/stage-test-engine.mjs",
-    "test:all": "pnpm run scan:independence && pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm run build && pnpm run test:build && pnpm test && pnpm run pack:check && pnpm run pack:check:direct",
-    "scan:independence": "node scripts/check-independence.mjs",
-    "setup:worktree": "pnpm install --frozen-lockfile --ignore-scripts && pnpm run engine:prepare",
-    "typecheck": "tsrs -p tsconfig.json --noEmit",
-    "pack:check:direct": "node scripts/direct-import-pack-check.mjs"
+    "scan:independence": "node tools/workspace/check-independence.mjs",
+    "test:build": "pnpm -r run test:build",
+    "test": "pnpm -r run test",
+    "test:migrate": "pnpm scan:independence && pnpm lint && pnpm format:check && pnpm build && pnpm --filter postgres-typed-sql-migrate typecheck && pnpm --filter postgres-typed-sql-migrate test:build && pnpm --filter postgres-typed-sql-migrate test",
+    "test:all": "pnpm scan:independence && pnpm lint && pnpm format:check && pnpm build && pnpm typecheck && pnpm test:build && node tools/workspace/test-postgres.mjs",
+    "test:postgres": "pnpm test && pnpm pack:check && pnpm pack:check:direct && pnpm pack:check:migrate && node --test tools/release/*.test.mjs tools/workspace/*.test.mjs",
+    "pack:check": "pnpm --filter postgres-typed-sql pack:check",
+    "pack:check:direct": "pnpm --filter postgres-typed-sql pack:check:direct",
+    "pack:check:migrate": "sh tools/workspace/pack-migrate.sh"
   },
   "devDependencies": {
     "@eslint/js": "9.31.0",
-    "@types/node": "24.0.14",
-    "@types/pg": "8.23.1",
-    "esbuild": "0.25.12",
     "eslint": "9.31.0",
-    "pg": "8.23.1",
     "prettier": "3.6.2",
-    "tsrs": "7.1.0-rc.4",
     "typescript": "5.8.3",
     "typescript-eslint": "8.37.0"
-  },
-  "publishConfig": {
-    "access": "public"
-  },
-  "typescript": {
-    "contentMapper": {
-      "exec": [
-        "node",
-        "./dist/content-mapper.js"
-      ],
-      "dynamicConfig": true
-    }
-  },
-  "peerDependencies": {
-    "esbuild": ">=0.25.0",
-    "pg": ">=8.16.0 <9"
-  },
-  "peerDependenciesMeta": {
-    "esbuild": {
-      "optional": true
-    },
-    "pg": {
-      "optional": true
-    }
   }
 }
