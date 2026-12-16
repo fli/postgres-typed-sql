@@ -1,40 +1,33 @@
+import { requalify } from '../src/archive.js'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { chmod } from 'node:fs/promises'
-import { withRehearsal } from '../src/rehearsal.js'
+import { rehearse } from '../src/rehearsal.js'
 import { join } from 'node:path'
 import test from 'node:test'
 import { inspectCleanup, reconcileCleanup } from '../src/cleanup.js'
 import { startCluster, withClient } from '../src/database.js'
 import { hash } from '../src/io.js'
 import { inspectInstallation, inspectTarget } from '../src/ledger.js'
-import { withPreview } from '../src/preview.js'
-import {
-  activate,
-  adopt,
-  apply,
-  describeRelease,
-  qualify,
-  retain,
-  status,
-  writeArtifact,
-  type Deployment,
-} from '../src/release.js'
+import { refresh } from '../src/revision.js'
+import { activate, adopt, apply, qualify, retain, status, writeArtifact, type Deployment } from '../src/release.js'
 import { encode, open } from '../src/artifact.js'
-import { failure, fixture, isolated, priorRelease } from './fixtures.js'
+import { opened, startAt, failure, fixture, isolated, priorRelease } from './fixtures.js'
 
 function interrupt(input: Deployment, archive: string, edge: string) {
   const program = `
     import {channel} from 'node:diagnostics_channel'
-    import {apply,readArtifact} from '${new URL('../src/release.js', import.meta.url).href}'
-    const artifact=await readArtifact(process.env.ARCHIVE,process.env.DIGEST)
+    import {readFile} from 'node:fs/promises'
+    import {apply,openArchive} from '${new URL('../src/index.js', import.meta.url).href}'
+    const artifact=await openArchive(process.env.DIGEST,await readFile(process.env.ARCHIVE))
     channel('postgres-typed-sql.lifecycle').subscribe(({id})=>{
       if(id===process.env.EDGE)process.kill(process.pid,'SIGKILL')
     })
-    await apply({consumers: async()=>[], url:process.env.SCRATCH,target:process.env.TARGET,artifact})`
+    await apply({url:process.env.SCRATCH,key:process.env.TARGET,observe:async()=>({
+      selected:{generation:1,application:artifact.application,release:artifact.sha256},consumers:[]})},artifact)`
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', program], {
     encoding: 'utf8',
     timeout: 20000,
@@ -63,7 +56,7 @@ test('only an identical requalification can resume an interrupted release across
   await write('db/migrations/000002_search.sql', 'CREATE INDEX CONCURRENTLY item_search ON item(issued)')
   await write('db/migrations/000003_fill.sql', "CALL _pts_migrate.backfill_default('public','item','cost')")
   await write('db/migrations/000004_correct.sql', 'UPDATE item SET issued=issued+1')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('issue items')
   const artifact = await qualify(root, { application: hash('candidate') })
   const other = await qualify(root, { application: hash('different app') })
@@ -73,6 +66,7 @@ test('only an identical requalification can resume an interrupted release across
   t.after(() => cluster.close())
   const { data } = await open(artifact)
   const previous = encode({ ...data, version: 180000 })
+  const rechecked = await requalify({ root, release: await opened(previous) })
   for (const [edge, position] of [
     ['Target.executing.committed.verifying', 1],
     ['ConcurrentIndex.building.inspect.checking', 2],
@@ -96,7 +90,11 @@ test('only an identical requalification can resume an interrupted release across
     const before = await ledger()
     const conflict = position === 1 ? 'UNQUALIFIED_START' : 'ATTEMPT_CONFLICT'
     await assert.rejects(apply({ ...input, artifact: other }), failure(conflict))
-    if (data.version > 180000) await assert.rejects(apply({ ...input, artifact: previous }), failure('SERVER_VERSION'))
+    if (data.version > 180000) {
+      await assert.rejects(apply({ ...input, artifact: previous }), failure('SERVER_VERSION'))
+      await assert.rejects(apply(input), failure(conflict))
+    }
+    input.artifact = rechecked
     await assert.rejects(apply({ ...input, consumers: async () => [previous.sha256] }), failure('UNQUALIFIED_CONSUMER'))
     const pending = await status(input)
     assert.equal(pending.status, 'pending')
@@ -117,7 +115,18 @@ test('only an identical requalification can resume an interrupted release across
       assert.equal((await client.query('TABLE _pts_migrate.attempt')).rowCount, 0)
       if (data.version > 180000) {
         await client.query('UPDATE _pts_migrate.applied SET release=$1', [previous.sha256])
-        await assert.rejects(status(input), failure('UNQUALIFIED_START'))
+        const serving = { ...input, consumers: async () => [previous.sha256] }
+        assert.equal((await status(serving)).status, 'complete')
+        assert.deepEqual((await apply(serving)).applied, [])
+        let live = { generation: 1, release: previous.sha256, application: data.application }
+        const result = await activate(serving, 2, {
+          serving: async () => live,
+          activateIfSelected: async (requested) => {
+            live = requested
+          },
+        })
+        assert.deepEqual(result, { generation: 2, release: rechecked.sha256, application: data.application })
+        await assert.rejects(status({ ...input, artifact }), failure('UNQUALIFIED_START'))
       }
     })
   }
@@ -128,7 +137,7 @@ test('an index claim after adoption prevents re-adoption and premature activatio
   const first = 'CREATE TABLE orders (id int PRIMARY KEY, issued int)'
   await write('db/migrations/000001_schema.sql', first)
   await write('db/migrations/000002_index.sql', 'CREATE INDEX CONCURRENTLY orders_date ON orders(issued)')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('schema and pending index')
   const artifact = await qualify(root, { application: hash('app') })
   const path = join(root, 'archive.json')
@@ -160,17 +169,17 @@ test('freeze committed bytes, serialize concurrent index builds, reconcile kille
   const initial = 'CREATE TABLE tags(id integer); INSERT INTO tags VALUES(1);'
   const path = 'db/migrations/000001_tags.sql'
   await write(path, initial)
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('tags')
   const first = await qualify(root, { application: hash('first') })
   const index = 'CREATE UNIQUE INDEX CONCURRENTLY tags_id ON tags(id);'
   await write('db/migrations/000002_lookup.sql', index)
   await write('db/migrations/000003_update.sql', 'UPDATE tags SET id=id+1;')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   const revision = commit('unique index and data fix')
   await write(path, 'DROP TABLE tags;')
   const artifact = await qualify(root, { application: hash('second'), from: [first] })
-  const manifest = await describeRelease(artifact)
+  const manifest = await opened(artifact)
   assert.equal(manifest.source.commit, revision)
   assert.equal(manifest.position, 3)
   const archive = join(root, 'second.json')
@@ -253,7 +262,7 @@ test('a populated upgrade enforces actual SQL and ledger atomicity before advanc
   const db = await cluster.database()
   const target = (await inspectTarget(db.url)).key
   await write('db/migrations/000001_tags.sql', 'CREATE TABLE tags(id int,position integer);')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('base')
   const initial = await qualify(root, { application: hash('app') })
   await apply({ consumers: isolated, url: db.url, target, artifact: initial })
@@ -262,7 +271,7 @@ test('a populated upgrade enforces actual SQL and ledger atomicity before advanc
     'db/migrations/000002_required.sql',
     'CREATE TABLE side_effect(id int); ALTER TABLE tags ALTER position SET NOT NULL;'
   )
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('empty replay succeeds')
   const unqualified = await qualify(root, { application: hash('new') })
   await assert.rejects(
@@ -278,11 +287,12 @@ test('a populated upgrade enforces actual SQL and ledger atomicity before advanc
       [{ relation: null, last: 1 }]
     )
   })
+  const upgrade = await opened(release)
   await assert.rejects(
-    withRehearsal(
+    rehearse(
+      upgrade,
       {
-        to: release,
-        from: initial,
+        from: startAt(upgrade, 1),
         populate: async ({ url }) => {
           await withClient(url, (c) => c.query('insert into tags values(1,null)'))
         },
@@ -302,7 +312,7 @@ test('committed batches survive a killed runner, write protection and cleanup sp
     ALTER TABLE tags ALTER position SET DEFAULT 0;
     ALTER TABLE tags ADD CONSTRAINT required CHECK(position IS NOT NULL) NOT VALID;`
   await write('db/migrations/000001_guard.sql', schema)
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('guard')
   const prior = await qualify(root, { application: hash('guard') })
   const targets: Deployment[] = []
@@ -333,11 +343,8 @@ test('committed batches survive a killed runner, write protection and cleanup sp
     'ALTER TABLE tags VALIDATE CONSTRAINT required; ALTER TABLE tags ALTER position SET NOT NULL;'
   )
   const file = await write('query.typed.sql', 'SELECT position FROM tags WHERE id=:id')
-  await withPreview(root, async (s) => {
-    assert.match(
-      s.compilation?.prepared?.declarations(file, 'SELECT position FROM tags WHERE id=:id') ?? '',
-      /position: number\n/u
-    )
+  await refresh({ root }, async (s) => {
+    assert.match(s.sql?.declarations(file, 'SELECT position FROM tags WHERE id=:id') ?? '', /position: number\n/u)
   })
   commit('backfill and enforce')
   const release = await qualify(root, { application: hash('strict'), from: [prior] })
@@ -374,7 +381,7 @@ test('same SQL can advance without writer lineage while unverified callers and s
   const cluster = await startCluster()
   t.after(() => cluster.close())
   await write('db/migrations/000001_base.sql', 'CREATE TABLE tags(id integer);')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('schema')
   const initial = await qualify(root, { application: hash('one') })
   const other = await qualify(root, { application: hash('different') })
@@ -406,7 +413,7 @@ test('same SQL can advance without writer lineage while unverified callers and s
   assert.deepEqual((await apply({ consumers: isolated, url, target, artifact: css })).applied, [])
   assert.equal((await status({ consumers: isolated, url, target, artifact: css })).status, 'complete')
   await write('db/migrations/000002_tags.sql', 'ALTER TABLE tags ADD colour text;')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('new column')
   const unsupported = await qualify(root, { application: hash('two'), from: [other] })
   const current = { url, target, artifact: unsupported, consumers: async () => [css.sha256] }
@@ -451,13 +458,13 @@ test('a lost COMMIT response is reconciled after both a rollback and a successfu
     CREATE CONSTRAINT TRIGGER disconnect_on_commit AFTER UPDATE ON work
       DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION disconnect_fixture();`
   )
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('fault fixture')
   const first = await qualify(root, { application: hash('prior') })
   await apply({ consumers: isolated, url, target, artifact: first })
   await withClient(url, (c) => c.query('INSERT INTO work VALUES (8)'))
   await write('db/migrations/000002_update.sql', 'UPDATE work SET id=id+1;')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('batch')
   const artifact = await qualify(root, { application: hash('new'), from: [first] })
   const input = { consumers: isolated, url, target, artifact }
@@ -473,7 +480,11 @@ test('a lost COMMIT response is reconciled after both a rollback and a successfu
   await writeArtifact(archive, artifact)
   await withClient(url, async (gate) => {
     await gate.query('SELECT pg_advisory_lock(288021)')
-    const inventory = await write('inventory', "#!/bin/sh\necho '[]'\n")
+    const observed = JSON.stringify({
+      selected: { generation: 1, release: artifact.sha256, application: hash('new') },
+      consumers: [],
+    })
+    const inventory = await write('inventory', "#!/bin/sh\necho '" + observed + "'\n")
     await chmod(inventory, 0o700)
     const child = spawn(
       process.execPath,
@@ -486,7 +497,7 @@ test('a lost COMMIT response is reconciled after both a rollback and a successfu
         '--sha256',
         artifact.sha256,
       ],
-      { env: { ...process.env, PTS_MIGRATE_URL: url, PTS_MIGRATE_CONSUMERS: inventory }, timeout: 20000 }
+      { env: { ...process.env, PTS_MIGRATE_URL: url, PTS_MIGRATE_ROLLOUT: inventory }, timeout: 20000 }
     )
     const closed = once(child, 'close')
     let log = ''
@@ -523,7 +534,7 @@ test('live data checks see each pending write and can still roll back its comple
   const { url } = await cluster.database()
   const target = (await inspectTarget(url)).key
   await write('db/migrations/000001_tags.sql', 'CREATE TABLE tags(price integer);')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('worker requires the price cap')
   const installed = await qualify(root, { application: hash('prior') })
   const prior = priorRelease(installed, [
@@ -539,7 +550,7 @@ test('live data checks see each pending write and can still roll back its comple
     `UPDATE tags SET price=price-1;
     DO $$ BEGIN IF EXISTS(SELECT FROM tags WHERE price=5) THEN RAISE EXCEPTION 'unexpected price'; END IF; END $$`
   )
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('two steps and a new assertion')
   const artifact = await qualify(root, { application: hash('next'), from: [prior] })
   const input = { consumers: isolated, url, target, artifact }

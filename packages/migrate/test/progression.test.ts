@@ -1,14 +1,16 @@
+import { readFile } from 'node:fs/promises'
+import { openArchive } from '../src/archive.js'
 import assert from 'node:assert/strict'
 import { channel } from 'node:diagnostics_channel'
 import { join } from 'node:path'
 import test from 'node:test'
 import { startCluster, withClient, type Scratch } from '../src/database.js'
 import { hash } from '../src/io.js'
-import { withRehearsal } from '../src/rehearsal.js'
+import { rehearse } from '../src/rehearsal.js'
 import { inspectTarget } from '../src/ledger.js'
-import { withPreview } from '../src/preview.js'
-import { apply, describeRelease, qualify, readArtifact, retain, status, writeArtifact } from '../src/release.js'
-import { failure, fixture, isolated, priorRelease } from './fixtures.js'
+import { refresh } from '../src/revision.js'
+import { apply, qualify, retain, status, writeArtifact } from '../src/release.js'
+import { opened, startAt, failure, fixture, isolated, priorRelease } from './fixtures.js'
 
 test('independent committed bases support restored backups, data-only steps and a returning worker', async (t) => {
   const { root, write, commit, git } = await fixture(t)
@@ -19,7 +21,7 @@ test('independent committed bases support restored backups, data-only steps and 
   const current = await deploy(db)
   const original = 'CREATE TABLE balance(units int);INSERT INTO balance VALUES(1);'
   await write('db/migrations/000001_balance.sql', original)
-  await withPreview(root, async () => {})
+  await refresh({ root })
   const first = commit('original database')
   const initial = await qualify(root, { application: hash('initial') })
   await apply({ ...current, artifact: initial })
@@ -44,10 +46,13 @@ test('independent committed bases support restored backups, data-only steps and 
   const selected = await qualify(root, { application, base: [second, first, second] }).finally(() =>
     lifecycle.unsubscribe(count)
   )
-  const evidence = await describeRelease(selected)
+  const evidence = await opened(selected)
   assert.equal(commits, evidence.position * 2)
-  assert.deepEqual(evidence.bases, [1, 2])
-  assert.deepEqual(evidence.starts, [])
+  assert.deepEqual(
+    evidence.starts.filter((s) => s.commits.length).map((s) => s.position),
+    [1, 2]
+  )
+  assert.deepEqual(evidence.consumers, [])
   assert.equal((await qualify(root, { application, base: [first, second] })).sha256, selected.sha256)
   // The base moves while PostgreSQL is replaying the candidate. The
   // resulting release must still identify the input observed at selection.
@@ -60,7 +65,10 @@ test('independent committed bases support restored backups, data-only steps and 
   events.subscribe(advance)
   const unsupported = await qualify(root, { application, base: 'deployed' }).finally(() => events.unsubscribe(advance))
   assert.equal(git('rev-parse', 'deployed'), first)
-  assert.deepEqual((await describeRelease(unsupported)).bases, [2])
+  assert.deepEqual(
+    (await opened(unsupported)).starts.filter((s) => s.commits.length).map((s) => s.position),
+    [2]
+  )
   await assert.rejects(apply({ ...backup, artifact: unsupported }), failure('UNQUALIFIED_START'))
   await assert.rejects(apply({ ...current, artifact: initial }), failure('DIVERGENT_HISTORY'))
   const read = (url: string) => withClient(url, async (c) => (await c.query('TABLE balance')).rows)
@@ -88,7 +96,7 @@ test('independent committed bases support restored backups, data-only steps and 
 test('a compact record preserves each caller at later populated starts without retaining old migration bodies', async (t) => {
   const { root, write, commit } = await fixture(t)
   await write('db/migrations/000001_tags.sql', 'CREATE TABLE tags(id integer); -- archived migration body')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('first caller')
   const first = priorRelease(await qualify(root, { application: hash('first') }), [
     { file: 'retired.sql', sql: 'SELECT NOT EXISTS(SELECT FROM tags WHERE id<0)' },
@@ -101,22 +109,23 @@ test('a compact record preserves each caller at later populated starts without r
   saved.sha256 = hash('other')
   const digest = await pending
   assert.equal(digest, record.sha256)
-  const loaded = await readArtifact(path, digest)
-  await assert.rejects(readArtifact(path, first.sha256), failure('ARTIFACT_DIGEST'))
+  const loaded = await openArchive(digest, await readFile(path))
+  await assert.rejects(openArchive(first.sha256, await readFile(path)), failure('ARTIFACT_DIGEST'))
   await assert.rejects(
     apply({ consumers: isolated, target: 'unused', url: 'unused', artifact: loaded }),
     failure('ARTIFACT_VERSION')
   )
   await write('db/migrations/000002_other.sql', 'CREATE TABLE marker(id int);')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   const second = commit('second database position')
   const application = hash('next')
   const full = await qualify(root, { application, base: second, from: [first] })
   const populate = async ({ url }: { url: string }) => {
     await withClient(url, (c) => c.query('INSERT INTO tags VALUES(-1)'))
   }
+  const plan = await opened(full)
   await assert.rejects(
-    withRehearsal({ to: full, from: 2, populate }, async () => assert.fail('old check skipped')),
+    rehearse(plan, { from: startAt(plan, 2), populate }, async () => assert.fail('old check skipped')),
     failure('ASSERTION_FAILED')
   )
   const copy = { bytes: Buffer.from(loaded.bytes), sha256: loaded.sha256 }
@@ -125,7 +134,7 @@ test('a compact record preserves each caller at later populated starts without r
   assert.equal((await inProgress).sha256, full.sha256)
   const compact = await qualify(root, { application, base: second, from: [loaded, first] })
   assert.equal(full.sha256, compact.sha256)
-  assert.deepEqual((await describeRelease(compact)).starts, [
+  assert.deepEqual((await opened(compact)).consumers, [
     { position: 1, release: first.sha256, application: hash('first'), evidence: record.sha256 },
   ])
 })

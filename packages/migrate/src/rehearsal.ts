@@ -1,4 +1,8 @@
-import { consumer, open, type Artifact } from './artifact.js'
+import { open } from './artifact.js'
+import { artifact, type Build, type Release, type Start } from './archive.js'
+import { exact } from './input.js'
+import { prepared } from './release.js'
+import type { SQL } from './revision.js'
 import { withCluster } from './database.js'
 import { flow } from './flow.js'
 import { history, through } from './history.js'
@@ -12,20 +16,22 @@ export interface RehearsalDatabase {
   readonly release: string
 }
 
-export interface Rehearsal {
-  readonly to: Artifact
-  /** A retained release, qualified database position or schema-only baseline.
-   * Omit for a clean installation. */
-  readonly from?: Artifact | number
-  /** Load representative data once. Close connections before returning. */
-  readonly populate?: (start: RehearsalDatabase) => Promise<void>
-  /** Each invocation receives its own writable clone of a committed position. */
-  readonly atBoundary?: (database: RehearsalDatabase) => Promise<void>
+export interface FinalDatabase extends RehearsalDatabase {
+  readonly queries: Release['queries']
+  readonly sql?: SQL
 }
 
-/** Reuse the release executor on a private cluster. No URL, SQL override,
- * production selector or application test code is stored in the release. */
-export async function withRehearsal<T>(input: Rehearsal, final: (database: RehearsalDatabase) => Promise<T>) {
+export type Rehearsal = {
+  readonly atBoundary?: (db: RehearsalDatabase) => Promise<void>
+  readonly url?: never
+  readonly target?: never
+} & (
+  | { readonly from?: never; readonly populate?: never }
+  | { readonly from: Start; readonly populate?: (db: RehearsalDatabase) => Promise<void> }
+)
+
+/** A clean install has no from key. Upgrade starts are owned by one verified build. */
+export async function rehearse<T>(to: Build | Release, input: Rehearsal, final: (db: FinalDatabase) => Promise<T>) {
   const state = flow('Rehearsal', 'selected', {
     selected: { start: 'preparing', fail: 'held' },
     preparing: { populated: 'ready', fail: 'held' },
@@ -36,33 +42,26 @@ export async function withRehearsal<T>(input: Rehearsal, final: (database: Rehea
     held: {},
   })
   try {
+    const raw = artifact(to, 'build', 'release')
+    exact(input, ['from', 'populate', 'atBoundary'], 'rehearsal')
+    const { from, populate, atBoundary } = input
     requireThat(
-      !('url' in input) && !('target' in input),
-      'REHEARSAL_TARGET',
-      'Rehearsal creates its own private PostgreSQL cluster.'
-    )
-    const { to, from, populate, atBoundary } = input
-    const [{ plan }, previous] = await Promise.all([
-      open(to),
-      typeof from === 'object' && from ? consumer(from) : undefined,
-    ])
-    const start = previous?.position ?? (typeof from === 'number' ? from : 0)
-    const qualified = previous
-      ? plan.starts.some(
-          (s) => s.release === previous.release && s.position === start && s.evidence === previous.digest
-        )
-      : from === undefined ||
-        (typeof from === 'number' && (plan.bases.includes(start) || (start === 1 && plan.emptyBaseline)))
-    requireThat(
-      qualified && Number.isSafeInteger(start) && start >= 0 && start <= plan.history.steps.length,
+      !Object.hasOwn(input, 'from') || (from && to.starts.includes(from)),
       'UNQUALIFIED_START',
-      'Use a retained release, a qualified base or the schema-only first position.'
+      'Select a start from this exact release. Omit from for a fresh installation.'
     )
     requireThat(
-      !populate || from !== undefined,
+      !Object.hasOwn(input, 'populate') || (from && typeof populate === 'function'),
       'UNQUALIFIED_START',
-      'Select a starting position before populating an upgrade.'
+      'Population requires a qualified starting point.'
     )
+    requireThat(
+      typeof final === 'function' && (atBoundary === undefined || typeof atBoundary === 'function'),
+      'ARGUMENT',
+      'Expected a rehearsal callback.'
+    )
+    const { plan } = await open(raw)
+    const start = from?.position ?? 0
     state.go('start')
     const result = await withCluster(async (cluster) => {
       const db = await cluster.database()
@@ -108,7 +107,7 @@ export async function withRehearsal<T>(input: Rehearsal, final: (database: Rehea
         }
       }
       state.go('verify')
-      return final(describe(end, db.url))
+      return final(Object.freeze({ ...describe(end, db.url), queries: to.queries, sql: prepared.get(raw) }))
     })
     state.go('done')
     return result

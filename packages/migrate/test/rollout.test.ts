@@ -7,23 +7,23 @@ import { startCluster, withClient } from '../src/database.js'
 import { hash } from '../src/io.js'
 import { inspectTarget } from '../src/ledger.js'
 import { probe, verifyProbes } from '../src/probes.js'
-import { withPreview } from '../src/preview.js'
-import { activate, apply, describeRelease, qualify, retain, type Serving, type Controller } from '../src/release.js'
-import { failure, fixture, isolated } from './fixtures.js'
+import { refresh } from '../src/revision.js'
+import { activate, apply, qualify, retain, type Serving, type Controller } from '../src/release.js'
+import { opened, failure, fixture, isolated } from './fixtures.js'
 
 test('observe the app actually served after a lost response, supersession and app-only rollback', async (t) => {
   const { root, write, commit } = await fixture(t)
   const old = Buffer.from('application version one')
   const next = Buffer.from('application version two')
   await write('db/migrations/000001_tags.sql', 'CREATE TABLE tags(id integer);')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('one')
   const previous = await qualify(root, {
     application: hash(old),
     programs: [{ file: 'worker', sql: 'SELECT id FROM tags WHERE id=$1' }],
   })
   await write('db/migrations/000002_add.sql', 'ALTER TABLE tags ADD position integer;')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('two')
   const artifact = await qualify(root, { application: hash(next), from: [previous] })
   const cluster = await startCluster()
@@ -108,7 +108,7 @@ test('observe the app actually served after a lost response, supersession and ap
 test('an intermediate break or untyped writer failure holds a release even when the final reader compiles', async (t) => {
   const { root, write, commit } = await fixture(t)
   await write('db/migrations/000001_tags.sql', 'CREATE TABLE tags(id integer);')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('one')
   const previous = async (sql: string) =>
     qualify(root, { application: hash('old'), programs: [{ file: 'handler', sql }] })
@@ -119,12 +119,12 @@ test('an intermediate break or untyped writer failure holds a release even when 
   const final = 'db/migrations/000003_final.sql'
   await write(expand, 'ALTER TABLE tags RENAME id TO tag_id;')
   await write(final, 'ALTER TABLE tags RENAME tag_id TO id;')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('temporarily incompatible')
   await assert.rejects(qualify(root, { application: hash('new'), from: [reader] }), failure('NATIVE_QUERY'))
   await write(expand, 'ALTER TABLE tags ADD position int;')
   await write(final, 'ALTER TABLE tags ALTER position SET NOT NULL;')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('required column')
   await assert.rejects(
     qualify(root, { application: hash('new'), from: [star, reader] }),
@@ -139,7 +139,7 @@ test('an intermediate break or untyped writer failure holds a release even when 
   )
   await assert.rejects(qualify(root, { application: hash('new'), from: [reader, writer] }), failure('MISSING_WRITE'))
   await write(final, 'ALTER TABLE tags ALTER position SET DEFAULT 0, ALTER position SET NOT NULL;')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('protect older writers')
   // Two active releases share one history. Count production commits in
   // the clean replay and the one populated upgrade, including its prefix.
@@ -154,9 +154,9 @@ test('an intermediate break or untyped writer failure holds a release even when 
   const release = await qualify(root, { application, from: [reader, writer, reader] }).finally(() =>
     events.unsubscribe(count)
   )
-  const description = await describeRelease(release)
+  const description = await opened(release)
   assert.equal(committed, description.position * 2)
-  assert.deepEqual(description.starts.map((s) => s.release).sort(), [reader.sha256, writer.sha256].sort())
+  assert.deepEqual(description.consumers.map((s) => s.release).sort(), [reader.sha256, writer.sha256].sort())
   const equivalent = await qualify(root, { application, from: [await retain(writer), await retain(reader), reader] })
   assert.equal(equivalent.sha256, release.sha256)
   const invalid = { ...reader, bytes: writer.bytes }
@@ -167,10 +167,9 @@ test('recompile retired typed consumers and preserve non-null guarantees through
   const { root, write, commit, git } = await fixture(t)
   await write('db/migrations/000001_tags.sql', 'CREATE TABLE tags(id integer primary key,colour text NOT NULL);')
   await write('colour.typed.sql', 'SELECT colour FROM tags WHERE id=:id')
-  const descriptor = await withPreview(
-    root,
-    async (selected) => selected.compilation?.analysis?.statements[0]?.descriptor
-  )
+  const current = await refresh({ root })
+  const { compile } = await import('../src/project.js')
+  const descriptor = (await compile(root, current.receipt.schema, false))?.analysis?.statements[0]?.descriptor
   assert.ok(descriptor)
   commit('required colour')
   const previous = await qualify(root, { application: hash('old') })
@@ -190,13 +189,13 @@ test('recompile retired typed consumers and preserve non-null guarantees through
   git('rm', '-q', 'colour.typed.sql')
   const migration = 'db/migrations/000002_adjust.sql'
   await write(migration, 'ALTER TABLE tags ALTER COLUMN colour DROP NOT NULL;')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('remove query and relax column')
   for (const retained of [compact, old]) {
     await assert.rejects(qualify(root, { application: hash('new'), from: [retained] }), failure('CHANGED_RESULT'))
   }
   await write(migration, 'ALTER TABLE tags ADD display_name text;')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('remove query safely')
   await qualify(root, { application: hash('new'), from: [previous] })
 })

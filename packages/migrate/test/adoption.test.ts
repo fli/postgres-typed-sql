@@ -10,10 +10,10 @@ import { startCluster, withClient } from '../src/database.js'
 import { readHistory } from '../src/history.js'
 import { hash } from '../src/io.js'
 import { createLedger, inspectTarget, inspectInstallation } from '../src/ledger.js'
-import { withPreview } from '../src/preview.js'
-import { withRehearsal } from '../src/rehearsal.js'
-import { activate, adopt, apply, describeRelease, qualify, retain, status } from '../src/release.js'
-import { failure, fixture, isolated } from './fixtures.js'
+import { refresh } from '../src/revision.js'
+import { rehearse } from '../src/rehearsal.js'
+import { activate, adopt, apply, qualify, retain, status } from '../src/release.js'
+import { opened, startAt, failure, fixture, isolated } from './fixtures.js'
 
 test('one verified baseline serves populated adoption and fresh installation without previous migration files', async (t) => {
   const { root, write, commit } = await fixture(t)
@@ -46,12 +46,12 @@ SET search_path = example;' $$;`
   assert.ok(draft.includes('café;\nSET search_path = example;'))
   assert.ok(!draft.includes('lock_timeout'))
   await assert.rejects(baseline(root, dump), failure('HISTORY_EXISTS'))
-  await withPreview(root, async () => {})
+  await refresh({ root })
   const base = commit('first reviewed release')
   const options = { application: hash('app'), externalSchemas: ['platform', 'jobs'] }
   const artifact = await qualify(root, options)
   const input = { consumers: isolated, url, target, artifact }
-  assert.deepEqual((await describeRelease(artifact)).externalSchemas, ['jobs', 'platform'])
+  assert.deepEqual((await opened(artifact)).externalSchemas, ['jobs', 'platform'])
   const untouched = async () =>
     assert.deepEqual(await sql("SELECT to_regnamespace('_pts_migrate') IS NULL AS empty"), [{ empty: true }])
   await assert.rejects(adopt({ ...input, target: 'other' }), failure('WRONG_TARGET'))
@@ -88,7 +88,7 @@ SET search_path = example;' $$;`
     assert.deepEqual((await c.query('SELECT * FROM account')).rows, [])
   })
   await write('db/migrations/000002_correct.sql', 'UPDATE account SET credit=credit+1;')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('a second step with exactly the same catalog')
   const next = await qualify(root, { ...options, base })
   const other = await cluster.database()
@@ -104,7 +104,7 @@ SET search_path = example;' $$;`
   assert.deepEqual((await apply({ ...input, artifact: next })).applied, ['000002_correct.sql'])
   assert.deepEqual(await sql('SELECT * FROM account'), [{ id: 42, credit: 5 }])
   const inherited = await qualify(root, { application: hash('inherited'), from: [artifact] })
-  assert.deepEqual((await describeRelease(inherited)).externalSchemas, ['jobs', 'platform'])
+  assert.deepEqual((await opened(inherited)).externalSchemas, ['jobs', 'platform'])
   await assert.rejects(
     qualify(root, { application: hash('bad'), from: [artifact], externalSchemas: [] }),
     failure('EXTERNAL_SCHEMA')
@@ -133,12 +133,15 @@ test('one real commit adopts only schema and runs reconciliation on both paths',
   await write('db/migrations/000001_schema.sql', schema)
   await write('db/migrations/000002_markets.sql', reconcile)
   await write('company.typed.sql', 'SELECT currency FROM company WHERE id=:id')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   const ref = commit('the real candidate contains both steps and the final typed query')
   const options = { application: hash('release') }
   const artifact = await qualify(root, options)
-  assert.equal((await describeRelease(artifact)).source.commit, ref)
-  assert.deepEqual((await describeRelease(artifact)).bases, [])
+  assert.equal((await opened(artifact)).source.commit, ref)
+  assert.deepEqual(
+    (await opened(artifact)).starts.flatMap((s) => s.commits),
+    []
+  )
   const cluster = await startCluster()
   t.after(() => cluster.close())
   const install = async () => {
@@ -175,10 +178,11 @@ test('one real commit adopts only schema and runs reconciliation on both paths',
   await assert.rejects(apply(conflict), failure('POSTGRES'))
   assert.equal((await status(conflict)).count, 1)
   assert.deepEqual(await sql(conflict.url, 'TABLE market'), [{ code: 'CH', currency: 'NZD' }])
-  await withRehearsal(
+  const selectedForTest = await opened(artifact)
+  await rehearse(
+    selectedForTest,
     {
-      to: artifact,
-      from: 1,
+      from: startAt(selectedForTest, 1),
       populate: async ({ url }) => {
         await sql(url, "INSERT INTO company(region) VALUES('CH')")
       },
@@ -188,10 +192,10 @@ test('one real commit adopts only schema and runs reconciliation on both paths',
     }
   )
   await assert.rejects(
-    withRehearsal(
+    rehearse(
+      selectedForTest,
       {
-        to: artifact,
-        from: 1,
+        from: startAt(selectedForTest, 1),
         populate: async ({ url }) => {
           await sql(url, "INSERT INTO market VALUES('CH','NZD')")
         },
@@ -216,7 +220,7 @@ test('later cleanup cannot hide a seeded first boundary', async (t) => {
     DO $$ BEGIN INSERT INTO source VALUES (1); END $$;`
   )
   await write('db/migrations/000002_clear.sql', 'DELETE FROM source; DELETE FROM needed;')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('both tables are empty after full replay')
   const artifact = await qualify(root, { application: hash('app') })
   await assert.rejects(
@@ -233,7 +237,7 @@ test('retry adoption with the same artifact after a real COMMIT whose response w
   const { root, write, commit } = await fixture(t)
   const schema = 'CREATE TABLE existing(id int primary key);'
   await write('db/migrations/000001_initial.sql', schema)
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('baseline')
   const artifact = await qualify(root, { application: hash('only') })
   const cluster = await startCluster()
@@ -267,7 +271,7 @@ test('a removed enrollment option, skipped data and a no-op baseline cannot sile
   const file = 'db/migrations/000001_base.sql'
   const options = { application: hash('app'), enrollment: { directory: 'history' } }
   await write(file, 'CREATE TABLE required(id int); INSERT INTO required VALUES(1);')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('data')
   await assert.rejects(qualify(root, options), failure('REMOVED_ENROLLMENT'))
   const input = { consumers: isolated, url: 'unused', target: 'unused' }
@@ -280,7 +284,7 @@ test('a removed enrollment option, skipped data and a no-op baseline cannot sile
   await assert.rejects(qualify(root, { application: options.application }), failure('REMOVED_INPUT'))
   await rm(join(root, 'db/checks/meaningless.sql'))
   await write(file, 'CREATE TABLE required AS SELECT 1 AS id;')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('seeded without an insert')
   await assert.rejects(
     adopt({ ...input, artifact: await qualify(root, { application: options.application }) }),
@@ -297,7 +301,7 @@ test('a removed enrollment option, skipped data and a no-op baseline cannot sile
     'CREATE TABLE t(i int); DO $$ BEGIN PERFORM lo_create(0); END $$;',
   ]) {
     await write(file, schema)
-    await withPreview(root, async () => {})
+    await refresh({ root })
     commit(schema)
     await assert.rejects(
       adopt({ ...input, artifact: await qualify(root, { application: options.application }) }),
@@ -305,7 +309,7 @@ test('a removed enrollment option, skipped data and a no-op baseline cannot sile
     )
   }
   await write(file, 'SELECT 1;')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('empty')
   await assert.rejects(
     adopt({ ...input, artifact: await qualify(root, { application: options.application }) }),
@@ -316,7 +320,7 @@ test('a removed enrollment option, skipped data and a no-op baseline cannot sile
 test('qualification cannot hide application-owned objects in an external schema', async (t) => {
   const { root, write, commit } = await fixture(t)
   await write('db/migrations/000001_jobs.sql', 'CREATE SCHEMA jobs; CREATE TABLE jobs.account(id int);')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('application jobs')
   for (const externalSchemas of [['jobs'], ['public'], ['pg_catalog'], ['jobs', 'jobs']]) {
     await assert.rejects(qualify(root, { application: hash('app'), externalSchemas }), failure('EXTERNAL_SCHEMA'))
@@ -330,7 +334,7 @@ test('an unbound native ledger requires its actual writer once and preserves the
   const { url } = await cluster.database()
   const schema = 'CREATE TABLE account(id int PRIMARY KEY);'
   await write('db/migrations/000001_account.sql', schema)
-  await withPreview(root, async () => {})
+  await refresh({ root })
   const base = commit('native SQL')
   const first = await qualify(root, { application: hash('first') })
   // Model the wire format and already-applied native ledger of a prior

@@ -1,18 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {
-  activate,
-  adopt,
-  apply,
-  inspectInstallation,
-  inspectTarget,
-  qualify,
-  releaseQueries,
-  retain,
-  status,
-  withPreview,
-  type Deployment,
-} from '../src/index.js'
+import { activate, adopt, apply, qualify, retain, status, type Deployment } from '../src/release.js'
+import { inspectInstallation, inspectTarget } from '../src/ledger.js'
+import { openArchive } from '../src/archive.js'
+import { refresh } from '../src/revision.js'
 import { withClient, withCluster } from '../src/database.js'
 import { hash } from '../src/io.js'
 import { failure, fixture, isolated } from './fixtures.js'
@@ -21,18 +12,19 @@ test('an absent, unreadable or stale inventory cannot authorize a shared deploym
   const { root, write, commit } = await fixture(t)
   const schema = 'CREATE TABLE sale(id int PRIMARY KEY);'
   await write('db/migrations/000001_sales.sql', schema)
-  await withPreview(root, async () => {})
+  await refresh({ root })
   const base = commit('sales')
   const first = await qualify(root, {
     application: hash('old'),
     programs: [{ file: 'writer', sql: 'INSERT INTO sale VALUES($1)' }],
   })
-  const queries = await releaseQueries(first)
-  assert.deepEqual(queries, await releaseQueries(await retain(first)))
+  const queries = (await openArchive(first.sha256, first.bytes)).queries
+  const saved = await retain(first)
+  assert.deepEqual(queries, (await openArchive(saved.sha256, saved.bytes)).queries)
   assert.ok(Object.isFrozen(queries) && Object.isFrozen(queries[0]))
   assert.equal(queries[0]?.sql, 'INSERT INTO sale VALUES($1)')
   await write('db/migrations/000002_change.sql', 'ALTER TABLE sale ADD note text')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('extra column')
   const candidate = await qualify(root, { application: hash('app'), base })
   await withCluster(async (cluster) => {

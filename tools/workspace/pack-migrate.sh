@@ -24,18 +24,32 @@ npm install --ignore-scripts --no-audit --no-fund "$1" "$2"
 node_modules/.bin/postgres-typed-sql --help > "$work/installed-help"
 cmp "$work/local-help" "$work/installed-help"
 cat > consumer.mts <<'TYPES'
-import {openPreview, activate, status, adopt, apply, retain, type Artifact, type Controller, type Deployment, type Revision} from 'postgres-typed-sql-migrate'
-export async function takeover(input:Deployment):Promise<Artifact> {
-  if ((await adopt(input)).status==='pending') await apply(input)
-  return retain(input.artifact)
+import {check, admit, rehearse, activate, status, adopt, apply, retain, type Build, type Controller, type Target, type Release, type ConsumerArchive} from 'postgres-typed-sql-migrate'
+export async function takeover(target: Target, release: Release): Promise<ConsumerArchive> {
+  if ((await adopt(target,release)).kind==='apply') await apply(target,release)
+  return retain(release)
 }
-export async function inspect(root:string,input:Deployment,controller:Controller) {
-  const session = await openPreview(root)
-  try {
-    const revision:Revision = await session.refresh()
-    if ((await status(input)).status==='complete') await activate(input,1,controller)
-    return revision.compilation?.prepared?.sources
-  } finally { await session.close() }
+export async function inspect(root:string,target:Target,release:Release,controller:Controller) {
+  const state=await status(target,release)
+  if(state.kind==='complete') await activate(target,release,controller)
+  if(state.kind==='recover' && state.attempt.kind==='backfill-default') return state.attempt.processed
+  const {value}=await check({root},async revision=>revision.sql?.sources)
+  return value
+}
+export async function invalid(root:string,target: Target, release: Release, build: Build, consumer: ConsumerArchive) {
+  // @ts-expect-error a build must first be reopened from its independent pin
+  await apply(target,build)
+  // @ts-expect-error compact caller contracts can never execute
+  await apply(target,consumer)
+  // @ts-expect-error shared work requires a live rollout observer
+  await apply({key:target.key,url:target.url}, release)
+  const mixed={root,url:target.url}
+  // @ts-expect-error no target credentials on a project
+  await check(mixed)
+  // @ts-expect-error direct admissions have no original merge change
+  await admit({root,parent:'',candidate:{direct:''},change:{base:'',source:''}})
+  // @ts-expect-error population requires a qualified start
+  await rehearse(release,{populate:async()=>{}},async()=>{})
 }
 TYPES
 "$tsrs" --strict --noEmit --target ES2022 --module nodenext consumer.mts

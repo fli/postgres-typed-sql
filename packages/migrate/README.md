@@ -1,12 +1,23 @@
 # PostgreSQL migrations
 
-Write SQL in `db/migrations`. PostgreSQL builds the worktree database and renders `db/schema.sql`. The compiler checks the same revision that local code uses. The submission host fixes the order on main. Each deployed database records its own progress. To switch tools on an existing installation, [start with a verified baseline](#adopting-a-populated-database).
+Write ordered SQL in `db/migrations`. PostgreSQL renders `db/schema.sql` and verifies each step. Develop against that same schema with `postgres-typed-sql`. A Git host can combine concurrent contributions and a deployment host can apply the resulting release without a checkout.
+
+| Job              | Primary operation | What it establishes                                                           |
+| ---------------- | ----------------- | ----------------------------------------------------------------------------- |
+| Edit SQL         | `refresh`         | Update schema and generated projections from the working files.               |
+| Test an edit     | `check`           | Verify the current files. Optionally use isolated, writable databases.        |
+| Land a change    | `admit`           | Verify an actual commit against its expected parents and proposal.            |
+| Build a release  | `qualify`         | Bind one Git snapshot, application digest, engine, upgrade paths and callers. |
+| Inspect progress | `status`          | Report the next database action for a pinned release.                         |
+| Deploy           | `apply`           | Recheck the live selection and reconcile the database under lock.             |
+
+For a new project, start with [local development](#try-it-locally). For an existing database, [adopt a reviewed baseline](#adopting-a-populated-database). Keep business tests, fixtures, traffic control and release storage in the application.
 
 Install the matching pair in your project with pnpm or npm. Keep the compiler in dependencies if your application imports its runtime. Check in the lockfile so other contributors and CI use the same versions.
 
 ```sh
 pnpm add --save-exact postgres-typed-sql@0.1.0-beta.39
-pnpm add --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.6
+pnpm add --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.7
 pnpm exec pts-migrate --help
 ```
 
@@ -14,20 +25,29 @@ With npm, run
 
 ```sh
 npm install --save-exact postgres-typed-sql@0.1.0-beta.39
-npm install --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.6
+npm install --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.7
 npx pts-migrate --help
 ```
 
 The migration tool requires the exact compiler version above. A package manager's release age policy can select an older compiler and only warn about the mismatch. Keep both pins and review the lockfile and any workspace policy changes. The CLI checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. Applications using only the public compiler have no dependency on this package.
 
-[Beta.4](https://github.com/fli/postgres-typed-sql/tree/60ac8dd640accf1cfc1dcc6a32abe6a69889ce54/packages/migrate) requires a separate single-step adoption release. Starting with beta.5, adoption requires a schema-only first step and supports a pending suffix in the same release. If upgrading from beta.3, [read the transition instructions](#upgrading-a-beta3-installation) before changing runners.
+### Moving from beta.6 to beta.7
 
-### Moving to beta.6
+Beta.7 breaks the library API, CLI and release format. Upgrade the caller and runner together. The SQL directory, accepted history and native ledger stay in place. Finish any interrupted operation with its original archive and matching runner before switching. Keep earlier full releases as historical evidence or compact them with `retain`. They cannot execute on this runner.
 
-- Author ordered SQL under `db/migrations` and commit generated `db/schema.sql`. Keep `pts-migrate check` in CI. It still checks the accepted prefix, generated files, queries and routines.
-- Move `db/checks`, `db/exercises` and `db/upgrade` inputs to your application suite. Nonempty retired directories produce `REMOVED_INPUT`. Use PostgreSQL constraints for lasting integrity and raise an exception in the migration transaction for a failed conversion. Test schema policy on the completed candidate.
-- Keep old releases immutable. Their checks remain active until retirement and their exercises still run on private clones. Finish interrupted work with its original runner and archive. Requalify a new release with the retained evidence.
-- Replace admission fixtures with a revised proposal against the new parent. Supply a [live caller inventory](#reconciling-a-target) for every shared deployment, including serial jobs.
+| Replace                                                              | Use in beta.7                                                                                                                         |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `openPreview`, `withPreview`, session methods, `dev --`              | `refresh({root}, use)` for writing or `check({root}, use)` for verification. In the CLI append `-- program args...`.                  |
+| `check(root)`, independent `writeReader`                             | `check({root}, async revision => revision.writeReader(path))`. The result separates `receipt` and `value`.                            |
+| `capture`, `check --base`, `verifyCandidate`                         | Preserve the original full commit IDs in the host. Use `admit` with a direct, squash or merge commit.                                 |
+| `qualify(root, {ref, base, from, ...})`                              | `qualify({root, commit, application, starts, consumers})`. Prefer `requalify` for minor recovery.                                     |
+| `readArtifact`, `writeArtifact`, `describeRelease`, `releaseQueries` | Store `build.bytes` under `build.sha256`. Use `openArchive(expectedDigest, bytes)` and read verified properties, including `queries`. |
+| `withRehearsal`                                                      | `rehearse(build, {from, populate, atBoundary}, final)` with a start selected from that build.                                         |
+| `inspectTarget`, `inspectInstallation`, CLI `target`                 | `inspect(connection)` returns identity and `installation`. Use `inspect(connection, 'identity')` for identity alone.                  |
+| `apply(deployment)`, `PTS_MIGRATE_CONSUMERS`                         | `apply(target, release)` and `target.observe()`. The CLI uses `PTS_MIGRATE_ROLLOUT`. Branch on `kind`.                                |
+| `cleanup`, `cleanupSubject` in JavaScript                            | `inspectCleanup` with a local root, existing database or exact subject.                                                               |
+
+Upgrading from before beta.6? Move `db/checks`, `db/exercises` and `db/upgrade` into application tests. Nonempty retired directories fail with `REMOVED_INPUT`. Prior releases keep their checks and exercises until retired. See the [beta.3 transition](#upgrading-a-beta3-installation) for an unbound native ledger.
 
 ## Try it locally
 
@@ -58,12 +78,12 @@ printf 'SELECT colour FROM course_lesson_tags WHERE id = :id\n' > colour.typed.s
 node "$tool" refresh
 node "$tool" show course_lesson_tags
 node "$tool" check
-node "$tool" dev -- node -e 'console.log(process.env.PTS_MIGRATE_REVISION)'
+node "$tool" check -- node -e 'console.log(process.env.PTS_MIGRATE_REVISION)'
 git add db colour.typed.sql
 git commit -qm 'Introduce lesson tags'
 ```
 
-Each command accepts `--root <directory>` and `--json` before any `--` separator. Options pointing at individual files, such as `--reader`, `--request` or `--out`, are relative to the invoking process. To run from the workspace use `pnpm migrate history --root /path/to/app`. In an installed consumer the command is `pts-migrate`.
+Git and project commands accept `--root <directory>`. Individual paths such as `--reader` and `--out` are relative to the invoking process. Target and archive-only operations need no checkout. Use `--json` for structured results and errors. A wrapped program owns stdout, so omit `--json` before the separator. Everything after `--` is forwarded as arguments without a shell.
 
 ### What to commit
 
@@ -85,50 +105,89 @@ A migration occupies the next six-digit position, beginning at 1. Slugs use lowe
 
 ### Queries and live development
 
-Default discovery includes `*.typed.sql`. The built-in compiler configuration uses `db/schema.sql` with deterministic caching. A project can instead supply `postgres-typed-sql.config.mjs` with `cache.deterministic` enabled, the same root and exactly that schema. Keep projections in the project. The default mode produces in-memory modules. Existing `*.typed-sql.ts` or `postgres-typed-sql.types.ts` files select checked-in generation automatically. Hosts can require those outputs from the first build with `{ generatedFiles: true }`. Use the default types destination in this mode. Reserve those filenames for the generator.
-
-`dev -- <program> [args...]` runs the process once with a private socket, `DATABASE_URL`, connection defaults for libpq, `PTS_MIGRATE_REVISION` and `PTS_MIGRATE_READER`. The last is JSON containing the verified reader receipt, or `null` without a project. The private socket URL overrides remote SSL and session options from the parent shell. The child receives no `PTS_MIGRATE_URL` or inherited `PG*` connection settings. `refresh --reader /tmp/queries.pts` exports a reader separately. A receipt and its digest belong to the selected revision.
-
-For a watch server, have the existing watcher call the session on changes. No additional filesystem watcher is required.
+Default discovery includes `*.typed.sql`. The built-in compiler configuration uses `db/schema.sql` with a deterministic local cache. A `postgres-typed-sql.config.mjs` can customize the same root and schema. Existing `*.typed-sql.ts` or `postgres-typed-sql.types.ts` files select checked-in generation. Reserve those paths for the generator. To require committed modules from the first build, define `generatedFiles: true` once in your host's project options. Admission carries that requirement forward from the accepted tree. A local check alone cannot infer that all previous outputs were deleted.
 
 ```ts
-import { openPreview } from 'postgres-typed-sql-migrate'
+import { check, refresh, withResources } from 'postgres-typed-sql-migrate'
 
-const session = await openPreview(projectRoot)
-try {
-  await session.refresh()
-  const selected = await session.select()
-  await runChecks({
-    databaseUrl: selected.url,
-    reader: selected.compilation?.prepared,
-    revision: selected.revision,
-  })
-} finally {
-  await session.close()
+const project = { root: process.cwd() }
+const { receipt, value } = await check(project, async (revision) => {
+  return Promise.all([revision.withDatabase(testRegistration), revision.withDatabase(testBilling)])
+})
+```
+
+Each function receives `{url, revision, sql}`. Each borrow starts with a fresh writable copy of the same private database. Close application connections before returning. A failed borrow fails the operation, including a forgotten promise. The package drains admitted work before returning and rejects expired handles. A receipt contains the revision, history digest, position, schema and output digests and query count. It holds no connection URL. Without a callback, `value` is undefined and no application database is cloned.
+
+`revision.sql` provides `sources`, `configIdentity`, `compile` and `declarations` when there is a compiler project. A SQL-only project can have no reader. Use `revision.writeReader('dist/item.pts')` or `pts-migrate check --reader dist/item.pts` for a verified file. Reopen it with `openImmutableProject` from `postgres-typed-sql/reader` using a local file path, expected SHA-256 and configuration identity. A transported path alone has no meaning.
+
+For a watcher, use the same functions inside one resource scope.
+
+```ts
+await withResources(async (resources) => {
+  await watcher.run(() => refresh({ ...project, resources }, runApplication))
+})
+```
+
+Resources lazily allocate private clusters, partitioned by project, Git versus working files and configured engine path. Keep the toolchain stable for the scope. They keep the two most recent SQL templates per pool plus active borrows. A compatible prefix can supply a new suffix. Verified files are rechecked, executable configuration is reevaluated and application callbacks run every time. A warm template preserves previously generated seed values. Qualification always performs its own fresh replay. Optional `signal` cancellation is cooperative at operation boundaries. Make application work observe the same signal and finish promptly.
+
+Use trusted SQL and JavaScript in an isolated job. A clone isolates normal database writes. The private server, its superuser and the local filesystem are shared within the job. Never supply deployment credentials to an untrusted project.
+
+### pnpm and build tools
+
+In the package owning the database, ordinary scripts suffice.
+
+```json
+{
+  "scripts": {
+    "db:refresh": "pts-migrate refresh",
+    "db:check": "pts-migrate check",
+    "test:db": "pts-migrate check -- vitest run",
+    "dev": "pts-migrate refresh -- node server.mjs"
+  }
 }
 ```
 
-Keep the session open between updates. It retains up to two private PostgreSQL templates, each built by a complete SQL replay. On a refresh it picks the longest exact prefix, runs only the missing SQL, or rebuilds from a clean database if no prefix matches. This also works when editing or withdrawing a draft. A failed query or assertion prevents selection while the completed SQL may be reused for the next check. Each published selection gets a new clone, so application writes never become the next template. Refresh supersedes earlier work and retires the previous clone. A failed refresh, changed input, altered generated file, missing ledger entry or catalog drift prevents selection. A previously opened immutable reader remains usable for its own revision. Use `select()` again before handing a result to a new build. A one-shot child stays on its selected revision until restarted.
+Run `pnpm --filter api run test:db` for a package named `api`. The wrapper sets `DATABASE_URL`, private PostgreSQL settings, `PTS_MIGRATE_REVISION` and `PTS_MIGRATE_READER` (JSON metadata or `null`). It removes inherited `PG*` and `PTS_MIGRATE_*` settings, forwards termination and returns the program's exit code. The default reader expires with the child. All workers of one command share **one database**. Give parallel writers independent borrows if they need isolation.
 
-The template and application clone share one disposable PostgreSQL cluster. Use trusted project SQL and config in an isolated job without deployment credentials. This tool runs real SQL and JavaScript. It does not sandbox them.
+With Turborepo, run the wrapper inside the owning task and pass `PTS_PG_BIN` through if needed. Keep live tests, refreshes, admission and deployment uncached. Cache deterministic downstream outputs only when the key covers their real inputs. A declaration build can depend on declarations. A bundler must also see changed runtime SQL. A build that reads rows needs data history and all other inputs, even if the schema is identical. Hash generated dependencies after generation or include the complete source inputs. Give each output a single writer. Avoid caching database URLs, absolute reader paths or rollout decisions.
 
-## Landing a serialized change
+## Landing a change
 
-If the host already serializes updates, run `pts-migrate check --base "$accepted_parent"` on the exact clean candidate. This adds an immutable prefix check against the accepted Git commit, including data-only migrations whose schema is unchanged. The host must still compare that parent when publishing the candidate. Plain `check` has no basis for deciding what has landed. Use the contribution path below when the original proposals must be combined on a moving head.
+Use full immutable Git commit IDs. A local `check` sees working files. Admission reads the committed candidate, verifies its actual ordered parents before replay and compares its entire tree to the independently prepared result. A bare tree cannot pass. Run the minimum tests needed for a healthy main branch here. Reserve broad application testing for the exact candidate selected for deployment.
 
-## Landing with concurrent contributors
-
-Capture the original base **before** a rebase or an ordinary merge can combine two drafts with the same name. Keep the request and its ID in the host's durable submission record. For the local example, `base` still names the accepted commit.
+For an original direct update with one expected parent, continue the demo with
 
 ```sh
-work="$(mktemp -d)"
-node "$tool" capture --base "$base" --out "$work/request.json"
-node "$tool" prepare --request "$work/request.json" --head "$base" --json > "$work/candidate.json"
-tree="$(node -p "require('$work/candidate.json').tree")"
-node "$tool" admit --request "$work/request.json" --head "$base" --candidate "$tree"
+node "$tool" admit --parent "$base" --direct "$(git rev-parse HEAD)"
 ```
 
-In an integration service, resolve `--head` to the latest accepted parent. `prepare` uses a temporary directory and private Git index. It writes blobs and trees to the object database. It never commits, changes the current checkout or advances the branch. `admit` repeats preparation and requires the exact proposed tree. For a candidate commit it also requires exactly the checked parent.
+For a queue or a host-created squash, capture the original `base` and `source` before merging or rebasing. Store the pair and an optional stable submission `id` in the host. A host that needs the combined tree first calls `prepare({root, parent, change})`. It can make the candidate commit itself. A queue that already has a commit goes straight to `admit`.
+
+```ts
+import { admit } from 'postgres-typed-sql-migrate'
+
+const { receipt } = await admit(
+  {
+    root,
+    parent,
+    change: { base, source },
+    candidate: { merge: queueCommit },
+  },
+  async (revision) => {
+    const expected = await revision.read('src/currency-precision.ts')
+    await revision.withDatabase((db) => verifyPrecision(db.url, expected))
+  }
+)
+```
+
+`merge` requires parents `[parent, source]` in order. `squash` requires `[parent]` and the original change. The CLI equivalents are
+
+```sh
+pts-migrate prepare --parent "$parent" --base "$base" --source "$source" --json
+pts-migrate admit --parent "$parent" --base "$base" --source "$source" --merge "$candidate"
+```
+
+Use `--squash` instead of `--merge` for a squash. The CLI and the library follow the same rules.
 
 1. Verify the original base, source and digest. Refuse a rewritten prefix or evidence of a later shared base. Preserve the original bytes of each proposed file.
 2. Merge application edits and assign the next free positions to the captured suffix. Rebuild generated files from the combined result. A normal Git text merge of two generated files cannot establish their correctness.
@@ -136,36 +195,30 @@ In an integration service, resolve `--head` to the latest accepted parent. `prep
 4. When data writes overlap, `OVERLAPPING_DATA` identifies the table, competing SQL files and their digests. Review both effects and submit revised SQL on the current parent. The runner refuses the obsolete `fixture` option. Passing an application test cannot waive the conflict. Analysis of arbitrary SQL, dynamic calls and indirect effects is necessarily incomplete.
 5. The host authorizes publication only if the parent is still current. On movement, reprepare against the new parent using the original request. An accepted request ID with a different input digest is refused. Different request IDs can legitimately submit identical SQL.
 
+A requested callback runs only after the candidate matches. `read` returns a project-relative UTF-8 file from the candidate. Use an isolated checkout of that commit for other application code. Changes confined to the repository README and Markdown documentation can inherit an accepted parent's database result if there is no callback, custom configuration or other unresolved input. The admission receipt records `verification`, `parents`, `commit`, `tree`, `request`, `assigned` and the evidence digest. Admission never advances a ref or emits a follow-up commit.
+
 For a simple local host, `submitLocal` takes a full **non-checked-out** branch ref and an `admit(candidate)` function which runs host checks and supplies the commit ID. It checks its parent and tree, then uses one Git transaction to compare and advance the branch and create a receipt ref. `lookup` recovers that receipt through the original request after a lost response. After repeated contention the host retries the same request. A remote authority needs its own atomic conditional update and durable receipt. A separate unconditional push would lose the comparison.
 
-Keep PR policy with the host. Reversible changes can take the direct path. Documentation confined to `README.md` and `docs/**/*.md` can inherit the parent's database result. Other edits take the checked path. CI has read-only repository permissions and never pushes generated corrections. Run the larger upgrade suite on the exact release selected after landing. The integration service can coalesce deployments independently of the order in which submissions land.
-
-Use `--root packages/api` or pass that directory as the first API argument when the project lives inside a larger Git repository. The database inputs then live under `packages/api/db`. Capture, preparation, receipt lookup and qualification bind the repository-relative directory. The admitted tree and the frozen commit still include the entire repository. Changes from other packages merge normally. A submission spanning different `db/migrations` roots is refused. Check independent databases separately. Include external SQL consumers through the host API.
-
-The Git adapter expects ordinary UTF-8 paths and regular tracked files. It rejects symlinks and submodules. Custom project modules must be self-contained or import the supplied compiler. Use a current Git with `merge-file --object-id` for concurrent edits of the same text file.
+Use `submitLocal({ root, ref, change, admit })` and `lookup({ root, ref, change })`. Pass `--root packages/api` or `root` for a nested project. The receipt still identifies the whole repository tree. The Git adapter expects ordinary UTF-8 paths and regular tracked files. It rejects symlinks and submodules. Custom project modules must be self-contained or import the supplied compiler. Use a current Git with `merge-file --object-id` for concurrent edits of the same text file.
 
 ## Qualifying a release
 
-Build the application from the selected commit. Store the archive outside the source tree. These examples assume the builder supplies the shell variables. Choose inputs based on two independent questions.
-
-| What can be present at deployment?                                                 | What to supply                                                                                                                        |
-| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| Only an empty database                                                             | No previous input. Clean replay always runs.                                                                                          |
-| An existing database, with all previous applications drained and unable to restart | `--base "$deployed_commit"` for its committed SQL prefix.                                                                             |
-| A running worker, client or rollback application                                   | `--from "$record" --from-sha256 "$record_digest"` for its consumer record or full release. This also rehearses its database position. |
-| Additional database positions or callers                                           | Combine `base` and `from`. Use the API for lists, including restored backups and applications that share one database position.       |
+Build the application from one selected commit. The CLI hashes the application file. The JavaScript API takes its trusted SHA-256 as `application`. A host using remote builds must also verify the association with what will actually run.
 
 ```sh
-# Serial deployment after the old application has stopped.
-pts-migrate qualify --at "$commit" --app "$application" --out "$release" \
+# A serial deployment from a known prior database position
+pts-migrate qualify --commit "$commit" --app "$application" --out "$release" \
   --base "$deployed_commit"
 
-# Rolling deployment with one earlier application still supported.
-pts-migrate qualify --at "$commit" --app "$application" --out "$rolling_release" \
-  --from "$record" --from-sha256 "$record_digest"
+# A serving application is still eligible to run
+pts-migrate qualify --commit "$commit" --app "$application" --out "$rolling_release" \
+  --consumer "$previous_record" --consumer-sha256 "$record_digest"
 ```
 
-The API accepts `qualify(root, { ref, application, base: [commitA, commitB], from: [web, worker], programs })`. Supply the SHA-256 of the application file as `application`. The CLI computes it from the file. The host establishes which build produced it. Include positional SQL outside typed sources as `programs: [{ file: 'schedule-worker', sql: 'SELECT id FROM tags WHERE id = $1' }]`. During admission use `retainedPrograms` for the current head's callers. The tool cannot discover dynamically assembled queries on its own.
+Supply each flag once. Use the library for multiple starts or callers. There are two independent inputs.
+
+- `starts` covers database histories. Supply `{commit}` for a known prefix or `{writer}` for the original full archive that wrote the ledger. The corresponding CLI pair is `--writer` and `--writer-sha256`. A writer alone gives no application permission to run.
+- `consumers` covers every supported application version, including workers and rollback candidates. Pass opened full or compact archives. Each caller implies a starting history. A single position can support several distinct applications.
 
 Qualification reads committed files from Git and verifies generated files against clean replay. Each base must be an exact, nonempty prefix of the candidate's ordered SQL, including data-only changes. A consumer must identify the same repository-relative project and schema scope and reproduce its original catalog evidence. Rehearsal shares a verified prefix and revisits each supported boundary, deduplicating identical query contracts across callers. Reordering or repeating inputs leaves the result unchanged.
 
@@ -176,100 +229,121 @@ The builder verifies reachable SQL positions from the selected inputs. The appli
 - Disposable replay revalidates SQL and PL/pgSQL function definitions inside a rolled-back transaction. Exercise data-dependent branches through the application.
 - Run application integration tests, representative reads and writes, worker or message replay, and large-data lock rehearsals against the selected candidate as appropriate. A successful empty replay cannot establish data safety in production.
 
+Pass `programs: [{file, sql}]` for host-owned positional SQL outside typed queries. Give admission the accepted application's `retainedPrograms` separately. Host inputs should be pinned to their source versions.
+
 ### Testing a release with your application
 
-A removed trigger can leave a sale insert valid while it silently stops producing receipts. Run the old application's actual tests, including the receipt assertion, against the candidate. Select the tests or binaries by their retained release identity. Keep the candidate's tests separate.
-
 ```ts
-import { withRehearsal } from 'postgres-typed-sql-migrate'
+import { qualify, rehearse } from 'postgres-typed-sql-migrate'
 
-// The host supplies the qualified artifacts and the application test functions.
-await withRehearsal({ to: candidate }, async ({ url }) => testFreshInstall(url))
-
-await withRehearsal(
+const build = await qualify({
+  root,
+  commit,
+  application,
+  starts: [{ commit: deployedBase }],
+  consumers,
+})
+await rehearse(build, {}, testFreshInstall)
+const from = build.starts.find((s) => s.commits.includes(deployedBase))
+if (!from) throw new Error('Required starting database is missing')
+await rehearse(
+  build,
   {
-    from: deployed,
-    to: candidate,
-    populate: async ({ url }) => loadRepresentativeRows(url),
-    atBoundary: async ({ url, position }) => testDeployedApp(url, position),
+    from,
+    populate: seedPastOrders,
+    atBoundary: testOldWriters,
   },
-  async ({ url }) => testCandidateApp(url)
+  verifyUpgradedOrders
 )
+await store.put(build.sha256, build.bytes)
 ```
 
-`to` must be a full release for this runner. The local PostgreSQL version must match. `from` accepts a retained full release or compact record verified against `to`, a position qualified as a database base, or position 1 for a schema-only baseline. Omit it for a fresh install. `populate` requires an explicit start. Close setup connections before returning. The runner verifies the catalog again before advancing.
+A start must be the actual object from this build or opened release. Its `commits`, `writers` and `consumers` identify the evidence for that position. A missing lookup passed as `from: undefined` fails. `populate` needs a start. It seeds one disposable database before the runner checks that boundary again. `atBoundary` receives a separate clone at the chosen start and each following commit. Its writes cannot leak into the upgrade. With a fresh install the first observed boundary is the first committed step. Omit the callback to avoid intermediate clones.
 
-`atBoundary` receives an independent writable clone at the selected start and after each subsequent committed file. A fresh install begins observations after file one. All callbacks receive `{ url, position, file, release }`. The final callback sees the populated upgrade without any test writes from the clones. Its return value becomes the result. An exception fails the rehearsal. The private cluster is torn down on success and failure.
-
-The final-only path avoids intermediate clones. These are committed file positions, excluding transient index build states and partial backfill batches. Exercise interruptions and actual runtime permissions separately. Isolate external services and run trusted application code only. The private PostgreSQL cluster isolates databases and does not sandbox arbitrary test code.
-
-Run these tests against the exact candidate selected for deployment, for each populated starting scenario and the applications still eligible to run. The deployment host owns the test result and must select it together with that release. A rehearsal cannot authorize a new database starting position.
+The final callback gets `{url, position, file, release, queries, sql}`. The optional in-memory reader is available only when the builder has matching compiled SQL. A reopened archive carries the verified queries. Close all clients in each callback. Test representative data, roles, triggers, worker retries and application invariants on the chosen candidate. Boundary clones do not cover partially committed backfills or transient index states. The host withholds selection until its tests pass.
 
 ### What to retain
 
-The artifact contains ordered SQL, catalog evidence, query contracts and the evidence for each retained release. It binds the Git commit and tree, application digest, schema, revision, server version, supported starts and runner build. Protect it as source code. Store the SHA-256 returned by the trusted builder separately. A digest attached by the sender of arbitrary bytes cannot authenticate those bytes. `describeRelease` reads the manifest without executing its SQL.
+`qualify` produces a `Build`. Store its bytes and pin the digest independently in the trusted release record. The CLI writes a new archive, allows an identical retry and refuses to replace different bytes. Keep full releases and matching runners for resumable operations, retained writer proofs, audits, recovery and outstanding cleanup.
 
-For a rolling deployment, the builder can keep a smaller record for each application that might still run.
+For callers use `await retain(build)` or
 
 ```sh
 pts-migrate retain "$release" --sha256 "$digest" --out "$record" --json
 ```
 
-Store the returned `sha256` with the trusted release record. This digest belongs to the compact file. In the consuming release, `describeRelease().starts` exposes it as `evidence` alongside the original release and application IDs. `await retain(artifact)` produces the same bytes. The file carries the original application and release IDs, project, catalog proof digest, SQL history digest and position, typed contracts, native programs and any checks and writer exercises from older runners. For typed consumers, it keeps the source needed to recompile, a digest of the required result and parameter types and decoding rules, row bounds and nullability. It omits migration bodies, full compiler descriptors and prior releases. Treat it as trusted source. A compact file works for qualification and application rollback. Only a full release can deploy.
+The compact file has its own `sha256`. Its `release` is the original release digest. Store both. A qualified release lists the records it used under `consumers` with their original IDs and compact `evidence` digests. Retain those compact bytes by digest even if qualification used a full release. Requalification needs them. Compact contracts include query SQL and can include older checks. Treat them as trusted application artifacts. Retire records only when the app, queues, rollback policy and recovery requirements allow it.
 
-Keep the full archive and matching runner for any deployment that may need to resume. Also retain a full release when required for outstanding cleanup verification, audit or recovery. Keep application binaries separately for rollback. Retire compatibility records once those applications cannot run or resume. Git and the target ledger provide the migration history. There is no chain of earlier release archives to reconstruct.
-
-### Reconciling a target
+## Reconciling a target
 
 Use a dedicated direct session, a trusted database owner and a protected rollout job. Reserve `_pts_migrate` for the runner. The target role needs access to `pg_control_system()` for identity and the privileges required by the SQL. A session-pooling proxy must preserve one backend for the entire operation. Only the deployment job should be able to make schema changes.
 
 ```sh
-# Provisioning only, with PTS_MIGRATE_URL supplied to this job.
-pts-migrate target --json
+# Provision once in a trusted environment with PTS_MIGRATE_URL set
+pts-migrate inspect --json
 
-# The trusted host supplies an absolute path to its inventory executable.
-export PTS_MIGRATE_CONSUMERS="$inventory_program"
-# Deployment uses the preselected target key and independently retained digest.
+# Deploy with the independently pinned target key and release digest
+export PTS_MIGRATE_ROLLOUT="$absolute_observer_path"
 pts-migrate status "$release" --sha256 "$digest" --target "$expected_target"
 pts-migrate apply  "$release" --sha256 "$digest" --target "$expected_target"
 ```
 
+The observer executable receives one argument, the target key. Each call must return JSON with `selected` and `consumers`. The JavaScript equivalent is
+
+```ts
+import { openArchive, apply } from 'postgres-typed-sql-migrate'
+
+const release = await openArchive(expectedDigest, await store.get(expectedDigest))
+if (release.kind !== 'release') throw new Error('Selection requires a current full release')
+const target = {
+  key: provisionedKey,
+  url: directSessionURL,
+  async observe() {
+    const { selected, consumers } = await controller.readRollout(provisionedKey)
+    return { selected, consumers }
+  },
+}
+const result = await apply(target, release)
+```
+
+`openArchive` copies bytes and checks them against the independently selected digest. A current full archive has `kind: 'release'`. Historical runners produce `'historical'`. Compact evidence has `'consumer'`. Only the current full release can deploy. Copied objects and JSON round trips lose their verification. A freshly computed hash of an untrusted download cannot establish which release was authorized.
+
+Hold the host's rollout lock throughout. `selected` is `{generation, release, application}`, with a positive, monotonically increasing integer and the selected release and application SHA-256 digests. Read it from the authority that actually selected the deployment. `null` permits advisory inspection only. `consumers` lists original release digests of every running, paused, resumable or rollback application, including workers. An empty list is valid only when the host has established there are none. A rollback can put an older binary under a newer routing selection. Account for both.
+
+The runner rechecks eligibility under its database lock and between effects. A changed generation, incompatible caller or unavailable observation blocks further work. A host that fabricates a matching observation or allows traffic to change outside its lock defeats this guarantee. Keep live authority out of build caches. A serial deploy job can use a pinned release record and an authoritative inventory. No extra controller table is required.
+
 `status` exits 0 when complete, 2 when pending and 1 on refusal or error. Handle exit 2 explicitly in scripts using `set -e`. Never derive the expected target from the same unchecked connection immediately before applying. The key includes the PostgreSQL system identifier, database name and OID, and role. Physical copies can share these values. The host still selects and authenticates its environment. PostgreSQL's exact `server_version_num` must match qualification.
+
+`status(target, release)` is advisory. It needs a caller inventory and can inspect a prospective release before selection. A previous status grants no authority to mutate. `apply(target, release)` runs its own decision and returns a completion receipt with the files it applied.
+
+| `status` kind | Meaning                                                                                           |
+| ------------- | ------------------------------------------------------------------------------------------------- |
+| `initialize`  | An empty target needs its ledger. Use explicit adoption for an existing schema.                   |
+| `bind`        | Record the project and schema scope of an older installation. There may be zero remaining files.  |
+| `apply`       | Run the missing suffix.                                                                           |
+| `recover`     | Inspect `attempt.kind`, `position` and `writer`. Only `backfill-default` has a `processed` count. |
+| `complete`    | The final database boundary is verified. Traffic is a separate decision.                          |
 
 The runner takes one session advisory lock per database. Contenders wait outside PostgreSQL between attempts so they hold no snapshot blocking a concurrent index. Under the lock the runner rereads every ledger row, verifies the project and schema scope, compares the catalog and applies only missing files. An existing prefix must be a rehearsed position or a resumption of the same release. This includes application-only updates. A newer completed history stops a stale runner. An unfinished concurrent index or backfill stays bound to its original release, including across the minor update described below. The default lock wait is 30 seconds, with 5-second SQL lock and 5-minute statement timeouts.
 
-For shared databases the deployment host must keep its rollout lock through the operation, including during serial deployments. The CLI calls `PTS_MIGRATE_CONSUMERS` directly with one argument, the target key. The program has ten seconds to return a JSON array of original release digests on stdout. The API accepts the same observation as a function. Missing, malformed or unavailable inventory is an error. Return an empty array only after establishing that no older application, worker, retry or fallback can run. A Git base establishes a database position only.
-
-```ts
-const deployment = {
-  url,
-  target,
-  artifact,
-  consumers: async () => controller.runningAndResumableReleaseIds(),
-}
-await apply(deployment)
-await activate(deployment, generation, controller)
-```
-
-Return the original release IDs for the applications that can run, including old workers, delayed retries and rollback binaries. Include records for the current routing selection and its serving application. Use the original consumer release ID even if the router serves an earlier binary under a newer selection. The runner checks the inventory under its lock at entry before each subsequent step and after the last commit. An unknown caller or one unsupported at the current position holds the operation. The database lock cannot prevent the host from starting another process. Keep new workers out until their position is ready. The host must serialize every change to this inventory with the rollout.
-
 ### Inspection and recovery
 
-- `inspectTarget(urlOrClient)` returns the current database and role, exact server version and target key. A connected `pg.Client` lets a controller check its own locked session without duplicating the identity calculation.
-- `inspectInstallation(urlOrClient)` reports ledger presence, project binding, scope digest, applied count, origin, last writer and any in-progress attempt. This is a read-only observation. Reconcile under the deployment lock before acting.
-- `releaseQueries(artifact)` returns a frozen list of `{ file, sql, signature }` from a verified full or compact archive. Use it for application role tests without scraping generated TypeScript. Successful preparation alone cannot prove runtime permissions or effects.
-- `status` reports `pending` with `required` set to `initialize`, `bind`, `apply` or `recover`. A target can have zero remaining files and still need metadata. Run `apply` before switching traffic. Activation and cleanup require a complete target.
-- `MigrationError.details` and CLI `--json` include structured evidence when available. Drift reports identify the position, expected and actual digests and up to 100 changed, missing or unexpected facts with the total count. Definitions and customer rows are omitted. Query failures identify the affected file, release IDs and boundary when known.
-
-**PostgreSQL minor updates.** Finish pending operations before a planned upgrade. After a provider update, qualify on the exact new server version. Completed deployments still need a rehearsed start. Include all retained callers and investigate any difference in the catalog.
-
-If an update interrupts a release, keep the same runner build, Git tree, application, base positions, schema scope and retained inputs. Requalify them on the new minor and use the new archive and its digest for `status` and `apply`. The runner can recognize an unfinished prefix, index or backfill only when substituting an earlier PostgreSQL 18 version number in the new archive exactly reproduces the stored writer digest. This never admits an older archive on a newer server. Existing ledger rows retain their writer. Remaining work records the new release. The running caller inventory still uses original release IDs. A different runner build, different proof or unrecognized attempt needs investigation. Never edit the ledger to force a retry.
+Use `inspect(url)` or `inspect(dedicatedClient)` to read identity and installation on the same session. A caller-provided client stays open. For a fresh target, pin the identity independently of deployment. Keep the original SQL, ledger and archive when moving between package versions.
 
 On connection loss, reconnect with the same target and artifact. `status` reports committed progress. `apply` reconciles what PostgreSQL actually recorded. A wrong digest, divergent history, unknown start, changed catalog, unfinished conflicting operation or failed assertion holds deployment. Never edit the ledger to manufacture success. PostgreSQL facts cover relations, columns, defaults, order, constraints, views, indexes, sequences, routines, triggers, policies, enums, domains and selected extension metadata. They do not cover every server setting, role, grant, data value or external effect.
 
+**PostgreSQL minor updates.** Finish pending work before planned upgrades. To recover after a provider update, run the original runner build against the exact new PostgreSQL 18 minor. Reopen the original full release and use `requalify({root, release, resolve})`. The resolver accepts a pinned SHA-256 and returns the corresponding bytes for writer archives and compact caller evidence. The CLI reads them from files named by digest.
+
+```sh
+pts-migrate requalify "$original" --sha256 "$digest" \
+  --evidence-dir "$records" --out "$requalified"
+```
+
+The builder reconstructs the original committed inputs and compares every qualified boundary. Only the server version and explicit recovery lineage can change. An application from a verified earlier minor can remain in the inventory at its complete boundary. An unfinished upgrade cannot use that permission. Keep both full releases. Rerun the host's required tests, select the new archive and open it with its own pin. Ordinary qualification, an updated runner or a newly chosen application cannot take over a pending attempt. A valid matching native index can be reconciled without rebuilding it. An invalid index requires deliberate repair.
+
 ### Switching traffic
 
-`apply` changes the database only. Call `activate(deployment, generation, controller)` when the release service is ready to switch. The adapter must atomically compare the entire selected generation, release digest and application digest at the routing authority in `activateIfSelected`. `serving()` must observe what the router actually serves. The package holds the database lock through the final checks and handoff, refuses older generations and rereads serving state after a lost response. Keep that callback short.
+`apply` changes the database only. Call `activate(target, release, controller)` under the rollout fence. The adapter must atomically compare the complete selection and switch at the router in `activateIfSelected(request)`. `serving()` returns the actual `{generation, release, application}` or `undefined`. The package holds the database lock through final checks and handoff, refuses older generations and observes actual serving state after a lost response. Keep the callback short.
 
 Pass a retained full release or compact record as the fourth argument and a new generation for an application-only rollback. The current release must have rehearsed that artifact and its checks must still pass. Database history stays forward-only. The host owns active and queued consumer inventory, rollout selection, rollback eligibility, multi-target coordination and retirement. Avoid treating an old ledger row as proof of which workers are currently running.
 
@@ -310,9 +384,9 @@ The procedure requires a default and an enforced check. It fills up to 1,000 nul
 
 **Deferred cleanup.** Keep incompatible removal SQL out of main until it can ship. `cleanup` replays the worktree and `cleanup --target <key>` examines a target database. Suggestions include unvalidated checks, foreign keys and invalid indexes. An in-progress required index belongs to deployment recovery. A suggestion grants no deletion authority.
 
-Store known follow-up work with the owning application. Include the change identity, owner, reason, observed subject, intended outcome and target keys. For a catalog suggestion, use its `subject`. For a known temporary bridge, capture the exact definition on a reconciled release with `await cleanupSubject(deployment, 'trigger', 'public', 'items', 'old_writer')`. This reads the named object without treating every trigger as a cleanup candidate.
+Store known follow-up work with the owning application. Include the change identity, owner, reason, observed subject, intended outcome and target keys. For a catalog suggestion, use its `subject`. For a known temporary bridge, capture the exact definition on a reconciled release with `await inspectCleanup({target, release, subject: {kind: 'trigger', path: ['public','items','old_writer']}})`. This reads the named object without treating every trigger as a cleanup candidate.
 
-`reconcileCleanup(task, deployments)` returns a stable key and a phase. Without a cleanup release it verifies that the original subject still exists before reporting it for review. After acceptance supply `task.release` and the corresponding deployment artifacts. The task stays blocked until every target agrees and the original constraint is validated or the object is absent. If a later release goes straight to a target, pass the accepted cleanup artifact as the third argument. The tool checks its trusted digest, exact history prefix, database project and catalog at the corresponding boundary. It then verifies the live outcome under the target lock. A reintroduced object can reopen the task. Recheck consumer and rollback safety with the owning controller before submitting the ordinary cleanup migration. The package neither schedules jobs nor creates commits.
+Supply one `{target, release}` per deployment. `reconcileCleanup(task, deployments)` returns a stable key and a phase. Without a cleanup release it verifies that the original subject still exists before reporting it for review. After acceptance supply `task.release` and the corresponding deployment artifacts. The task stays blocked until every target agrees and the original constraint is validated or the object is absent. If a later release goes straight to a target, pass the accepted cleanup artifact as the third argument. The tool checks its trusted digest, exact history prefix, database project and catalog at the corresponding boundary. It then verifies the live outcome under the target lock. A reintroduced object can reopen the task. Recheck consumer and rollback safety with the owning controller before submitting the ordinary cleanup migration. The package neither schedules jobs nor creates commits.
 
 ## Adopting a populated database
 
@@ -333,10 +407,10 @@ pts-migrate refresh
 pts-migrate check
 # Review and commit the SQL, schema and generated files together.
 # Build the application from that commit.
-pts-migrate qualify --at "$commit" --app "$application" --out "$release"
+pts-migrate qualify --commit "$commit" --app "$application" --out "$release"
 ```
 
-Use the same trusted artifact and digest on both paths. Rehearse the actual conversion before cutover. Supply `PTS_MIGRATE_URL`, the independently provisioned target key and the [host inventory program](#reconciling-a-target).
+Use the same trusted artifact and digest on both paths. Rehearse the actual conversion before cutover. Supply `PTS_MIGRATE_URL`, the independently provisioned target key and the [host rollout observer](#reconciling-a-target).
 
 For an **existing** database, record the verified schema, then apply any remaining steps.
 
@@ -361,13 +435,13 @@ These checks cannot infer the intent of arbitrary procedural code or prove an ol
 
 Under the database lock, adoption verifies the target, exact PostgreSQL version and first catalog. Its repeatable-read transaction records position one and runs checks due there. Failure rolls back that record. If the reply is lost, retry with the identical artifact while still at that boundary. A retry returns `created: false`. A different origin, advanced ledger or pending operation prevents re-adoption.
 
-If more steps are pending, the receipt lists `remaining`, returns `status: 'pending'` and the CLI exits with 2. Use `apply` with that same archive. Current application query verification runs at the final boundary. Require a complete status before switching traffic.
+If more steps are pending, the receipt lists `remaining`, returns `kind: 'apply'` and the CLI exits with 2. Use `apply` with that same archive. Current application query verification runs at the final boundary. Require a complete status before switching traffic.
 
 ### Upgrading a beta.3 installation
 
 Finish any previous enrollment and pending deployment with its original beta.3 archive and runner. Preserve the original native SQL files, ledger and receipt. Do not adopt again. Beta.4 removed the `legacy` and `enroll` commands, historical inventory adapters and `enrollment` qualification option. It still checks recorded beta.3 enrollment evidence.
 
-For the first upgrade, include the full beta.3 archive that wrote the last applied migration, or a compact record derived from it, in `from`. Also include all supported consumers. The new runner can read a beta.3 release as evidence. To deploy, qualify a new release with the new runner. Use `apply` even for an application-only release to bind the project and schema scope once. `status` reports pending binding work and leaves the target untouched. Subsequent deployments can use a committed base independently of the old writer.
+For the first upgrade, open the full beta.3 archive that wrote the last applied migration and pass it in `starts: [{writer}]`. Include the applications still supported in `consumers`. The new runner can read a beta.3 release as evidence. To deploy, qualify a new release with the new runner. Use `apply` even for an application-only release to bind the project and schema scope once. `status` reports pending binding work and leaves the target untouched. Subsequent deployments can use a committed base independently of the old writer.
 
 ### Application schema boundaries
 

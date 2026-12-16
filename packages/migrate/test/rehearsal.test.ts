@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { withRehearsal } from '../src/rehearsal.js'
+import { rehearse, type Rehearsal } from '../src/rehearsal.js'
 import { cleanupSubject, inspectCleanup, reconcileCleanup } from '../src/cleanup.js'
 import { startCluster, withClient } from '../src/database.js'
 import { hash } from '../src/io.js'
 import { inspectTarget } from '../src/ledger.js'
-import { withPreview } from '../src/preview.js'
+import { refresh } from '../src/revision.js'
 import { apply, qualify, retain, type Deployment } from '../src/release.js'
-import { failure, fixture, isolated, priorRelease } from './fixtures.js'
+import { opened, startAt, failure, fixture, isolated, priorRelease } from './fixtures.js'
 
 const trigger = `CREATE CONSTRAINT TRIGGER copy_line AFTER INSERT ON invoices
    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION copy_line();`
@@ -36,20 +36,20 @@ async function untouched(url: string) {
 test('application tests use a fresh clone at every committed position, even for deferred trigger effects', async (t) => {
   const { root, write, commit } = await fixture(t)
   await write('db/migrations/000001_start.sql', legacy)
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('first')
   const prior = await qualify(root, { application: hash('earlier') })
   await write('db/migrations/000002_note.sql', 'ALTER TABLE invoices ADD extra int;')
   await write('db/migrations/000003_idx.sql', 'CREATE INDEX CONCURRENTLY by_note ON invoices(note);')
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('later')
-  const to = await qualify(root, { application: hash('current'), from: [prior] })
+  const to = await opened(await qualify(root, { application: hash('current'), from: [prior] }))
   const seen: number[] = []
   const urls: string[] = []
-  const output = await withRehearsal(
+  const output = await rehearse(
+    to,
     {
-      to,
-      from: await retain(prior),
+      from: startAt(to, 1),
       atBoundary: async ({ url, position, release }) => {
         seen.push(position)
         urls.push(url)
@@ -69,29 +69,28 @@ test('application tests use a fresh clone at every committed position, even for 
   )
   assert.equal(output, 3)
   assert.deepEqual(seen, [1, 2, 3])
-  await withRehearsal({ to }, async ({ url }) => untouched(url))
+  await rehearse(to, {}, async ({ url }) => untouched(url))
+  for (const input of [
+    { from: undefined },
+    { from: 2 },
+    { from: to },
+    { from: { ...to.starts[0] } },
+    { populate: async () => {} },
+  ]) {
+    await assert.rejects(
+      rehearse(to, input as unknown as Rehearsal, async () => {}),
+      failure('UNQUALIFIED_START')
+    )
+  }
   await assert.rejects(
-    withRehearsal({ to, from: 2 }, async () => {}),
-    failure('UNQUALIFIED_START')
+    rehearse(to, { url: 'unused' } as unknown as Rehearsal, async () => {}),
+    failure('ARGUMENT')
   )
   await assert.rejects(
-    withRehearsal({ to, from: to }, async () => {}),
-    failure('UNQUALIFIED_START')
-  )
-  const unwanted = { to, url: 'not a scratch database' }
-  await assert.rejects(
-    withRehearsal(unwanted, async () => {}),
-    failure('REHEARSAL_TARGET')
-  )
-  await assert.rejects(
-    withRehearsal({ to, populate: async () => {} }, async () => {}),
-    failure('UNQUALIFIED_START')
-  )
-  await assert.rejects(
-    withRehearsal(
+    rehearse(
+      to,
       {
-        to,
-        from: prior,
+        from: startAt(to, 1),
         populate: async ({ url }) => {
           await withClient(url, (c) => c.query('ALTER TABLE lines ADD surprise text'))
         },
@@ -105,20 +104,20 @@ test('application tests use a fresh clone at every committed position, even for 
 test('earlier archived writes still run at every boundary and current application tests catch the same regression', async (t) => {
   const { root, write, commit } = await fixture(t)
   await write('db/migrations/000001_start.sql', legacy)
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('old writer')
   const original = await qualify(root, { application: hash('old') })
   const prior = priorRelease(original, [], [{ file: 'old.sql', sql: oldWriter }])
   await write('db/migrations/000002_remove.sql', 'DROP TRIGGER copy_line ON invoices RESTRICT;')
   await write('db/migrations/000003_restore.sql', trigger)
-  await withPreview(root, async () => {})
+  await refresh({ root })
   commit('restore the effect too late')
-  const to = await qualify(root, { application: hash('current'), from: [original] })
+  const to = await opened(await qualify(root, { application: hash('current'), from: [original] }))
   await assert.rejects(
-    withRehearsal(
+    rehearse(
+      to,
       {
-        to,
-        from: original,
+        from: startAt(to, 1),
         atBoundary: async ({ url, position }) => {
           await withClient(url, async (c) => {
             await c.query(writeInvoice)
@@ -145,7 +144,7 @@ test('known cleanup follows a coalesced deployment and reopens on a returning tr
   const { url } = await cluster.database()
   const target = (await inspectTarget(url)).key
   const release = async (name: string, from?: Deployment) => {
-    await withPreview(root, async () => {})
+    await refresh({ root })
     commit(name)
     const artifact = await qualify(root, { application: hash(name), from: from ? [from.artifact] : [] })
     return { consumers: isolated, url, target, artifact }
