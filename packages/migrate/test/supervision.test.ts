@@ -7,7 +7,8 @@ import { chmod, rm, stat } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
 import { withClient } from '../src/database.js'
-import { fixture } from './fixtures.js'
+import { refresh } from '../src/revision.js'
+import { failure, fixture } from './fixtures.js'
 
 test('the native database is reclaimed even when a development session is killed', { timeout: 30000 }, async (t) => {
   const { root, write } = await fixture(t)
@@ -175,5 +176,52 @@ test(
     } finally {
       await chmod(root, 0o755)
     }
+  }
+)
+
+test(
+  'a second writer is refused during publication and a killed writer cannot strand the project',
+  { timeout: 30000 },
+  async (t) => {
+    const { root, write } = await fixture(t)
+    await write('db/migrations/000001_items.sql', 'CREATE TABLE items(id int);')
+    const app = spawn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `
+    import {channel} from 'node:diagnostics_channel'
+    import {writeSync} from 'node:fs'
+    import {refresh} from '${new URL('../src/revision.js', import.meta.url).href}'
+    channel('postgres-typed-sql.lifecycle').subscribe(({id})=>{
+      if(id==='Template.requested.build.building'){
+        writeSync(1,'preparing')
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20000)
+      }
+    })
+    await refresh({root:process.cwd()})
+  `,
+      ],
+      { cwd: root, timeout: 25000 }
+    )
+    t.after(() => {
+      if (app.exitCode === null && !app.killed) app.kill('SIGKILL')
+    })
+    const done = once(app, 'close')
+    let stderr = ''
+    app.stderr.on('data', (chunk) => {
+      stderr += chunk
+    })
+    const ready = await Promise.race([
+      once(app.stdout, 'data').then(([data]) => String(data)),
+      done.then(() => assert.fail(stderr)),
+    ])
+    assert.equal(ready, 'preparing')
+    await assert.rejects(refresh({ root }), failure('WRITER_BUSY'))
+    await assert.rejects(stat(join(root, 'db/schema.sql')), { code: 'ENOENT' })
+    assert.ok(app.kill('SIGKILL'))
+    assert.equal((await done)[1], 'SIGKILL')
+    assert.equal((await refresh({ root })).receipt.position, 1)
   }
 )

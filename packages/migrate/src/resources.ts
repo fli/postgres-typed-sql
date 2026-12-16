@@ -1,4 +1,4 @@
-import { mkdir, realpath, rmdir } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readdir, realpath, rmdir } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { stamp } from './catalog.js'
 import { startCluster, withClient, type Cluster, type Scratch } from './database.js'
@@ -78,7 +78,7 @@ export async function publish<T>(path: string, work: () => Promise<T>) {
   const parent = dirname(resolve(path))
   await mkdir(parent, { recursive: true })
   const canonical = join(await realpath(parent), basename(resolve(path)))
-  const lock = '/tmp/pts-publish-' + process.getuid?.() + '-' + hash(canonical).slice(0, 32)
+  const lock = hash(canonical)
   let queue = writers.get(lock)
   if (!queue) {
     queue = { enqueue: serialize(), pending: 0 }
@@ -87,22 +87,43 @@ export async function publish<T>(path: string, work: () => Promise<T>) {
   queue.pending++
   try {
     return await queue.enqueue(async () => {
+      // Each contender announces itself before checking for peers. A later
+      // entrant will see the earlier one's claim until publication ends.
+      // Never unlink a shared lock based on a stale observation. Unique
+      // names keep dead-owner cleanup from removing a successor's claim.
+      const uid = process.getuid?.()
+      const directory = '/tmp/pts-publish-' + uid
+      await mkdir(directory, { recursive: true, mode: 0o700 })
+      const stat = await lstat(directory)
+      requireThat(
+        stat.isDirectory() && stat.uid === uid && (stat.mode & 0o077) === 0,
+        'WRITER_BUSY',
+        'Expected a private publication directory.'
+      )
+      const claim = await mkdtemp(join(directory, lock + '-' + process.pid + '-'))
       try {
-        await mkdir(lock, { mode: 0o700 })
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST')
+        for (const peer of await readdir(directory)) {
+          if (!peer.startsWith(lock + '-') || peer === basename(claim)) continue
+          const pid = Number(peer.split('-')[1])
+          requireThat(Number.isSafeInteger(pid) && pid > 0, 'WRITER_BUSY', 'Unrecognized publication claim.')
+          try {
+            process.kill(pid, 0)
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
+              await rmdir(join(directory, peer)).catch((error) => {
+                if (error.code !== 'ENOENT') throw error
+              })
+              continue
+            }
+          }
           throw new MigrationError(
             'WRITER_BUSY',
-            'A writer owns this destination. Retry after it finishes. After a killed writer, remove the empty lock ' +
-              lock +
-              '.'
+            'Another process is publishing to this destination. Retry when it finishes.'
           )
-        throw error
-      }
-      try {
+        }
         return await work()
       } finally {
-        await rmdir(lock)
+        await rmdir(claim)
       }
     })
   } finally {
