@@ -42,6 +42,7 @@ export interface VerifiedPlan {
   /** Release IDs supplied by the host while its deployment fence is held. */
   readonly consumers?: () => Promise<readonly string[]>
   readonly bases: readonly number[]
+  readonly writers: readonly { position: number; release: string }[]
   readonly externalSchemas?: readonly string[]
   readonly queries: readonly Probe[]
   readonly starts: readonly {
@@ -63,6 +64,7 @@ export async function verifyConsumers(plan: VerifiedPlan, position: number) {
   try {
     active = await plan.consumers()
   } catch (cause) {
+    if (cause instanceof MigrationError) throw cause
     throw new MigrationError(
       'UNKNOWN_CONSUMERS',
       'Could not observe the running, resumable and rollback releases.',
@@ -77,12 +79,15 @@ export async function verifyConsumers(plan: VerifiedPlan, position: number) {
     { position }
   )
   const retained = new Set(plan.starts.filter((s) => s.position <= position).map((s) => s.release))
-  if (position === plan.history.steps.length) retained.add(plan.digest)
+  // A minor-only requalification proves the very same application and
+  // query contracts. They are eligible only at their complete boundary.
+  const complete = position === plan.history.steps.length
+  const supported = (id: string) => retained.has(id) || (complete && (id === plan.digest || plan.earlierMinor(id)))
   requireThat(
-    active.every((id) => retained.has(id)),
+    active.every(supported),
     'UNQUALIFIED_CONSUMER',
     'A running or resumable consumer was not rehearsed at this position. Refresh the inventory and requalify.',
-    { position, missing: active.filter((id) => !retained.has(id)) }
+    { position, missing: active.filter((id) => !supported(id)) }
   )
 }
 
@@ -184,6 +189,7 @@ async function executeIndex(client: Client, step: Step, { release, expected, mea
       state.go('claim')
     }
     if (!found) {
+      if (plan) await verifyConsumers(plan, step.position - 1)
       state.go('create')
       await client.query(step.sql)
       state.go('inspect')
@@ -213,7 +219,7 @@ async function executeBackfill(client: Client, step: Step, { release, measure, a
   requireThat(op.kind === 'backfill-default', 'BACKFILL_SHAPE', 'Expected a default backfill.')
   const state = flow('Backfill', 'new', {
     new: { begin: 'ready', resume: 'ready', stop: 'held' },
-    ready: { run: 'working' },
+    ready: { run: 'working', stop: 'held' },
     working: { batch: 'ready', verified: 'completed', stop: 'held' },
     completed: {},
     held: {},
@@ -226,6 +232,7 @@ async function executeBackfill(client: Client, step: Step, { release, measure, a
       )
     state.go(attempt ? 'resume' : 'begin')
     for (;;) {
+      if (plan) await verifyConsumers(plan, step.position - 1)
       state.go('run')
       const boundary = await transaction(client, async () => {
         await client.query(step.sql)
@@ -319,18 +326,20 @@ async function run(client: Client, history: History, mode: Mode) {
       requireThat(
         qualified.bases.includes(before.count) ||
           qualified.starts.some((start) => start.position === before.count) ||
-          (next && before.lastRelease && qualified.earlierMinor(before.lastRelease)),
+          qualified.writers.some((w) => w.position === before.count && w.release === before.lastRelease) ||
+          (before.lastRelease && qualified.earlierMinor(before.lastRelease)),
         'UNQUALIFIED_START',
-        'Rehearse this database prefix with --base or retain a release at this position.'
+        'Qualify this database prefix with its original writer, starting commit or supported consumer.'
       )
     }
     if (unbound && before.count) {
       // Older native ledgers did not bind a project or exclusions. Verify
       // their actual writer once before attaching the missing scope.
       requireThat(
-        qualified.starts.some((s) => s.position === before.count && s.release === before.lastRelease),
+        qualified.writers.some((w) => w.position === before.count && w.release === before.lastRelease) ||
+          qualified.starts.some((s) => s.position === before.count && s.release === before.lastRelease),
         'UNBOUND_PROJECT',
-        'Retain the last native writer when first upgrading a beta.3 target.'
+        'Include the last native writer when first upgrading a beta.3 target.'
       )
     }
     if (qualified) await verifyConsumers(qualified, before.count)
@@ -340,17 +349,36 @@ async function run(client: Client, history: History, mode: Mode) {
         'UNBOUND_PROJECT',
         'Resume the outstanding operation with its original runner before binding the project.'
       )
-    if (mode.kind === 'status' && (next || unbound || !before.initialized)) {
+    const decision = !before.initialized
+      ? { kind: 'initialize' as const }
+      : unbound
+        ? { kind: 'bind' as const }
+        : before.attempt
+          ? {
+              kind: 'recover' as const,
+              attempt:
+                next?.execution.kind === 'backfill-default'
+                  ? {
+                      kind: 'backfill-default' as const,
+                      position: before.attempt.position,
+                      writer: before.attempt.release,
+                      processed: before.attempt.processed,
+                    }
+                  : {
+                      kind: 'concurrent-index' as const,
+                      position: before.attempt.position,
+                      writer: before.attempt.release,
+                    },
+            }
+          : next
+            ? { kind: 'apply' as const }
+            : { kind: 'complete' as const }
+    if (mode.kind === 'status' && decision.kind !== 'complete') {
       state.go('missing')
       return {
         status: 'pending' as const,
-        required: !before.initialized
-          ? ('initialize' as const)
-          : unbound
-            ? ('bind' as const)
-            : before.attempt
-              ? ('recover' as const)
-              : ('apply' as const),
+        decision,
+        required: decision.kind,
         count: before.count,
         applied,
         remaining: history.steps.slice(before.count).map((s) => s.file),
@@ -365,9 +393,10 @@ async function run(client: Client, history: History, mode: Mode) {
       else if (qualified) await transaction(client, () => bindProject(client, qualified.scope))
       state.go('bound')
     }
-    if (!before.initialized || (unbound && next)) await setup()
+    if (decision.kind === 'initialize' || (decision.kind === 'bind' && next)) await setup()
     for (const step of history.steps.slice(before.count)) {
-      if (qualified && step !== next) await verifyConsumers(qualified, step.position - 1)
+      if (qualified && (step !== next || decision.kind === 'initialize' || decision.kind === 'bind'))
+        await verifyConsumers(qualified, step.position - 1)
       active = step
       state.go('apply')
       const expected = qualified?.proof.boundaries[step.position - 1]
@@ -414,7 +443,10 @@ async function run(client: Client, history: History, mode: Mode) {
         await verifyProbes(client, qualified.queries)
       await assertions(client, checksAt(qualified, after.count))
       if (next) await verifyConsumers(qualified, after.count)
-      if (unbound && !next) await setup()
+      if (decision.kind === 'bind' && !next) {
+        await verifyConsumers(qualified, after.count)
+        await setup()
+      }
       requireThat(
         await projectBinding(client, qualified.scope),
         'UNBOUND_PROJECT',
@@ -424,6 +456,7 @@ async function run(client: Client, history: History, mode: Mode) {
     state.go('verified')
     return {
       status: 'complete' as const,
+      decision: { kind: 'complete' as const },
       required: undefined,
       count: after.count,
       applied,
@@ -478,12 +511,16 @@ export async function rehearseThrough(database: Scratch, history: History, plan:
 
 export function reconcile(url: string, target: string, plan: VerifiedPlan, kind: 'status' | 'apply') {
   return withClient(url, async (client) => {
-    const { status, required, count, applied, remaining, attempt, processed } = await run(client, plan.history, {
-      kind,
-      target,
-      plan,
-    })
-    return { status, required, count, applied, remaining, attempt, processed, target, release: plan.digest }
+    const { status, required, count, applied, remaining, attempt, processed, decision } = await run(
+      client,
+      plan.history,
+      {
+        kind,
+        target,
+        plan,
+      }
+    )
+    return { status, required, count, applied, remaining, attempt, processed, target, release: plan.digest, decision }
   })
 }
 

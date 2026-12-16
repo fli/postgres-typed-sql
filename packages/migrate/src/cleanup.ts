@@ -5,7 +5,8 @@ import { readHistory } from './history.js'
 import { identity, reason, requireThat } from './io.js'
 import { currentTarget, lock } from './ledger.js'
 import type { Client } from 'pg'
-import { describeRelease, observeRelease, type Artifact, type Deployment } from './release.js'
+import { open } from './artifact.js'
+import { observeRelease, type Artifact, type Deployment } from './release.js'
 import { replay } from './runner.js'
 
 /** A suggestion is a fresh catalog observation, never authorization to drop an object. */
@@ -118,7 +119,7 @@ export async function reconcileCleanup(task: Obligation, deployments: readonly D
         await withClient(entry.url, async (client) => {
           await lock(client)
           requireThat((await currentTarget(client)).key === target, 'WRONG_TARGET', 'Target identity changed.')
-          await inspect(client, (await describeRelease(entry.artifact)).externalSchemas ?? [])
+          await inspect(client, (await open(entry.artifact)).plan.externalSchemas ?? [])
         })
     } catch (error) {
       blockers.push({ target, reason: reason(error) })

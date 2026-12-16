@@ -1,8 +1,7 @@
-import { randomUUID } from 'node:crypto'
 import { relative } from 'node:path'
 import { compatible, retainContracts, verifyContracts } from './contracts.js'
 import { catalog } from './catalog.js'
-import { withClient, withCluster, type Scratch } from './database.js'
+import { withClient, type Scratch } from './database.js'
 import { compareEffects, writtenTables } from './effects.js'
 import { flow } from './flow.js'
 import {
@@ -15,6 +14,7 @@ import {
   prefixFor,
   projectFiles,
   replaceProject,
+  readBlob,
   revision,
   snapshot,
   storeTree,
@@ -22,7 +22,7 @@ import {
   type Snapshot,
 } from './git.js'
 import { filename, migrations, readHistory, schema, suffix, type History, type Step } from './history.js'
-import { identity, requireThat } from './io.js'
+import { identity, requireThat, utf8 } from './io.js'
 import {
   evaluate,
   generated,
@@ -34,7 +34,9 @@ import {
   type Revision,
 } from './project.js'
 import { verifyProbes } from './probes.js'
-import { replay } from './runner.js'
+import { commitId, exact, guard, nonempty, policy, programs } from './input.js'
+import { inWorkspace, scope, type Context, type Workspace } from './resources.js'
+import { consume, type GitRevision } from './revision.js'
 
 export interface Contribution {
   readonly id: string
@@ -44,8 +46,8 @@ export interface Contribution {
   readonly digest: string
 }
 
-export interface AdmissionOptions extends ProjectOptions {
-  readonly head: string
+interface Integration extends Context, ProjectOptions {
+  readonly parent: string
   /** Positional SQL still used by the current main application. */
   readonly retainedPrograms?: ProjectOptions['programs']
 }
@@ -59,17 +61,131 @@ export interface Candidate {
   readonly evidence: string
 }
 
-export async function capture(
-  root: string,
-  options: { base: string; source?: string; id?: string }
-): Promise<Contribution> {
-  const base = await revision(root, options.base)
-  const source = await revision(root, options.source ?? 'HEAD')
-  await ancestor(root, base, source)
-  const id = options.id ?? randomUUID()
-  requireThat(id.trim() && id.length <= 256, 'INVALID_REQUEST', 'Expected a nonempty submission ID.')
+export interface Change {
+  readonly base: string
+  readonly source: string
+  readonly id?: string
+}
+export interface Preparation extends Integration {
+  readonly change: Change
+}
+export type Admission = Integration &
+  (
+    | { readonly candidate: { readonly direct: string; merge?: never; squash?: never }; readonly change?: never }
+    | {
+        readonly candidate:
+          | { readonly merge: string; direct?: never; squash?: never }
+          | { readonly squash: string; direct?: never; merge?: never }
+        readonly change: Change
+      }
+  )
+export interface AdmissionReceipt extends Candidate {
+  readonly commit: string
+  readonly verification: 'inherited' | 'checked'
+  readonly parents: readonly string[]
+}
+
+export function pinChange(input: Change) {
+  exact(input, ['base', 'source', 'id'], 'change')
+  const { base, source, id } = input
+  requireThat(
+    id === undefined || (typeof id === 'string' && id.trim() && id.length <= 256),
+    'INVALID_REQUEST',
+    'Expected a stable nonempty submission ID.'
+  )
+  return Object.freeze({ base: commitId(base), source: commitId(source), id })
+}
+
+export async function contribution(root: string, change: Change): Promise<Contribution> {
+  const { base, source, id } = pinChange(change)
   const { project } = await location(root)
-  return Object.freeze({ id, project, base, source, digest: identity([project, base, source]) })
+  const digest = identity([project, base, source])
+  return Object.freeze({ id: id ?? digest, project, base, source, digest })
+}
+
+function pin(input: Integration) {
+  const { root, parent, signal, resources } = input
+  guard(signal)
+  return {
+    root: nonempty(root, 'project root'),
+    parent: commitId(parent),
+    resources,
+    signal,
+    ...policy(input),
+    retainedPrograms: programs(input.retainedPrograms),
+  }
+}
+
+const keys = ['root', 'parent', 'change', 'resources', 'signal', 'generatedFiles', 'programs', 'retainedPrograms']
+
+export async function prepare(input: Preparation) {
+  exact(input, keys, 'preparation')
+  const change = pinChange(input.change)
+  const options = pin(input)
+  return inWorkspace(options, 'git', async (pool, root) => {
+    const request = await contribution(root, change)
+    return (await combine(pool, root, request, options)).receipt
+  })
+}
+
+export async function checkedParents(root: string, commit: string, parents: readonly string[]) {
+  // Read the raw object to avoid hiding a parent at a shallow boundary.
+  requireThat(
+    (await git(root, ['cat-file', '-t', commit])).toString().trim() === 'commit',
+    'WRONG_CANDIDATE',
+    'The selected object must be a commit, never a bare tree.'
+  )
+  const header = (await git(root, ['cat-file', 'commit', commit])).toString().split('\n\n', 1)[0] ?? ''
+  const actual = header
+    .split('\n')
+    .filter((line) => line.startsWith('parent '))
+    .map((line) => line.slice(7))
+  requireThat(
+    identity(actual) === identity(parents),
+    'WRONG_CANDIDATE',
+    'The ordered Git parents differ from the expected submission.'
+  )
+  return revision(root, commit, 'tree')
+}
+
+export function admit(input: Admission): Promise<{ receipt: AdmissionReceipt; value: undefined }>
+export function admit<T>(
+  input: Admission,
+  work: (r: GitRevision) => Promise<T>
+): Promise<{ receipt: AdmissionReceipt; value: T }>
+export async function admit<T>(input: Admission, work?: (r: GitRevision) => Promise<T>) {
+  exact(input, [...keys, 'candidate'], 'admission')
+  requireThat(typeof work === 'function' || work === undefined, 'ARGUMENT', 'Provide a candidate callback.')
+  const options = pin(input)
+  const { candidate } = input
+  exact(candidate, ['direct', 'merge', 'squash'], 'candidate')
+  requireThat(
+    Object.keys(candidate).length === 1,
+    'WRONG_CANDIDATE',
+    'Supply exactly one direct, merge or squash commit.'
+  )
+  const direct = Object.hasOwn(candidate, 'direct')
+  requireThat(
+    direct !== Object.hasOwn(input, 'change'),
+    'WRONG_CANDIDATE',
+    'Only merge and squash candidates require an original change.'
+  )
+  const commit = commitId((candidate.direct ?? candidate.merge ?? candidate.squash) as string)
+  const change = direct ? { base: options.parent, source: commit } : pinChange(input.change as Change)
+  const parents = Object.freeze(candidate.merge ? [options.parent, change.source] : [options.parent])
+  return inWorkspace(options, 'git', async (pool, root) => {
+    const tree = await checkedParents(root, commit, parents)
+    const request = await contribution(root, change)
+    const { receipt, value } = await combine(pool, root, request, options, tree, work)
+    const result: AdmissionReceipt = Object.freeze({
+      ...receipt,
+      commit,
+      parents,
+      verification: receipt.revision ? 'checked' : 'inherited',
+      evidence: identity([receipt.evidence, commit, parents]),
+    })
+    return { receipt: result, value }
+  })
 }
 
 function managed(path: string) {
@@ -126,30 +242,34 @@ async function compareQueries(prior: Revision, after: Revision, db: Scratch) {
 
 // Only immutable Git object IDs escape. The caller owns publication and
 // must advance its ref conditionally against the returned parent.
-export async function prepare(root: string, request: Contribution, options: AdmissionOptions): Promise<Candidate> {
+async function combine<T>(
+  pool: Workspace,
+  root: string,
+  request: Contribution,
+  options: ReturnType<typeof pin>,
+  expected?: string,
+  work?: (r: GitRevision) => Promise<T>
+): Promise<{ receipt: Candidate; value?: T }> {
   const life = flow('Admission', 'received', {
     received: { combine: 'merging', reject: 'held' },
     merging: { inherit: 'prepared', materialize: 'replaying', reject: 'held' },
     replaying: { verify: 'checking', reject: 'held' },
     checking: { checked: 'prepared', reject: 'held' },
-    prepared: {},
+    prepared: { accept: 'accepted', reject: 'held' },
+    accepted: {},
     held: {},
   })
-  const { base, source, id, project, digest } = request
-  requireThat(
-    !('fixture' in options),
-    'REMOVED_FIXTURE',
-    'Admission fixtures were removed. Revise conflicting SQL against the current parent and run application tests separately.'
-  )
-  const checked = await capture(root, { base, source, id })
-  requireThat(
-    checked.digest === digest && checked.project === project && base === checked.base && source === checked.source,
-    'REQUEST_CHANGED',
-    'The original request was modified.'
-  )
+  const { base, source, project } = request
+  guard(options.signal)
   const original = await snapshot(root, base)
   const submitted = await snapshot(root, source)
-  const latest = await snapshot(root, options.head)
+  const latest = await snapshot(root, options.parent)
+  requireThat(
+    original.commit === base && submitted.commit === source && latest.commit === options.parent,
+    'INVALID_COMMIT',
+    'Use the actual commit object ID.'
+  )
+  await ancestor(root, base, source)
   await ancestor(root, base, latest.commit)
   const mergeBase = (await git(root, ['merge-base', '--all', source, latest.commit])).toString().trim()
   requireThat(
@@ -186,18 +306,37 @@ export async function prepare(root: string, request: Contribution, options: Admi
     async function candidate(assigned: Candidate['assigned'], selected?: Revision) {
       const tree = await storeTree(latest.repository, replaceProject(whole, project, files))
       const revision = selected?.revision
-      const evidence = identity([checked, parent, tree, revision, assigned, options.retainedPrograms])
+      guard(options.signal)
+      requireThat(
+        !expected || expected === tree,
+        'WRONG_CANDIDATE',
+        'The submitted tree differs from the independently prepared result.'
+      )
+      const evidence = identity([request, parent, tree, revision, assigned, options.retainedPrograms])
       life.go(selected ? 'checked' : 'inherit')
-      return { request: checked, parent, tree, revision, assigned, evidence }
+      return Object.freeze({
+        request,
+        parent,
+        tree,
+        revision,
+        assigned: Object.freeze(assigned.map((item) => Object.freeze(item))),
+        evidence,
+      })
     }
     // The host can reuse the parent's database result for documentation.
     // Unknown files take the checked path.
     if (
+      !work &&
+      !files.has('postgres-typed-sql.config.mjs') &&
+      (!options.generatedFiles || [...files.keys()].some(generated)) &&
       !options.programs?.length &&
       !options.retainedPrograms?.length &&
       edits.every((path) => /^(README\.md|docs\/.+\.md)$/u.test(path))
-    )
-      return await candidate([])
+    ) {
+      const receipt = await candidate([])
+      life.go('accept')
+      return { receipt }
+    }
     // A first upgrading contribution can remove the prior layout. Retained
     // deployment assertions are read from the pinned release, never Git.
     const currentDir = await copy(new Map([...latest.files].filter(([path]) => !retiredInput(path))))
@@ -241,64 +380,75 @@ export async function prepare(root: string, request: Contribution, options: Admi
       )
     }
     life.go('materialize')
-    return await withCluster(async (cluster) => {
-      const start = await cluster.database()
-      await replay(start, before)
-      const head = landed.length ? await cluster.database(start) : start
-      if (landed.length) await replay(head, current)
-      const after = await cluster.database(head)
-      await replay(after, integrated)
-      life.go('verify')
-      let intended: Revision | undefined
-      if (landed.length) {
-        const draft = mine.length ? await cluster.database(start) : start
-        if (mine.length) await replay(draft, proposed)
-        const facts = (db: Scratch) => withClient(db.url, (client) => catalog(client))
-        if (mine.length) compareEffects(await facts(start), await facts(draft), await facts(head), await facts(after))
-        intended = await evaluate(sourceDir, draft, proposed, 'refresh', options)
-        await retain(after, intended)
-      }
-      const generatedFiles =
-        options.generatedFiles || [...latest.files.keys(), ...submitted.files.keys()].some(generated)
-      const result = await evaluate(dir, after, integrated, 'refresh', { generatedFiles, programs: options.programs })
-      if (intended) await compareQueries(intended, result, after)
-      if (mine.length) {
-        const retained = await evaluate(currentDir, head, current, 'refresh', {
-          ...options,
-          programs: options.retainedPrograms,
+    const result = await pool.use(
+      async (get) => {
+        guard(options.signal)
+        const start = await get(before)
+        const head = landed.length ? await get(current) : start
+        const after = mine.length ? await get(integrated) : head
+        life.go('verify')
+        let intended: Revision | undefined
+        if (landed.length) {
+          const draft = mine.length ? await get(proposed) : start
+          const facts = (db: Scratch) => withClient(db.url, (c) => catalog(c))
+          if (mine.length)
+            compareEffects(await facts(start.db), await facts(draft.db), await facts(head.db), await facts(after.db))
+          intended = await evaluate(sourceDir, draft.db, proposed, 'refresh', options)
+          await retain(after.db, intended)
+        }
+        const generatedFiles =
+          options.generatedFiles || [...latest.files.keys(), ...submitted.files.keys()].some(generated)
+        const selected = await evaluate(dir, after.db, integrated, 'refresh', {
+          generatedFiles,
+          programs: options.programs,
         })
-        await retain(after, retained)
-        await compareQueries(retained, result, after)
+        if (intended) await compareQueries(intended, selected, after.db)
+        if (mine.length) {
+          const retained = await evaluate(currentDir, head.db, current, 'refresh', {
+            ...options,
+            programs: options.retainedPrograms,
+          })
+          await retain(after.db, retained)
+          await compareQueries(retained, selected, after.db)
+        }
+        await generatedOutputs(root, dir, files)
+        const receipt = await candidate(assigned, selected)
+        return { template: after, value: { receipt, selected } }
+      },
+      async ({ receipt, selected }, copy) => {
+        const value = await consume(
+          dir,
+          selected,
+          copy,
+          options.signal,
+          work
+            ? async (revision) => {
+                const reads = scope('Source')
+                return reads.finish(() =>
+                  work(
+                    Object.freeze({
+                      ...revision,
+                      read: (path: string) =>
+                        reads.run(async () => {
+                          const blob = files.get(nonempty(path, 'project-relative Git path'))
+                          requireThat(blob, 'MISSING_FILE', 'Missing project file in the verified Git tree: ' + path)
+                          return utf8(await readBlob(root, blob), path)
+                        }),
+                    })
+                  )
+                )
+              }
+            : undefined
+        )
+        return { receipt, value }
       }
-      await generatedOutputs(root, dir, files)
-      return candidate(assigned, result)
-    })
+    )
+    life.go('accept')
+    return result
   } catch (error) {
     life.go('reject')
     throw error
   } finally {
     await Promise.all(copies.map((c) => c.close()))
   }
-}
-
-export async function verifyCandidate(
-  root: string,
-  request: Contribution,
-  options: AdmissionOptions,
-  candidateRef: string
-) {
-  const candidate = await prepare(root, request, options)
-  // A candidate can be a moving branch. Pin it once so both its tree
-  // and parent are verified against the same immutable Git object.
-  const object = (await git(root, ['rev-parse', '--verify', '--end-of-options', candidateRef + '^{}']))
-    .toString()
-    .trim()
-  const tree = await revision(root, object, 'tree')
-  if (object !== tree) {
-    const commit = await revision(root, object)
-    const parents = (await git(root, ['show', '--no-patch', '--format=%P', commit])).toString().trim()
-    requireThat(parents === candidate.parent, 'WRONG_CANDIDATE', 'The candidate does not have the checked parent.')
-  }
-  requireThat(tree === candidate.tree, 'WRONG_CANDIDATE', 'The submitted tree differs from the prepared result.')
-  return candidate
 }

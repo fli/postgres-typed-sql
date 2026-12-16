@@ -1,4 +1,14 @@
-import { prepare, type AdmissionOptions, type Candidate, type Contribution } from './admission.js'
+import {
+  checkedParents,
+  prepare,
+  contribution,
+  pinChange,
+  type Preparation,
+  type Candidate,
+  type Contribution,
+  type Change,
+} from './admission.js'
+import { commitId, exact, guard, nonempty, policy, programs } from './input.js'
 import { flow } from './flow.js'
 import { ancestor, git, location, revision, storeBlob } from './git.js'
 import { hash, identity, MigrationError, requireThat } from './io.js'
@@ -12,7 +22,7 @@ export interface Landing {
   readonly evidence: string
 }
 
-export interface LocalHost extends Omit<AdmissionOptions, 'head'> {
+export interface LocalHost extends Omit<Preparation, 'parent'> {
   /** The host owns the target ref and any required app checks and commit. */
   readonly ref: string
   readonly admit: (candidate: Candidate) => Promise<string>
@@ -22,7 +32,14 @@ function receiptRef(ref: string, id: string) {
   return 'refs/pts-migrate/accepted/' + hash(ref + '\0' + id)
 }
 
-export async function lookup(root: string, ref: string, request: Contribution): Promise<Landing | undefined> {
+export async function lookup(input: { root: string; ref: string; change: Change }) {
+  exact(input, ['root', 'ref', 'change'], 'lookup')
+  const { root, ref, change } = input
+  requireThat(nonempty(ref, 'branch ref').startsWith('refs/heads/'), 'INVALID_REF', 'Use a full local branch ref.')
+  return accepted(root, ref, await contribution(nonempty(root, 'project root'), change))
+}
+
+async function accepted(root: string, ref: string, request: Contribution): Promise<Landing | undefined> {
   const { project } = await location(root)
   requireThat(
     project === request.project && request.digest === identity([project, request.base, request.source]),
@@ -61,7 +78,27 @@ async function checkBranch(root: string, ref: string) {
 /** Adapter for a local integration ref. The package creates no commits.
  * A hosted service must provide the equivalent atomic update at its own
  * authority. A local ref followed by an unconditional push is insufficient. */
-export async function submitLocal(root: string, request: Contribution, host: LocalHost): Promise<Landing> {
+export async function submitLocal(host: LocalHost): Promise<Landing> {
+  exact(
+    host,
+    ['root', 'ref', 'change', 'admit', 'resources', 'signal', 'generatedFiles', 'programs', 'retainedPrograms'],
+    'local host'
+  )
+  const { root, ref, resources, signal, admit } = host
+  nonempty(root, 'project root')
+  nonempty(ref, 'branch ref')
+  guard(signal)
+  requireThat(typeof admit === 'function', 'ARGUMENT', 'The integration host must supply a commit callback.')
+  const change = pinChange(host.change)
+  const integration = {
+    root,
+    resources,
+    signal,
+    change,
+    ...policy(host),
+    retainedPrograms: programs(host.retainedPrograms),
+  }
+  const input = await contribution(root, change)
   const state = flow('Submission', 'reconciling', {
     reconciling: {
       duplicate: 'accepted',
@@ -77,32 +114,30 @@ export async function submitLocal(root: string, request: Contribution, host: Loc
     held: {},
   })
   try {
-    const ref = host.ref
-    const input = Object.freeze({ ...request })
     await checkBranch(root, ref)
     let unknown: unknown
     for (let attempt = 0; attempt <= 3; attempt++) {
       // Observe the parent before looking up the receipt. If another retry
       // lands in this gap, we will see it or lose the parent comparison.
       const head = await revision(root, ref)
-      const landed = await lookup(root, ref, input)
+      const landed = await accepted(root, ref, input)
       if (landed) {
         state.go(attempt ? 'confirmed' : 'duplicate')
         return landed
       }
       if (attempt === 3) break
       state.go('prepare')
-      const candidate = Object.freeze(await prepare(root, input, { ...host, head }))
+      const candidate = await prepare({ ...integration, parent: head })
       state.go('candidate')
       requireThat(
         candidate.tree !== (await revision(root, head, 'tree')),
         'EMPTY_SUBMISSION',
         'No change remains to land on this parent.'
       )
-      const commit = await revision(root, await host.admit(candidate))
-      const parents = (await git(root, ['show', '--no-patch', '--format=%P', commit])).toString().trim()
+      const commit = commitId(await admit(candidate))
+      guard(signal)
       requireThat(
-        parents === head && (await revision(root, commit, 'tree')) === candidate.tree,
+        (await checkedParents(root, commit, [head])) === candidate.tree,
         'WRONG_CANDIDATE',
         'The host must supply the admitted tree with exactly its checked parent.'
       )
@@ -116,6 +151,7 @@ export async function submitLocal(root: string, request: Contribution, host: Loc
       }
       const object = await storeBlob(root, JSON.stringify(receipt))
       await checkBranch(root, ref)
+      guard(signal)
       state.go('authorized')
       try {
         await git(
@@ -134,7 +170,7 @@ export async function submitLocal(root: string, request: Contribution, host: Loc
       } catch (error) {
         state.go('unknown')
         unknown = error
-        if ((await revision(root, ref)) === head && !(await lookup(root, ref, input))) break
+        if ((await revision(root, ref)) === head && !(await accepted(root, ref, input))) break
       }
     }
     state.go('exhausted')

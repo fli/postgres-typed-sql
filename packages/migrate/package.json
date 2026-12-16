@@ -1,7 +1,7 @@
 {
   "name": "postgres-typed-sql-migrate",
-  "version": "0.1.0-beta.6",
-  "description": "PostgreSQL migration preparation, typed previews and release verification",
+  "version": "0.1.0-beta.7",
+  "description": "PostgreSQL migrations with typed SQL, Git admission and verified releases",
   "type": "module",
   "license": "MIT",
   "author": "Francis Li",

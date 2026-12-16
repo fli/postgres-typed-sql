@@ -1,6 +1,7 @@
-import { readFile, readdir, realpath } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { readFile, readdir, realpath, rename, rm } from 'node:fs/promises'
 import type { Files } from './git.js'
-import { join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { compileProject, type Compilation } from 'postgres-typed-sql/project'
 import { openImmutableProject } from 'postgres-typed-sql/reader'
 import { probe, verifyRoutines, type Probe } from './probes.js'
@@ -159,7 +160,7 @@ export async function verifyFiles(root: string, revision: Revision) {
     'Migration history changed during preparation.'
   )
   requireThat(
-    hash(await readFile(join(root, schema))) === revision.schema,
+    (await optionalFile(join(root, schema)).then((bytes) => bytes && hash(bytes))) === revision.schema,
     'STALE',
     'The generated schema changed during preparation.'
   )
@@ -239,21 +240,29 @@ export async function evaluate(
   return result
 }
 
-export async function writeReader(root: string, revision: Revision, output: string) {
+export async function writeReader(root: string, revision: Revision, output: string, guard: () => void) {
   const compiled = revision.compilation
   requireThat(compiled?.prepared, 'MISSING_ANALYSIS', 'No typed SQL project is present.')
   requireThat(output.endsWith('.pts'), 'INVALID_READER', 'Choose a .pts destination for the prepared reader.')
   await verifyFiles(await realpath(root), revision)
-  const receipt = { ...(await compiled.prepared.write(resolve(output))), configIdentity: compiled.configIdentity }
-  const reader = await openImmutableProject(await realpath(root), receipt)
-  for (const source of reader.sources) {
-    const sql = await readFile(source, 'utf8')
-    requireThat(
-      reader.compile(source, sql) === compiled.prepared.compile(source, sql),
-      'STALE',
-      'Reader bytes differ from the selected project.'
-    )
+  const file = resolve(output)
+  const staged = join(dirname(file), '.' + randomUUID() + '.pts')
+  try {
+    const receipt = { ...(await compiled.prepared.write(staged)), configIdentity: compiled.configIdentity }
+    const reader = await openImmutableProject(await realpath(root), receipt)
+    for (const source of reader.sources) {
+      const sql = await readFile(source, 'utf8')
+      requireThat(
+        reader.compile(source, sql) === compiled.prepared.compile(source, sql),
+        'STALE',
+        'Reader bytes differ from the selected project.'
+      )
+    }
+    await verifyFiles(root, revision)
+    guard()
+    await rename(staged, file)
+    return { ...receipt, file }
+  } finally {
+    await rm(staged, { force: true })
   }
-  await verifyFiles(root, revision)
-  return receipt
 }

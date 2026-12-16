@@ -1,35 +1,57 @@
 export {
-  capture,
   prepare,
-  verifyCandidate,
-  type AdmissionOptions,
+  admit,
+  type Change,
   type Candidate,
-  type Contribution,
+  type Admission,
+  type AdmissionReceipt,
+  type Preparation,
 } from './admission.js'
 export { baseline } from './adoption.js'
-export { cleanup, cleanupSubject, inspectCleanup, reconcileCleanup, type Obligation } from './cleanup.js'
-export { newMigration, readHistory, suffix, type History, type Step, type Source, type Execution } from './history.js'
+export { newMigration, readHistory, type History, type Step, type Source, type Execution } from './history.js'
 export { show, diff } from './inspect.js'
 export { MigrationError } from './io.js'
-export { inspectTarget, inspectInstallation, type Installation, type Target } from './ledger.js'
-export { check, openPreview, withPreview, type CheckOptions, type Selection } from './preview.js'
-export { writeReader, type Revision, type ProjectOptions } from './project.js'
+export type { Installation, Target as Identity } from './ledger.js'
+export type { Obligation } from './cleanup.js'
 export {
-  activate,
-  type Controller,
-  type Serving,
   apply,
-  describeRelease,
   adopt,
-  qualify,
-  retain,
-  readArtifact,
+  activate,
   status,
-  writeArtifact,
-  type Artifact,
-  type Deployment,
+  inspect,
+  inspectCleanup,
+  reconcileCleanup,
+  type Target,
+  type Rollout,
+  type Deployed,
+} from './target.js'
+export type { Controller, Serving } from './release.js'
+export {
+  check,
+  refresh,
+  type Project,
+  type Receipt,
+  type Revision,
+  type GitRevision,
+  type Database,
+  type SQL,
+} from './revision.js'
+export { withResources, type Resources } from './resources.js'
+export {
+  qualify,
+  requalify,
+  openArchive,
+  retain,
+  type Archive,
+  type Build,
+  type ConsumerArchive,
+  type HistoricalRelease,
+  type Release,
+  type Writer,
+  type Start,
   type Qualification,
-} from './release.js'
+  type Requalification,
+  type DatabaseStart,
+} from './archive.js'
 export { lookup, submitLocal, type Landing, type LocalHost } from './submit.js'
-export { releaseQueries } from './artifact.js'
-export { withRehearsal, type Rehearsal, type RehearsalDatabase } from './rehearsal.js'
+export { rehearse, type FinalDatabase, type Rehearsal, type RehearsalDatabase } from './rehearsal.js'

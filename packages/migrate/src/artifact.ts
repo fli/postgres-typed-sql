@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { scope, type CatalogChanges } from './catalog.js'
 import { requirements, type Contracts } from './contracts.js'
 import { history, statements, type Source } from './history.js'
-import { hash, identity, optionalFile, requireThat, utf8 } from './io.js'
+import { hash, identity, MigrationError, optionalFile, requireThat, utf8 } from './io.js'
 import type { Probe } from './probes.js'
 import type { Proof, VerifiedPlan } from './runner.js'
 
@@ -23,7 +23,11 @@ interface Behavior {
 }
 
 export interface Payload extends Behavior {
-  format: 1 | 2
+  format: 1 | 2 | 3
+  baseCommits?: { commit: string; position: number }[]
+  writers?: { release: string; position: number; proof: string }[]
+  programs?: Source[]
+  recovery?: { version: number; release: string }[]
   externalSchemas?: readonly string[]
   producer: string
   source: { commit: string; tree: string; project: string }
@@ -41,7 +45,7 @@ export interface Payload extends Behavior {
 
 // Portable, independently pinned input for compatibility checks. No migration
 // bodies, previous releases or executable JavaScript belong in this value.
-interface RecordData extends Behavior {
+export interface RecordData extends Behavior {
   format: 'consumer/1'
   release: string
   application: string
@@ -79,26 +83,31 @@ export function encode(data: Payload | RecordData): Artifact {
   return { bytes, sha256: hash(bytes) }
 }
 
-// The ledger already pins *all* the bytes of the unfinished release. On
-// a provider minor update, test whether changing just server_version_num
-// reproduces that SHA-256. Never project caller IDs or normal upgrade bases.
-// Called only after checking the actual server against the new qualification.
+// Only an explicit requalification carries recovery authority. Reconstruct
+// every pinned predecessor including its own earlier recovery evidence.
+// An upgrade base or a serving caller never authorizes an interrupted claim.
 function earlierMinor(data: Payload) {
-  const seen = new Set<string>()
-  let version = data.version
-  return (writer: string) => {
-    if (seen.has(writer)) return true
-    if (!digestPattern.test(writer)) return false
-    while (version > 180000) {
-      const id = encode({ ...data, version: --version }).sha256
-      seen.add(id)
-      if (id === writer) return true
-    }
-    return false
+  const ids = new Set<string>()
+  const chain = data.recovery ?? []
+  requireThat(Array.isArray(chain) && chain.length < 10000, 'ARTIFACT_PROOF', 'Invalid recovery history.')
+  let last = 179999
+  for (const [index, link] of chain.entries()) {
+    const original = encode({ ...data, version: link.version, recovery: index ? chain.slice(0, index) : undefined })
+    requireThat(
+      Number.isSafeInteger(link.version) &&
+        link.version > last &&
+        link.version < data.version &&
+        link.release === original.sha256,
+      'ARTIFACT_PROOF',
+      'Recovery must reproduce the original pinned release with only a PostgreSQL minor change.'
+    )
+    last = link.version
+    ids.add(link.release)
   }
+  return (writer: string) => ids.has(writer)
 }
 
-function decode(artifact: Artifact) {
+export function decode(artifact: Artifact) {
   // Copy before awaiting so a buffer retained by the caller cannot rewrite a
   // qualified command between its digest check and its execution.
   const bytes = Buffer.from(artifact.bytes)
@@ -108,7 +117,13 @@ function decode(artifact: Artifact) {
     'ARTIFACT_DIGEST',
     'Release bytes differ from the selected digest.'
   )
-  const data: Payload | RecordData = JSON.parse(utf8(bytes, 'release'))
+  let data: Payload | RecordData
+  try {
+    data = JSON.parse(utf8(bytes, 'release'))
+  } catch {
+    throw new MigrationError('ARTIFACT_PROOF', 'Expected an intact release archive.')
+  }
+  requireThat(data && typeof data === 'object', 'ARTIFACT_PROOF', 'Expected a release or consumer archive.')
   return { data, digest }
 }
 
@@ -116,13 +131,58 @@ export function open(artifact: Artifact, requireProducer = true) {
   return verifyRelease(decode(artifact), requireProducer)
 }
 
+function validSources(sources: readonly Source[]) {
+  return (
+    Array.isArray(sources) &&
+    sources.every(
+      (source) => source && typeof source.file === 'string' && source.file.length && typeof source.sql === 'string'
+    )
+  )
+}
+
+function verifyBehavior(data: Behavior) {
+  requireThat(
+    validSources(data.queries) &&
+      data.queries.every((item) => typeof item.signature === 'string' && digestPattern.test(item.signature)) &&
+      validSources(data.checks) &&
+      (data.exercises === undefined || validSources(data.exercises)) &&
+      (data.generatedFiles === undefined || typeof data.generatedFiles === 'boolean'),
+    'ARTIFACT_PROOF',
+    'Missing or malformed release contracts.'
+  )
+}
+
 async function verifyRelease({ data, digest }: ReturnType<typeof decode>, requireProducer: boolean) {
   requireThat(
-    (data.format === 2 || (!requireProducer && data.format === 1)) &&
+    (data.format === 3 || (!requireProducer && (data.format === 1 || data.format === 2))) &&
+      Number.isSafeInteger(data.version) &&
+      data.version >= 180000 &&
+      data.version < 190000 &&
+      data.source &&
+      /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(data.source.commit) &&
+      typeof data.source.project === 'string' &&
+      validSources(data.files) &&
+      Array.isArray(data.starts) &&
+      Array.isArray(data.checks) &&
+      Array.isArray(data.queries) &&
+      data.proof &&
+      Array.isArray(data.proof.boundaries) &&
       digestPattern.test(data.application) &&
       (!requireProducer || data.producer === (await producer())),
     'ARTIFACT_VERSION',
     'Incompatible migration artifact or runner build.'
+  )
+  verifyBehavior(data)
+  requireThat(
+    data.format !== 3 ||
+      (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(data.source.tree) &&
+        [data.producer, data.schema, data.revision].every(
+          (value) => typeof value === 'string' && digestPattern.test(value)
+        ) &&
+        (data.programs === undefined || validSources(data.programs)) &&
+        (data.emptyBaseline === undefined || typeof data.emptyBaseline === 'boolean')),
+    'ARTIFACT_PROOF',
+    'Missing or invalid source, toolchain or projection evidence.'
   )
   requireThat(
     !requireProducer || (data.checks.length === 0 && !data.exercises?.length),
@@ -155,6 +215,30 @@ async function verifyRelease({ data, digest }: ReturnType<typeof decode>, requir
     'ARTIFACT_PROOF',
     'Invalid database starting position.'
   )
+  const writers = data.writers ?? []
+  if (data.format === 3) {
+    const commits = data.baseCommits ?? []
+    requireThat(
+      Array.isArray(commits) &&
+        commits.every((c) => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(c.commit) && bases.includes(c.position)) &&
+        bases.every((n) => commits.some((c) => c.position === n)),
+      'ARTIFACT_PROOF',
+      'Missing or invalid starting commit.'
+    )
+    requireThat(
+      Array.isArray(writers) &&
+        writers.every(
+          (w) =>
+            digestPattern.test(w.release) &&
+            Number.isSafeInteger(w.position) &&
+            w.position >= 0 &&
+            w.position <= current.steps.length &&
+            w.proof === identity({ initial: proof.initial, boundaries: proof.boundaries.slice(0, w.position) })
+        ),
+      'ARTIFACT_PROOF',
+      'The writer prefix does not reproduce the qualified catalog.'
+    )
+  }
   for (const start of data.starts) {
     requireThat(
       Number.isSafeInteger(start.position) &&
@@ -166,7 +250,7 @@ async function verifyRelease({ data, digest }: ReturnType<typeof decode>, requir
             digestPattern.test(start.application) &&
             start.evidence &&
             digestPattern.test(start.evidence))) &&
-        Array.isArray(start.checks),
+        validSources(start.checks),
       'ARTIFACT_PROOF',
       'Invalid retained release.'
     )
@@ -186,6 +270,7 @@ async function verifyRelease({ data, digest }: ReturnType<typeof decode>, requir
     scope: identity([data.source.project, externalSchemas]),
     emptyBaseline: data.emptyBaseline === true,
     bases,
+    writers,
     externalSchemas,
     version: data.version,
     history: current,
@@ -198,7 +283,7 @@ async function verifyRelease({ data, digest }: ReturnType<typeof decode>, requir
   return { plan, data }
 }
 
-function evidence({ data, plan }: Awaited<ReturnType<typeof open>>): RecordData {
+export function evidence({ data, plan }: Awaited<ReturnType<typeof open>>): RecordData {
   return {
     format: 'consumer/1',
     release: plan.digest,
@@ -234,6 +319,13 @@ export async function consumer(artifact: Artifact): Promise<Consumer> {
 }
 
 function verifyRecord(data: RecordData) {
+  verifyBehavior(data)
+  requireThat(
+    typeof data.project === 'string' && Array.isArray(data.externalSchemas),
+    'ARTIFACT_PROOF',
+    'Missing consumer project or schema scope.'
+  )
+  scope(data.externalSchemas)
   requireThat(
     [data.release, data.application, data.history, data.proof].every((id) => digestPattern.test(id)) &&
       Number.isSafeInteger(data.position) &&
@@ -256,44 +348,4 @@ export async function writeArtifact(path: string, artifact: Artifact) {
   else
     requireThat(current.equals(bytes), 'ARTIFACT_EXISTS', 'Choose a new output path. Existing releases are immutable.')
   return copy.sha256
-}
-
-export async function readArtifact(path: string, sha256: string): Promise<Artifact> {
-  const artifact = { bytes: await readFile(path), sha256 }
-  const decoded = decode(artifact)
-  if (decoded.data.format === 'consumer/1') verifyRecord(decoded.data)
-  else await verifyRelease(decoded, false)
-  return artifact
-}
-
-export async function describeRelease(artifact: Artifact) {
-  const { plan, data } = await open(artifact, false)
-  return {
-    digest: plan.digest,
-    source: data.source,
-    application: data.application,
-    producer: data.producer,
-    version: data.version,
-    position: plan.history.steps.length,
-    externalSchemas: data.externalSchemas,
-    bases: data.bases ?? [],
-    history: plan.history.digest,
-    revision: data.revision,
-    schema: data.schema,
-    generatedFiles: data.generatedFiles,
-    compatibility: identity([data.queries, data.checks, data.exercises ?? [], data.contracts]),
-    starts: data.starts.map(({ position, release, application, evidence }) => ({
-      position,
-      release,
-      application,
-      evidence,
-    })),
-  }
-}
-
-/** Query SQL after parameter rewriting. Works for both full and compact
- * archives. Freezing the copy keeps host role tests independent of the plan. */
-export async function releaseQueries(artifact: Artifact) {
-  const { queries } = await consumer(artifact)
-  return Object.freeze(queries.map(({ file, sql, signature }) => Object.freeze({ file, sql, signature })))
 }

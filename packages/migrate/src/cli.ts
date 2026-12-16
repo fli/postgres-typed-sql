@@ -1,34 +1,31 @@
 #!/usr/bin/env node
 import { execFile, spawn } from 'node:child_process'
-import { readFile, realpath, writeFile } from 'node:fs/promises'
+import { readFile, realpath } from 'node:fs/promises'
 import { isAbsolute, resolve } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
 import {
   apply,
   adopt,
   baseline,
-  capture,
+  admit,
   check,
-  cleanup,
-  describeRelease,
+  openArchive,
+  requalify,
+  type Rollout,
+  type DatabaseStart,
   diff,
   inspectCleanup,
-  inspectTarget,
+  inspect,
   retain,
   newMigration,
   prepare,
   qualify,
-  readArtifact,
   readHistory,
   show,
   status,
-  verifyCandidate,
-  withPreview,
-  writeArtifact,
-  writeReader,
-  type Contribution,
-  type Revision,
+  refresh,
 } from './index.js'
+import { writeArtifact } from './artifact.js'
 import { hash, MigrationError, reason, requireThat, utf8 } from './io.js'
 
 const help = `pts-migrate <command> [--root project] [--json]
@@ -36,74 +33,120 @@ const help = `pts-migrate <command> [--root project] [--json]
   baseline <schema-dump>             Create a first draft from a plain schema-only pg_dump
   new <slug>                         Allocate a provisional SQL file
   history                            Show ordered SQL digests and execution modes
-  refresh [--reader path]            Replay drafts and refresh schema and typed outputs
-  check [--base ref]                 Verify accepted prefix, generated files and queries
-  dev -- <executable> [args...]      Run with an isolated DATABASE_URL and verified reader
+  refresh [--reader path] [-- program args...]  Update schema and typed outputs
+  check   [--reader path] [-- program args...]  Verify files without repairing them
   show <table> [--at ref]            Read a table from a schema snapshot
   diff <table> --from ref [--to ref] Compare snapshots
   cleanup [--target key]             Report catalog suggestions
-  capture --base ref --out path [--source ref] [--id request]
-  prepare --request path --head ref
-  admit --request path --head ref --candidate ref
-  qualify --app path --out path [--at ref] [--base ref] [--from archive --from-sha256 digest] [--external-schemas names]
+  prepare --parent commit --base commit --source commit
+  admit --parent commit --direct commit
+  admit --parent commit --base commit --source commit (--merge commit | --squash commit)
+  qualify --commit id --app path --out path [--base commit] [--external-schemas names]
+          [--writer path --writer-sha256 digest] [--consumer path --consumer-sha256 digest]
+  requalify <archive> --sha256 digest --out path [--evidence-dir directory]
   retain <archive> --sha256 digest --out path
-  target                             Identify the database at PTS_MIGRATE_URL
+  inspect                            Identify the database and installation at PTS_MIGRATE_URL
   status <archive> --sha256 digest --target key
   adopt  <archive> --sha256 digest --target key
   apply  <archive> --sha256 digest --target key
 
-Shared status, adopt and apply require PTS_MIGRATE_CONSUMERS, an absolute path to the
-host inventory executable. It receives the target key and returns a JSON release ID array.
-Only apply and adopt mutate a shared database. Capture and prepare never publish a Git ref.
+Shared status, adopt and apply require PTS_MIGRATE_ROLLOUT, an absolute executable path.\nIt receives the target key and returns JSON with selected and consumers.
+Only apply and adopt mutate a shared database. Preparation and admission never publish a Git ref.
 A pending status or adoption exits with 2. A refused or failed operation exits with 1.`
 
 const argv = process.argv.slice(2)
 const split = argv.indexOf('--')
 const childArgs = split < 0 ? [] : argv.slice(split + 1)
+const args = split < 0 ? argv : argv.slice(0, split)
 const flags: Record<string, string[]> = {
   baseline: [],
   new: [],
   history: [],
   refresh: ['reader'],
-  check: ['base'],
-  dev: [],
+  check: ['reader'],
   show: ['at'],
   diff: ['from', 'to'],
   cleanup: ['target'],
-  capture: ['base', 'out', 'source', 'id'],
-  prepare: ['request', 'head'],
-  admit: ['request', 'head', 'candidate'],
-  qualify: ['app', 'out', 'at', 'base', 'from', 'from-sha256', 'external-schemas'],
+  prepare: ['parent', 'base', 'source'],
+  admit: ['parent', 'base', 'source', 'direct', 'merge', 'squash'],
+  qualify: [
+    'commit',
+    'app',
+    'out',
+    'base',
+    'writer',
+    'writer-sha256',
+    'consumer',
+    'consumer-sha256',
+    'external-schemas',
+  ],
+  requalify: ['sha256', 'out', 'evidence-dir'],
   retain: ['sha256', 'out'],
-  target: [],
+  inspect: [],
   adopt: ['sha256', 'target'],
   apply: ['sha256', 'target'],
   status: ['sha256', 'target'],
 }
-const one = new Set(['baseline', 'new', 'show', 'diff', 'adopt', 'apply', 'status', 'retain'])
+const one = new Set(['baseline', 'new', 'show', 'diff', 'adopt', 'apply', 'status', 'retain', 'requalify'])
 const text = (value: unknown) => {
   requireThat(typeof value === 'string' && value.trim(), 'ARGUMENT', 'Expected a nonempty argument.')
   return value
 }
-const json = async <T>(path: string): Promise<T> => JSON.parse(await readFile(resolve(path), 'utf8'))
 function database() {
   const url = process.env.PTS_MIGRATE_URL
   requireThat(url, 'NO_TARGET', 'Set PTS_MIGRATE_URL to a dedicated PostgreSQL session URL.')
   return url
 }
 
-function summary(result: Revision) {
-  return {
-    revision: result.revision,
-    history: result.history.digest,
-    position: result.history.steps.length,
-    schema: result.schema,
-    queries: result.compilation?.analysis?.statements.length ?? 0,
+async function launch(root: string, url: string, revision: string, reader: unknown) {
+  const db = new URL(url)
+  const env = {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => !name.startsWith('PG') && !name.startsWith('PTS_MIGRATE_'))
+    ),
+    PGHOST: text(db.searchParams.get('host')),
+    PGUSER: db.username,
+    PGPORT: db.port,
+    PGDATABASE: db.pathname.slice(1),
+    PGSSLMODE: 'disable',
+    DATABASE_URL: url,
+    PTS_MIGRATE_REVISION: revision,
+    PTS_MIGRATE_READER: JSON.stringify(reader ?? null),
+  }
+  const child = spawn(text(childArgs[0]), childArgs.slice(1), { cwd: root, env, stdio: 'inherit', detached: true })
+  function signal(name: NodeJS.Signals) {
+    if (child.pid)
+      try {
+        process.kill(-child.pid, name)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+      }
+  }
+  let timer: NodeJS.Timeout | undefined
+  const stop = (name: NodeJS.Signals) => {
+    signal(name)
+    timer ??= setTimeout(() => signal('SIGKILL'), 5000)
+  }
+  const interrupt = () => stop('SIGINT')
+  const terminate = () => stop('SIGTERM')
+  process.on('SIGINT', interrupt)
+  process.on('SIGTERM', terminate)
+  try {
+    process.exitCode = await new Promise<number>((accept, reject) => {
+      child.once('error', reject)
+      child.once('close', (code, sig) => accept(code ?? (sig === 'SIGINT' ? 130 : sig === 'SIGTERM' ? 143 : 1)))
+    })
+  } finally {
+    process.off('SIGINT', interrupt)
+    process.off('SIGTERM', terminate)
+    if (timer) {
+      clearTimeout(timer)
+      signal('SIGKILL')
+    }
   }
 }
 
 async function run() {
-  const args = split < 0 ? argv : argv.slice(0, split)
   if (!args.length || args.includes('--help') || args.includes('-h')) return help
   const parsed = parseArgs({
     args,
@@ -122,7 +165,8 @@ async function run() {
   const command = positionals[0] ?? ''
   requireThat(Object.hasOwn(flags, command), 'ARGUMENT', 'Unknown command. Use pts-migrate --help.')
   requireThat(
-    positionals.length === (one.has(command) ? 2 : 1) && (command === 'dev' ? childArgs.length : split < 0),
+    positionals.length === (one.has(command) ? 2 : 1) &&
+      (split < 0 || (['refresh', 'check'].includes(command) && childArgs.length > 0 && !parsed.values.json)),
     'ARGUMENT',
     'Invalid arguments for ' + command + '. Use pts-migrate --help.'
   )
@@ -143,7 +187,15 @@ async function run() {
     requireThat(value, 'ARGUMENT', 'Missing --' + key)
     return value
   }
-  const root = await realpath(resolve(option('root') ?? '.'))
+  const detached =
+    ['status', 'adopt', 'apply', 'inspect', 'retain'].includes(command) || (command === 'cleanup' && !!option('target'))
+  requireThat(
+    !detached || !option('root'),
+    'ARGUMENT',
+    'This operation takes a pinned archive or a target and no checkout.'
+  )
+  const root = detached ? '' : await realpath(resolve(option('root') ?? '.'))
+  const load = async (file: string, digest: string) => openArchive(digest, await readFile(resolve(file)))
   const arg = () => text(positionals[1])
   switch (command) {
     case 'baseline':
@@ -162,105 +214,110 @@ async function run() {
     case 'diff':
       return diff(root, arg(), required('from'), option('to'))
     case 'check':
-      return summary(await check(root, { base: option('base') }))
-    case 'refresh':
-      return withPreview(root, async (selection) => {
-        const output = option('reader')
-        return { ...summary(selection), reader: output ? await writeReader(root, selection, output) : undefined }
+    case 'refresh': {
+      const operation = command === 'refresh' ? refresh : check
+      const output = option('reader')
+      const { receipt, value } = await operation({ root }, async (revision) => {
+        if (!childArgs.length) return output ? revision.writeReader(output) : undefined
+        await revision.withDatabase(async (db) => {
+          // The same supervisor reclaims the private socket directory and its
+          // transient compiler reader, even if the client process is killed.
+          const scratch = text(new URL(db.url).searchParams.get('host'))
+          const file = output ?? (revision.sql ? resolve(scratch, 'reader.pts') : undefined)
+          await launch(root, db.url, db.revision, file ? await revision.writeReader(file) : undefined)
+        })
       })
-    case 'dev':
-      return withPreview(root, async (selection) => {
-        const reader = selection.compilation
-          ? await writeReader(
-              root,
-              selection,
-              resolve(root, 'node_modules/.cache/pts-migrate', selection.revision + '.pts')
-            )
-          : undefined
-        const preview = new URL(selection.url)
-        const env = {
-          ...Object.fromEntries(
-            Object.entries(process.env).filter(([name]) => !name.startsWith('PG') && !name.startsWith('PTS_MIGRATE_'))
-          ),
-          PGHOST: text(preview.searchParams.get('host')),
-          PGUSER: preview.username,
-          PGPORT: preview.port,
-          PGDATABASE: preview.pathname.slice(1),
-          PGSSLMODE: 'disable',
-          DATABASE_URL: selection.url,
-          PTS_MIGRATE_REVISION: selection.revision,
-          PTS_MIGRATE_READER: JSON.stringify(reader ?? null),
-        }
-        const child = spawn(text(childArgs[0]), childArgs.slice(1), { cwd: root, env, stdio: 'inherit' })
-        const stop = () => child.kill('SIGTERM')
-        process.once('SIGINT', stop)
-        process.once('SIGTERM', stop)
-        try {
-          const code = await new Promise<number>((accept, reject) => {
-            child.once('error', reject)
-            child.once('close', (code) => accept(code ?? 1))
-          })
-          process.exitCode = code
-        } finally {
-          process.off('SIGINT', stop)
-          process.off('SIGTERM', stop)
-        }
-      })
-    case 'cleanup':
-      return option('target') ? inspectCleanup(database(), required('target')) : cleanup(root)
-    case 'capture': {
-      const output = required('out')
-      const request = await capture(root, { base: required('base'), source: option('source'), id: option('id') })
-      await writeFile(output, JSON.stringify(request) + '\n', { flag: 'wx' })
-      return request
+      return childArgs.length ? undefined : { ...receipt, reader: value }
     }
+    case 'cleanup':
+      return option('target') ? inspectCleanup({ url: database(), key: required('target') }) : inspectCleanup({ root })
     case 'prepare':
     case 'admit': {
-      const request = await json<Contribution>(required('request'))
-      const options = { head: required('head') }
-      return command === 'prepare'
-        ? prepare(root, request, options)
-        : verifyCandidate(root, request, options, required('candidate'))
+      const parent = required('parent')
+      if (command === 'admit' && option('direct')) {
+        requireThat(
+          !['base', 'source', 'merge', 'squash'].some((k) => seen.has(k)),
+          'ARGUMENT',
+          'A direct commit requires only its parent.'
+        )
+        return (await admit({ root, parent, candidate: { direct: required('direct') } })).receipt
+      }
+      const change = { base: required('base'), source: required('source') }
+      if (command === 'prepare') return prepare({ root, parent, change })
+      requireThat(seen.has('merge') !== seen.has('squash'), 'ARGUMENT', 'Select exactly one of --merge and --squash.')
+      const candidate = seen.has('merge') ? { merge: required('merge') } : { squash: required('squash') }
+      return (await admit({ root, parent, change, candidate })).receipt
     }
     case 'qualify': {
       const output = required('out')
-      const app = required('app')
-      const previous =
-        option('from') || option('from-sha256') ? [await readArtifact(required('from'), required('from-sha256'))] : []
-      const artifact = await qualify(root, {
-        application: hash(await readFile(app)),
-        ref: option('at'),
-        base: option('base'),
+      const commit = required('commit')
+      const application = hash(await readFile(required('app')))
+      const starts: DatabaseStart[] = []
+      if (option('base')) starts.push({ commit: required('base') })
+      if (option('writer') || option('writer-sha256')) {
+        const writer = await load(required('writer'), required('writer-sha256'))
+        requireThat(writer.kind !== 'consumer', 'ARCHIVE_KIND', 'Provide the original writer archive.')
+        starts.push({ writer })
+      }
+      const consumers =
+        option('consumer') || option('consumer-sha256')
+          ? [await load(required('consumer'), required('consumer-sha256'))]
+          : []
+      const build = await qualify({
+        root,
+        commit,
+        application,
+        starts,
+        consumers,
         externalSchemas: option('external-schemas')?.split(','),
-        from: previous,
       })
-      await writeArtifact(output, artifact)
-      return describeRelease(artifact)
+      const sha256 = await writeArtifact(output, build)
+      return {
+        sha256,
+        source: build.source,
+        application,
+        version: build.version,
+        position: build.position,
+        starts: build.starts,
+      }
     }
-    case 'target':
-      return inspectTarget(database())
+    case 'inspect':
+      return inspect(database())
     case 'retain': {
-      const artifact = await retain(await readArtifact(arg(), required('sha256')))
-      return { sha256: await writeArtifact(required('out'), artifact) }
+      const source = await load(arg(), required('sha256'))
+      requireThat(source.kind !== 'consumer', 'ARCHIVE_KIND', 'Use the original full archive.')
+      return { sha256: await writeArtifact(required('out'), await retain(source)) }
+    }
+    case 'requalify': {
+      const output = required('out')
+      const release = await load(arg(), required('sha256'))
+      requireThat(release.kind === 'release', 'ARCHIVE_KIND', 'Requalify with the original runner.')
+      const directory = option('evidence-dir')
+      const build = await requalify({
+        root,
+        release,
+        resolve: directory ? (digest) => readFile(resolve(directory, digest)) : undefined,
+      })
+      return { sha256: await writeArtifact(output, build), version: build.version, previous: release.sha256 }
     }
     case 'adopt':
     case 'apply':
     case 'status': {
-      const target = required('target')
-      const artifact = await readArtifact(arg(), required('sha256'))
-      const operation = { adopt, apply, status }[command]
-      const provider = process.env.PTS_MIGRATE_CONSUMERS
+      const key = required('target')
+      const release = await load(arg(), required('sha256'))
+      requireThat(release.kind === 'release', 'ARCHIVE_KIND', 'Use a selected current full release.')
+      const provider = process.env.PTS_MIGRATE_ROLLOUT
       requireThat(
         provider && isAbsolute(provider),
         'UNKNOWN_CONSUMERS',
-        'Set PTS_MIGRATE_CONSUMERS to the absolute path of the host inventory executable.'
+        'Set PTS_MIGRATE_ROLLOUT to the absolute path of the rollout observer.'
       )
-      const consumers = async (): Promise<readonly string[]> => {
-        const { stdout } = await promisify(execFile)(provider, [target], { timeout: 10000, encoding: 'utf8' })
+      const observe = async (): Promise<Rollout> => {
+        const { stdout } = await promisify(execFile)(provider, [key], { timeout: 10000, encoding: 'utf8' })
         return JSON.parse(stdout)
       }
-      const result = await operation({ url: database(), target, artifact, consumers })
-      if (result.status === 'pending') process.exitCode = 2
+      const result = await { adopt, apply, status }[command]({ url: database(), key, observe }, release)
+      if (result.kind !== 'complete') process.exitCode = 2
       return result
     }
   }
@@ -270,15 +327,15 @@ try {
   const result = await run()
   if (result !== undefined) {
     if (typeof result === 'string') process.stdout.write(result + '\n')
-    else if (!argv.includes('--json') && 'definitions' in result)
+    else if (!args.includes('--json') && 'definitions' in result)
       process.stdout.write(result.definitions.join('\n\n') + '\n')
-    else process.stdout.write(JSON.stringify(result, null, argv.includes('--json') ? undefined : 2) + '\n')
+    else process.stdout.write(JSON.stringify(result, null, args.includes('--json') ? undefined : 2) + '\n')
   }
 } catch (error) {
   const code = error instanceof MigrationError ? error.code : 'FAILED'
   const message = reason(error)
   process.stderr.write(
-    (argv.includes('--json')
+    (args.includes('--json')
       ? JSON.stringify({ code, message, details: error instanceof MigrationError ? error.details : undefined })
       : code + ' — ' + message) + '\n'
   )

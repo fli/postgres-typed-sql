@@ -1,3 +1,4 @@
+import { openArchive, type Release } from '../src/archive.js'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
@@ -54,4 +55,15 @@ export function priorRelease(source: Artifact, checks: Source[], exercises?: Sou
   delete data.generatedFiles
   const bytes = Buffer.from(JSON.stringify({ ...data, producer: hash('prior runner'), checks, exercises }) + '\n')
   return { bytes, sha256: hash(bytes) }
+}
+
+export async function opened(raw: Artifact) {
+  const value = await openArchive(raw.sha256, raw.bytes)
+  assert.ok(value.kind === 'release')
+  return value
+}
+export function startAt(value: Release, position: number) {
+  const start = value.starts.find((s) => s.position === position)
+  assert.ok(start)
+  return start
 }

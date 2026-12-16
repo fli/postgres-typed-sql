@@ -21,8 +21,10 @@ import { scope, stamp, trackCatalog } from './catalog.js'
 import { evaluate, generated, projectInputs, verifyLayout, type ProjectOptions } from './project.js'
 import { assertions, reconcile, replay, withReconciled, type Proof } from './runner.js'
 import type { Client } from 'pg'
+import { reader, type SQL } from './revision.js'
+export const prepared = new WeakMap<Artifact, SQL>()
 
-export { describeRelease, readArtifact, retain, writeArtifact, type Artifact } from './artifact.js'
+export { retain, writeArtifact, type Artifact } from './artifact.js'
 
 export interface Qualification extends ProjectOptions {
   /** Independently administered schemas absent from every application boundary. */
@@ -33,6 +35,7 @@ export interface Qualification extends ProjectOptions {
   readonly application: string
   readonly ref?: string
   readonly from?: readonly Artifact[]
+  readonly writers?: readonly Artifact[]
 }
 
 interface Group {
@@ -43,6 +46,7 @@ interface Group {
 async function retainedGroups(
   starts: readonly History[],
   retained: readonly Consumer[],
+  writers: readonly Consumer[],
   current: History,
   project: string,
   externalSchemas: readonly string[]
@@ -57,7 +61,7 @@ async function retainedGroups(
     groups.set(position, { history: base, consumers: [] })
   }
   const seen = new Map<string, string>()
-  for (const item of retained) {
+  for (const item of [...retained, ...writers]) {
     requireThat(
       item.project === project,
       'PROJECT_SCOPE',
@@ -89,7 +93,7 @@ async function retainedGroups(
       'HISTORY_CHANGED',
       'The retained SQL is not a prefix of the candidate.'
     )
-    group.consumers.push(item)
+    if (retained.includes(item)) group.consumers.push(item)
   }
   const ordered = [...groups.values()].sort((a, b) => a.history.steps.length - b.history.steps.length)
   for (const group of ordered) group.consumers.sort((a, b) => (a.release < b.release ? -1 : 1))
@@ -251,24 +255,38 @@ export async function qualify(root: string, options: Qualification): Promise<Art
   const refs = typeof options.base === 'string' ? [options.base] : (options.base ?? [])
   const project = { generatedFiles: options.generatedFiles, programs: options.programs?.map((p) => ({ ...p })) }
   const candidate = snapshot(root, ref)
-  const [source, starting, retained] = await Promise.all([
+  const [source, starting, retained, writers] = await Promise.all([
     candidate,
     Promise.all(
       [...new Set(refs)].map(async (name) => {
         const accepted = await (name === ref ? candidate : snapshot(root, name))
         if ([...accepted.files.keys()].some(generated)) project.generatedFiles = true
-        return historyAt(root, accepted)
+        return { commit: accepted.commit, history: await historyAt(root, accepted) }
       })
     ),
     Promise.all((options.from ?? []).map(consumer)),
+    Promise.all((options.writers ?? []).map(consumer)),
   ])
   verifyLayout(source.files)
-  const externalSchemas = configuredScope ?? scope(retained[0]?.externalSchemas)
-  if (retained.some((item) => item.generatedFiles)) project.generatedFiles = true
+  const externalSchemas = configuredScope ?? scope((retained[0] ?? writers[0])?.externalSchemas)
+  if ([...retained, ...writers].some((item) => item.generatedFiles)) project.generatedFiles = true
   const directory = await materialize(root, projectInputs(source.files))
   try {
     const current = await readHistory(directory.dir)
-    const { groups, bases } = await retainedGroups(starting, retained, current, source.project, externalSchemas)
+    const { groups, bases } = await retainedGroups(
+      starting.map((s) => s.history),
+      retained,
+      writers,
+      current,
+      source.project,
+      externalSchemas
+    )
+    const baseCommits = [
+      ...new Map(starting.map(({ commit, history }) => [commit, { commit, position: history.steps.length }])).values(),
+    ].sort((a, b) => (a.commit < b.commit ? -1 : 1))
+    const previous = [
+      ...new Map(writers.map(({ release, position, proof }) => [release, { release, position, proof }])).values(),
+    ].sort((a, b) => (a.release < b.release ? -1 : 1))
     return await withCluster(async (cluster) => {
       state.go('freeze')
       const db = await cluster.database()
@@ -280,13 +298,22 @@ export async function qualify(root: string, options: Qualification): Promise<Art
       const catalog = trackCatalog()
       const { proof } = await replay(db, current, 'qualify', inspect, externalSchemas, catalog.capture)
       requireThat(proof, 'ARTIFACT_PROOF', 'Missing clean replay proof.')
+      for (const writer of previous)
+        requireThat(
+          writer.proof === identity({ initial: proof.initial, boundaries: proof.boundaries.slice(0, writer.position) }),
+          'START_DRIFT',
+          'The previous database writer does not match the qualified prefix.'
+        )
       state.go('replayed')
       const revision = await evaluate(directory.dir, db, current, 'check', project)
       const version = await withClient(db.url, serverVersion)
       state.go('checked')
       const starts = await rehearse(cluster, groups, current, proof, revision.schema)
       const payload: Payload = {
-        format: 2,
+        format: 3,
+        baseCommits,
+        writers: previous,
+        programs: project.programs?.length ? project.programs : undefined,
         externalSchemas: externalSchemas.length ? externalSchemas : undefined,
         bases,
         emptyBaseline: schemaOnly || undefined,
@@ -307,6 +334,8 @@ export async function qualify(root: string, options: Qualification): Promise<Art
       }
       const artifact = encode(payload)
       await open(artifact)
+      const sql = reader(revision.compilation?.prepared)
+      if (sql) prepared.set(artifact, sql)
       state.go('freeze')
       return artifact
     })
@@ -387,7 +416,12 @@ function matches(request: Serving, observed?: Serving) {
   )
 }
 
-export async function activate(input: Deployment, generation: number, controller: Controller, rollback?: Artifact) {
+export async function activate(
+  input: Deployment,
+  selected: number | (() => number),
+  controller: Controller,
+  rollback?: Artifact
+) {
   const life = flow('Activation', 'selected', {
     selected: { verified: 'reconciled', rollback: 'reconciled', reject: 'held' },
     reconciled: { alreadyActive: 'serving', activate: 'switching', superseded: 'held', reject: 'held' },
@@ -397,11 +431,6 @@ export async function activate(input: Deployment, generation: number, controller
     held: {},
   })
   try {
-    requireThat(
-      Number.isSafeInteger(generation) && generation > 0,
-      'INVALID_GENERATION',
-      'Expected a positive controller generation.'
-    )
     const { url, target, artifact, consumers } = input
     const [{ plan, data }, retained] = await Promise.all([open(artifact), rollback ? consumer(rollback) : undefined])
     if (retained)
@@ -410,12 +439,18 @@ export async function activate(input: Deployment, generation: number, controller
         'UNQUALIFIED_ROLLBACK',
         'The requested application was not retained in this release qualification.'
       )
-    const request = Object.freeze({
-      generation,
-      release: plan.digest,
-      application: retained?.application ?? data.application,
-    })
     return await withReconciled(url, target, { ...plan, consumers }, async (client) => {
+      const generation = typeof selected === 'function' ? selected() : selected
+      requireThat(
+        Number.isSafeInteger(generation) && generation > 0,
+        'INVALID_GENERATION',
+        'Expected a positive controller generation.'
+      )
+      const request = Object.freeze({
+        generation,
+        release: plan.digest,
+        application: retained?.application ?? data.application,
+      })
       if (retained) {
         await verifyProbes(client, retained.queries)
         await assertions(client, retained.checks)
@@ -434,8 +469,11 @@ export async function activate(input: Deployment, generation: number, controller
       // A rollback may serve an older application under a newer release.
       if (current)
         requireThat(
-          (current.release === plan.digest || data.starts.some((s) => s.release === current.release)) &&
-            ((current.release === plan.digest && current.application === data.application) ||
+          (current.release === plan.digest ||
+            plan.earlierMinor(current.release) ||
+            data.starts.some((s) => s.release === current.release)) &&
+            (((current.release === plan.digest || plan.earlierMinor(current.release)) &&
+              current.application === data.application) ||
               data.starts.some((s) => s.application === current.application)),
           'UNQUALIFIED_CONSUMER',
           'The observed serving application was not retained. Requalify before switching.'
