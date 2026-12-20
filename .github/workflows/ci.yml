@@ -36,7 +36,7 @@ jobs:
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: pnpm
       - id: scope
         env:
@@ -70,7 +70,7 @@ jobs:
             packages/engine-build/source/pglite/postgres-pglite/dist/extensions/other/postgres_typed_sql_analyzer.tar.gz
             packages/engine-build/source/pglite/packages/pglite/dist
       - if: steps.scope.outputs.scope != 'docs'
-        run: pnpm --filter @postgres-typed-sql/engine-build verify || pnpm build:engine
+        run: pnpm engine:ensure
       - if: steps.scope.outputs.scope == 'migrate'
         run: pnpm test:migrate
       - if: steps.scope.outputs.scope == 'full'

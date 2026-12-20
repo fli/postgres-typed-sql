@@ -16,13 +16,13 @@ The root and [engine build](packages/engine-build/) are private. pnpm orders the
 
 ## Developing
 
-Use Node 22.15 or later for the workspace and pnpm 10.13.1. CI uses Node 24. The public compiler still supports Node 20.19. The first engine build uses Docker. Migration tests need a non-root Unix account, Git with `merge-file --object-id`, and native PostgreSQL 18 server and client tools. Set `PTS_PG_BIN` to the directory containing `initdb`, `postgres` and `pg_dump` if `pg_config --bindir` selects another version.
+Use `mise run bootstrap`, `mise run build` or `mise run test` from the workspace root. Local tasks and CI read Node from [`.node-version`](.node-version) and pnpm from [`package.json`](package.json). The public compiler still supports Node 20.19. The first engine build uses Docker. Migration tests need a non-root Unix account, Git with `merge-file --object-id`, and native PostgreSQL 18 server and client tools. Set `PTS_PG_BIN` to the directory containing `initdb`, `postgres` and `pg_dump` if `pg_config --bindir` selects another version.
 
-Run commands at the workspace root. `pnpm test:all` creates its own disposable PostgreSQL 18 database by default. Set `POSTGRES_TYPED_SQL_TEST_URL` only to select another dedicated test database, as CI does. The tests write to it.
+For an existing Node and pnpm installation, use the commands below. `pnpm test:all` creates its own disposable PostgreSQL 18 database by default. Set `POSTGRES_TYPED_SQL_TEST_URL` only to select another dedicated test database, as CI does. The tests write to it.
 
 ```sh
 pnpm setup:worktree
-pnpm --filter @postgres-typed-sql/engine-build verify || pnpm build:engine
+pnpm engine:ensure
 pnpm build
 pnpm migrate --help
 pnpm test:all

@@ -1,0 +1,13 @@
+[settings]
+idiomatic_version_file_enable_tools = ["node", "pnpm"]
+
+[tasks.bootstrap]
+run = "pnpm run setup:worktree"
+
+[tasks.build]
+depends = ["bootstrap"]
+run = ["pnpm engine:ensure", "pnpm build"]
+
+[tasks.test]
+depends = ["bootstrap"]
+run = ["pnpm engine:ensure", "pnpm test:all"]

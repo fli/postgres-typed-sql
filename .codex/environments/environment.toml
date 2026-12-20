@@ -2,4 +2,18 @@ version = 1
 name = "postgres-typed-sql"
 
 [setup]
-script = "pnpm run setup:worktree"
+script = '''
+set -e
+mise trust -y "$PWD/mise.toml"
+mise run bootstrap
+'''
+
+[[actions]]
+name = "Build"
+icon = "run"
+command = "mise run build"
+
+[[actions]]
+name = "Test"
+icon = "test"
+command = "mise run test"

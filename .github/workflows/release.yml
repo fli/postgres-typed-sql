@@ -67,7 +67,7 @@ jobs:
       - uses: actions/setup-node@v4
         if: inputs.packages == 'migrate'
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: pnpm
       - name: Install the pinned tsrs compiler for the generated query
         if: inputs.packages == 'migrate'
@@ -102,7 +102,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version-file: .node-version
       - run: npm install --global npm@11.21.3
       - name: Download selected archives from the verified run
         env:
