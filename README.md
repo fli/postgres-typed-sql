@@ -34,6 +34,8 @@ For focused changes, run `pnpm typecheck`, `pnpm lint`, or `pnpm --filter postgr
 
 ## Pull requests and main
 
+Run `mise run check` for source checks in a fresh checkout. It installs locked dependencies and checks both packages without staging the engine. Use `mise run land` from a clean branch to rebase linear commits onto the latest main, check the result and fast-forward main. If another change lands first, it retries from the new base. A conflict leaves your branch intact for manual resolution. Use a PR for discussion or outside contributions.
+
 The [scope selector](tools/workspace/ci-scope.mjs) compares a PR merge candidate with its recorded first parent. Documentation-only edits get formatting and repository checks. Changes confined to the migration package get `pnpm test:migrate`, including the native PostgreSQL and Git tests. The compiler, shared build inputs, an unavailable comparison, and every main push get `pnpm test:all`. Only the full path produces both tarballs and the Node 20 compatibility result. The manual publication job accepts a successful main push for exactly the requested commit.
 
 ## Packaging

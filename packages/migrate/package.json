@@ -47,7 +47,7 @@
     "clean": "rm -rf dist dist-test",
     "test:build": "rm -rf dist-test && tsrs -p tsconfig.test.json",
     "test": "node --test --test-concurrency=1 dist-test/test/*.test.js",
-    "typecheck": "tsrs -p tsconfig.json --noEmit"
+    "typecheck": "tsrs -p tsconfig.check.json --noEmit"
   },
   "dependencies": {
     "@types/pg": "8.23.1",

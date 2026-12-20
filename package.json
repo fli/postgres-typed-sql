@@ -7,7 +7,8 @@
     "node": ">=22.15"
   },
   "scripts": {
-    "setup:worktree": "pnpm install --frozen-lockfile --ignore-scripts && pnpm engine:prepare",
+    "setup:dependencies": "pnpm install --frozen-lockfile --ignore-scripts --reporter=append-only",
+    "setup:worktree": "pnpm setup:dependencies && pnpm engine:prepare",
     "engine:prepare": "pnpm --filter @postgres-typed-sql/engine-build engine:prepare",
     "engine:ensure": "pnpm --filter @postgres-typed-sql/engine-build verify || pnpm build:engine",
     "build:engine": "pnpm --filter @postgres-typed-sql/engine-build build",

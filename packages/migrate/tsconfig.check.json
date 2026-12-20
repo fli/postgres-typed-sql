@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "postgres-typed-sql/project": ["../postgres-typed-sql/src/project.ts"],
+      "postgres-typed-sql/reader": ["../postgres-typed-sql/src/reader.ts"]
+    }
+  }
+}

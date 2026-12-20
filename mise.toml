@@ -1,6 +1,10 @@
 [settings]
 idiomatic_version_file_enable_tools = ["node", "pnpm"]
 
+[tasks.install]
+description = "Install locked dependencies without preparing the engine"
+run = "pnpm setup:dependencies"
+
 [tasks.bootstrap]
 run = "pnpm run setup:worktree"
 
@@ -11,3 +15,18 @@ run = ["pnpm engine:ensure", "pnpm build"]
 [tasks.test]
 depends = ["bootstrap"]
 run = ["pnpm engine:ensure", "pnpm test:all"]
+
+[tasks.check]
+description = "Check the workspace without starting PostgreSQL or building the native engine"
+depends = ["install"]
+run = [
+  "pnpm scan:independence",
+  "pnpm format:check",
+  "pnpm lint",
+  "pnpm typecheck",
+  "node --test --test-reporter=dot tools/workspace/*.test.mjs tools/release/*.test.mjs",
+]
+
+[tasks.land]
+description = "Check and fast-forward main, reconciling competing updates"
+run = "sh tools/workspace/land.sh"
