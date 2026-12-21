@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { MessageChannel, type MessagePort } from 'node:worker_threads'
 
 import {
+  checkOperationPaths,
   jsonbContractProjectionPaths,
   resolveConfig,
   type PostgresTypedSqlConfig,
@@ -193,6 +194,7 @@ async function main(): Promise<void> {
       ...config,
       rootDir: '.',
       include: config.include.map(local),
+      operations: config.operations?.map(local),
       schemaFiles: config.schemaFiles.map(local),
       typesOutput: local(config.typesOutput),
       cache: true,
@@ -312,14 +314,17 @@ async function main(): Promise<void> {
           const inventory = async () => {
             work.inventoryScans++
             const scan = nativeReader()?.inventory
+            let paths: string[] | undefined
             if (scan && process.platform !== 'win32') {
               try {
-                return scan(config.include, [...ignoredDiscoveryDirectories]).sort()
+                paths = scan(config.include, [...ignoredDiscoveryDirectories]).sort()
               } catch {
                 /* Use the ordered portable diagnostics. */
               }
             }
-            return (await findTypedSqlFiles(config, ['.typed.sql'])).toSorted()
+            paths ??= (await findTypedSqlFiles(config, ['.typed.sql'])).toSorted()
+            checkOperationPaths(config, paths)
+            return paths
           }
           let result: unknown
           let hit: boolean | undefined

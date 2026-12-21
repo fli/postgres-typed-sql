@@ -18,17 +18,21 @@ try {
   const require = nodeModule.createRequire(join(root, 'package.json'))
   const { generateTypedSql } = await import(pathToFileURL(require.resolve('postgres-typed-sql')).href)
   const { openQueryProject } = await import(pathToFileURL(require.resolve('postgres-typed-sql/project')).href)
-  const { createPostgresExecutor } = await import(pathToFileURL(require.resolve('postgres-typed-sql/runtime')).href)
+  const { createDatabase, createPostgresExecutor } = await import(
+    pathToFileURL(require.resolve('postgres-typed-sql/runtime')).href
+  )
   const { transform } = await import(pathToFileURL(require.resolve('esbuild')).href)
   await writeFile(join(root, 'schema.sql'), 'create table widget (id integer primary key);')
   const query = join(root, 'query.typed.sql')
   await writeFile(query, 'select 7 as value')
   const generated = await generateTypedSql({ rootDir: root, schema: 'schema.sql' })
   assert.deepEqual(generated.generatedFiles, [join(root, 'query.typed-sql.ts')])
+  const checked = join(root, 'checked.typed.sql')
+  await writeFile(checked, 'select 7 as value')
   const config = join(root, 'config.mjs')
   await writeFile(
     config,
-    `export default {schema:'schema.sql',include:['.'],imports:{runtime:'postgres-typed-sql/adapters/node-postgres',scalars:'postgres-typed-sql/scalars'}}`
+    `export default {schema:'schema.sql',include:['.'],operations:['checked.typed.sql'],imports:{runtime:'postgres-typed-sql/adapters/node-postgres',scalars:'postgres-typed-sql/scalars'}}`
   )
   const project = await openQueryProject(config)
   try {
@@ -42,8 +46,24 @@ try {
       rowCount: 1,
     }))
     assert.deepEqual(await execute(executor, {}), { value: 7 })
+    const compiled = await project.compile(checked, 'select 7 as value')
+    const operationPath = join(root, 'checked.mjs')
+    await writeFile(operationPath, (await transform(compiled, { loader: 'ts', format: 'esm' })).code)
+    const operation = await import(pathToFileURL(operationPath).href)
+    assert.deepEqual(Object.keys(operation), ['checked'])
+    const db = createDatabase({
+      async acquire() {
+        return {
+          async execute(request) {
+            return { kind: 'executed', result: await executor.execute(request) }
+          },
+          release() {},
+        }
+      },
+    })
+    assert.deepEqual(await db.execute(operation.checked), { kind: 'completed', value: { value: 7 } })
     if (typeof nodeModule.registerHooks === 'function') {
-      assert.deepEqual(await project.sources(), [query])
+      assert.deepEqual(await project.sources(), [checked, query])
       const snapshot = await project.analyzeProject()
       await project.verify(snapshot)
     } else {

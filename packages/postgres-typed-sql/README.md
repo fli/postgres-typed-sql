@@ -3,7 +3,7 @@
 Generate TypeScript queries using embedded PostgreSQL analysis, then execute them through a lossless, driver-independent runtime.
 
 ```sh
-npm install --save-exact postgres-typed-sql@beta
+npm install --save-exact postgres-typed-sql@0.1.0-beta.40
 ```
 
 Create `postgres-typed-sql.config.mjs`:
@@ -20,7 +20,148 @@ Write queries in `*.typed.sql` files with `:named` parameters, then generate:
 npx postgres-typed-sql generate
 ```
 
-Execute a generated query with a caller-owned, configured client or pool:
+## Checked operations
+
+Beta.40 adds opt-in checked operations. When upgrading from beta.39, regenerate prepared artifacts
+and update analysis consumers for project analysis version 4 and generation analysis version 3.
+Projects using `postgres-typed-sql-migrate` should upgrade it to beta.8 at the same time.
+
+Choose the files that are safe to run on their own. Add an `operations` list to the project configuration.
+Each path names a directory or a single `.typed.sql` file within `include`. Existing projects opt in
+one directory or file at a time.
+
+```js
+export default defineConfig({
+  schema: './schema.sql',
+  include: ['./src'],
+  operations: ['./src/operations'],
+})
+```
+
+For example, put this in `src/operations/rename-account.typed.sql`. The file is the operation.
+PostgreSQL analysis supplies the input types, result columns and row bounds.
+
+```sql
+update accounts
+set display_name = :display_name, revision = revision + 1
+where id = :account_id and revision = :expected_revision
+returning id, display_name
+```
+
+Create a database once in your infrastructure module. Give application code the database and the
+named operation imports. Only the database owns the lease during an invocation. Keep raw driver
+imports, legacy helpers and generated-code factories outside the product module's exports.
+
+```ts
+import { createDatabase, nodePostgres } from 'postgres-typed-sql/adapters/node-postgres'
+import { renameAccount } from './operations/rename-account.typed-sql.js'
+
+const db = createDatabase(nodePostgres({ pool }))
+const result = await db.execute(renameAccount, { accountId, expectedRevision, displayName })
+
+if (result.cleanupErrors) reportCleanup(result.cleanupErrors)
+
+switch (result.kind) {
+  case 'completed':
+    return result.value
+  case 'notCommitted':
+    return handleFailure(result.error)
+  case 'commitUnknown':
+    return reconcileRename({ accountId, expectedRevision, displayName })
+  case 'committedWithoutResult':
+    return reloadAccount(accountId)
+}
+```
+
+Supply the operation's named inputs in one object. A missing input, extra enumerable key or an
+additional options argument fails before the adapter acquires a lease. Parameterless operations
+can be called as `db.execute(operation)`.
+
+The handlers above belong to the application. For operations that need reconciliation, write a receipt
+under a unique request ID in the same statement or function, and pass that ID as a parameter.
+The runner never retries. A stale business precondition can share a SQLSTATE with a transient failure.
+
+| Result                   | What the caller knows about this attempt                                                                                                                           |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `completed`              | The database confirmed completion and generated checks produced a value. An expected business rejection can be a value, including when an audit row was committed. |
+| `failed`                 | A read failed. Reads have only this case and `completed`.                                                                                                          |
+| `notCommitted`           | The operation failed before it could commit or PostgreSQL rejected it.                                                                                             |
+| `commitUnknown`          | The decision may have reached the server. Reconcile before considering replay.                                                                                     |
+| `committedWithoutResult` | The write committed and the client could not produce its checked result.                                                                                           |
+
+Invalid adapter configuration or stale generated metadata can throw during setup. Once configured,
+`db.execute` reports failures through the result. Failures carry `error.phase`, `error.cause` and
+`error.sqlState` for identified server rejections. Cleanup failures stay in `cleanupErrors` alongside the original result. A failed release
+can accompany a completed write. Keep raw error diagnostics private. TypeScript can narrow each
+case, but it allows callers to ignore a returned promise or value. Enforce result handling in the
+application's lint rules and review.
+
+### When a transaction is needed
+
+An unannotated operation uses one statement exchange on an acquired connection and inherits its default isolation.
+PostgreSQL makes the commit decision. The adapter waits for completion before the runtime checks
+the value. Two independent requirements can change the execution plan.
+
+- `-- @isolation read committed`, `-- @isolation repeatable read` or `-- @isolation serializable` pins
+  the snapshot policy before execution, even if the pool default differs. Isolation alone keeps
+  the decision on the server.
+- `-- @validateBeforeCommit` on a write makes generated field, cardinality and value checks a
+  precondition of commit. This includes JSONB contracts. A failed check rolls the operation back.
+  Its result type omits `committedWithoutResult`.
+
+Use either header or both above the SQL. The compiler rejects them outside the selected files.
+The runner acquires a single connection, checks capabilities, begins a transaction when required,
+and releases or discards the lease exactly once. Callers cannot send transaction commands, override
+the plan, or access provisional results through `db.execute`. A missing transaction capability fails
+before SQL dispatch.
+
+For ordered database work, call a PostgreSQL function from the entry statement. Place conditional
+writes, mandatory row checks, receipts and outbox entries in that decision. A zero-row update
+can be a valid outcome. The runner never decides that a missing row is a business error. A
+standalone lock ends before the next invocation. The compiler rejects lock-only helpers, `CALL`
+and visible built-in session lock or `set_config` calls in operations. It treats visible opaque
+routines conservatively as potential writes, even when marked `STABLE`.
+
+### Review and connection requirements
+
+```sh
+npx postgres-typed-sql operations > operations.json
+npx postgres-typed-sql operations --check operations.json
+```
+
+The operation snapshot commands use project analysis and require Node.js 22.15 or newer.
+The first command prints a deterministic JSON snapshot. Review and keep it with the project. The
+second checks it in CI, including for [direct SQL imports](#typescript-content-mapper). The snapshot lists
+entry paths, names, PostgreSQL types, generated TypeScript declarations, NULL policies and admission
+evidence, result bounds, access evidence, execution requirements and compiled SQL hashes.
+Review changes to routine bodies, permissions and other schema dependencies separately.
+
+In project analysis, an operation has a `descriptor.operation` plan and `exports.executor` is
+`null`. A write classification includes
+conservative routing for volatile queries. It does not establish that a mutation happened.
+
+Use a dedicated `pg.Pool` with `getTransactionStatus()` support (tested with `pg` 8.23.1), the
+[session settings below](#existing-statements) and a known default isolation level, usually
+`READ COMMITTED`. Supply a primary with no ambient transaction. The pool must grant exclusive access through release. The adapter
+checks transaction status and completion tags. It cannot verify every session setting or the
+behavior of schema code. Review routines, triggers, policies and extensions for hidden writes
+and session changes. Keep session state local to the transaction. The write outcomes describe
+transactional data in this database. Sequences, external effects and replication durability have
+their own semantics.
+
+Other runtimes can import `createDatabase` and the `DatabaseAdapter` type from
+`postgres-typed-sql/runtime`. A lease executes one statement using positional raw text and validates
+field names, order and format. Return `executed` or `invalidResult` only after confirmed completion,
+including implicit commit. Return `rejected` only on a definitive rejection. Throw if the outcome
+is uncertain. A stateless adapter can omit `transaction`. A transactional adapter also supplies
+`begin`, `commit` and `rollback` on that same lease and checks the final command tag. Honor
+`release(true)` by preventing reuse. A caller-owned client and a bare `PostgresExecutor` lack these
+guarantees. Use the same runtime instance for generated operations and the database.
+
+## Existing statements
+
+Files outside `operations` keep their generated statement and default callable. Execute those
+with a caller-owned, configured client or pool.
 
 ```ts
 import { nodePostgres } from 'postgres-typed-sql/adapters/node-postgres'
@@ -30,7 +171,7 @@ const db = nodePostgres({ pool })
 const account = await findAccount(db, { email: 'reader@example.com' })
 ```
 
-The node-postgres adapter sends one application query per execution. Configure every client or
+The statement adapter sends one application query per execution. Configure every client or
 pool connection with UTF8 client encoding, `DateStyle=ISO,YMD`, `IntervalStyle=postgres`,
 `TimeZone=UTC`, `bytea_output=hex`, and `extra_float_digits=3`. Use a schema and search path
 compatible with the ones used to generate the statements. The adapter does not verify session

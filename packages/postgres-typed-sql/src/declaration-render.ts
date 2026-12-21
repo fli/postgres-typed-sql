@@ -14,6 +14,14 @@ export function renderDeclarations(
     ? `import type { ${config.scalarTypeImports.join(', ')} } from ${quoteString(generator.imports.scalars)}\n\n`
     : ''
   // Derive the types from the configured factories so runtime facades work too.
+  if (config.operation) {
+    return `${scalars}import type { createTypedSqlOperation } from ${runtime}
+
+${types}
+
+export declare const ${config.name}: ReturnType<typeof createTypedSqlOperation<${args}, ${config.operation.validateBeforeCommit}>>
+`
+  }
   return `${scalars}import type { createTypedSqlStatement, createTypedSqlExecutor } from ${runtime}
 
 ${types}

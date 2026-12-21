@@ -65,7 +65,14 @@ export function statementCache(inputs: Inputs) {
     const page = pageSuffix(compiled?.sql ?? content)
     const body = page ? [digest(page.prefix), page.gap, page.ending] : compiled ? digest(compiled.sql) : sha
     const key = compiled
-      ? [body, compiled.name, compiled.access, compiled.columns, compiled.parameters.map((p) => p.nullBinding?.kind)]
+      ? [
+          body,
+          compiled.name,
+          compiled.access,
+          compiled.operation,
+          compiled.columns,
+          compiled.parameters.map((p) => p.nullBinding?.kind),
+        ]
       : body
     return { key, page, compiled }
   }

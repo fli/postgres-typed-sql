@@ -1,1 +1,1 @@
-export { createTypedSqlStatement, createTypedSqlExecutor } from 'postgres-typed-sql/runtime'
+export { createTypedSqlOperation, createTypedSqlStatement, createTypedSqlExecutor } from 'postgres-typed-sql/runtime'

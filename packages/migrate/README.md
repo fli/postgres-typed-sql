@@ -16,20 +16,26 @@ For a new project, start with [local development](#try-it-locally). For an exist
 Install the matching pair in your project with pnpm or npm. Keep the compiler in dependencies if your application imports its runtime. Check in the lockfile so other contributors and CI use the same versions.
 
 ```sh
-pnpm add --save-exact postgres-typed-sql@0.1.0-beta.39
-pnpm add --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.7
+pnpm add --save-exact postgres-typed-sql@0.1.0-beta.40
+pnpm add --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.8
 pnpm exec pts-migrate --help
 ```
 
 With npm, run
 
 ```sh
-npm install --save-exact postgres-typed-sql@0.1.0-beta.39
-npm install --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.7
+npm install --save-exact postgres-typed-sql@0.1.0-beta.40
+npm install --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.8
 npx pts-migrate --help
 ```
 
 The migration tool requires the exact compiler version above. A package manager's release age policy can select an older compiler and only warn about the mismatch. Keep both pins and review the lockfile and any workspace policy changes. The CLI checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. Applications using only the public compiler have no dependency on this package.
+
+### Moving from beta.7 to beta.8
+
+Upgrade the compiler to beta.40 alongside this package. Beta.8 preserves checked SQL operation plans when it replays retained callers. Existing projects can leave `operations` unset.
+
+Finish interrupted deployments with the original pinned release and runner. Beta.8 opens beta.7 releases as historical evidence. Qualify a new release with the updated pair before deploying.
 
 ### Moving from beta.6 to beta.7
 
@@ -228,6 +234,8 @@ The builder verifies reachable SQL positions from the selected inputs. The appli
 - Retained typed sources are compiled against changed schemas, including intermediate ones. A newly nullable result, loss of a proven row bound or a changed decoder can break a caller even when PostgreSQL can still prepare it.
 - Disposable replay revalidates SQL and PL/pgSQL function definitions inside a rolled-back transaction. Exercise data-dependent branches through the application.
 - Run application integration tests, representative reads and writes, worker or message replay, and large-data lock rehearsals against the selected candidate as appropriate. A successful empty replay cannot establish data safety in production.
+
+If your compiler configuration selects standalone `operations`, retained contracts keep those paths relative to the original project root. Reanalysis checks each operation's isolation and validation requirements alongside its result contract. Unselected SQL helpers retain their original statement semantics.
 
 Pass `programs: [{file, sql}]` for host-owned positional SQL outside typed queries. Give admission the accepted application's `retainedPrograms` separately. Host inputs should be pinned to their source versions.
 

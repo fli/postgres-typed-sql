@@ -1,9 +1,10 @@
 import type { TypedSqlNullAdmissionReason } from './analyzer-ir-model.js'
 export type { TypedSqlNullAdmissionReason, TypedSqlNullAdmissionReasonCode } from './analyzer-ir-model.js'
+import type { OperationPlan } from './runtime.js'
 import type { SupportedExtension } from './engine.js'
 
 /** Version of both the report shape and its semantic guarantees. */
-export const generationAnalysisVersion = 2 as const
+export const generationAnalysisVersion = 3 as const
 
 /** Positive evidence from the PostgreSQL access classifier; only the DML concerns prove DML. */
 export type TypedSqlAccessConcern =
@@ -12,6 +13,8 @@ export type TypedSqlAccessConcern =
   | { readonly kind: 'rowLock' }
   | { readonly kind: 'volatileExecution' }
   | { readonly kind: 'procedureCall' }
+  /** An operation calls a routine whose body PostgreSQL did not expand into the analyzed query. */
+  | { readonly kind: 'opaqueRoutine' }
 
 export interface TypedSqlAccessEvidence {
   /** Empty means no concerns detected, not proof of purity or absence of mutation/locking. */
@@ -51,6 +54,8 @@ export interface TypedSqlStatementAnalysis {
   readonly sqlSha256: string
   /** Emitted access, including any conservative @access write override. */
   readonly access: 'read' | 'write'
+  /** Present only for reviewed operation entry points. */
+  readonly operation?: OperationPlan
   /** Independent of access overrides. Does not establish absence of mutation. */
   readonly accessEvidence: TypedSqlAccessEvidence
   /** Complete ordered input contracts and independent NULL admission evidence. */

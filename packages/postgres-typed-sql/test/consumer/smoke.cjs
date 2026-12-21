@@ -15,7 +15,7 @@ const scalars = require('postgres-typed-sql/scalars')
 const values = require('postgres-typed-sql/values')
 
 assert.equal(typeof packageApi.generateTypedSql, 'function')
-assert.equal(packageApi.generationAnalysisVersion, 2)
+assert.equal(packageApi.generationAnalysisVersion, 3)
 assert.equal('generationAnalysisVersion' in runtime, false)
 assert.equal(typeof runtime.createTypedSqlStatement, 'function')
 assert.equal(typeof nodePostgresAdapter.nodePostgres, 'function')

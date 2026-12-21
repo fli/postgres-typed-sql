@@ -1,3 +1,25 @@
+import {
+  isTransactionIsolation,
+  operationFailure,
+  runOperation,
+  type DatabaseAdapter,
+  type OperationPlan,
+  type ReadResult,
+  type WriteResult,
+} from './database-execution.js'
+export type {
+  CleanupError,
+  DatabaseAdapter,
+  DatabaseConnection,
+  DatabaseError,
+  OperationPlan,
+  OperationRequest,
+  OperationResponse,
+  PostgresRejection,
+  ReadResult,
+  TransactionIsolation,
+  WriteResult,
+} from './database-execution.js'
 import type { PostgresTypeFact } from './postgres-types.js'
 import type { PgJsonCodec, PgJsonPlan } from './value-types.js'
 import { cachedJsonCodec } from './json-values.js'
@@ -214,6 +236,16 @@ function freezeMetadata<T>(value: T): T {
   return value
 }
 
+function parameterValue<Params extends TypedSqlParams>(
+  name: string,
+  params: Params,
+  key: keyof Params & string
+): unknown {
+  if (!Object.hasOwn(params, key))
+    throw new Error(`Typed SQL statement ${name} expected an own parameter property ${JSON.stringify(key)}.`)
+  return params[key]
+}
+
 export function createTypedSqlStatement<
   Params extends TypedSqlParams,
   Row,
@@ -257,14 +289,7 @@ export function createTypedSqlStatement<
       }
     },
     values(params: Params) {
-      return parameterNames.map((parameterName) => {
-        if (!Object.hasOwn(params, parameterName)) {
-          throw new Error(
-            `Typed SQL statement ${name} expected an own parameter property ${JSON.stringify(parameterName)}.`
-          )
-        }
-        return params[parameterName]
-      })
+      return parameterNames.map((key) => parameterValue(name, params, key))
     },
   }
   Object.defineProperty(statement, 'jsonCodecs', { enumerable: false })
@@ -366,10 +391,20 @@ const verifiedExecutors = new WeakSet<object>()
  * Register a transport that validates the result field names, order, and text format
  * against the request and returns positional rows of raw text or SQL NULL.
  */
+export function createPostgresExecutor(execute: PostgresExecutor['execute']): PostgresExecutor
 export function createPostgresExecutor(
-  execute: (request: PostgresExecutionRequest) => Promise<PostgresExecutionResponse>
+  execute: PostgresExecutor['execute'],
+  adapter: DatabaseAdapter
+): PostgresExecutor & DatabaseAdapter
+export function createPostgresExecutor(
+  execute: PostgresExecutor['execute'],
+  adapter?: DatabaseAdapter
 ): PostgresExecutor {
-  const executor = Object.freeze({ valueModel: 'postgres-lossless-v1' as const, execute })
+  const executor = Object.freeze({
+    valueModel: 'postgres-lossless-v1' as const,
+    execute,
+    ...(adapter ? { acquire: () => adapter.acquire() } : {}),
+  })
   verifiedExecutors.add(executor)
   return executor as PostgresExecutor
 }
@@ -383,6 +418,31 @@ function executionError(
   return error instanceof PgExecutionError ? error : new PgExecutionError(message, phase, state, error)
 }
 
+function validateStatement<Params extends TypedSqlParams, Row>(statement: TypedSqlStatement<Params, Row>): void {
+  if (statement.valueModel !== 'postgres-lossless-v1') {
+    throw new Error(`Typed SQL statement ${statement.name} has a stale value model; regenerate it.`)
+  }
+  validateTypedSqlResultMetadata(statement)
+  if (statement.parameterNames.length !== statement.parameters.length || statement.resultRowMapping !== 'positional') {
+    throw new Error(`Typed SQL statement ${statement.name} has incomplete metadata; regenerate it.`)
+  }
+  if (
+    statement.parameters.some(
+      (parameter, index) => !parameter.type || parameter.propertyName !== statement.parameterNames[index]
+    )
+  )
+    throw new Error(`Typed SQL statement ${statement.name} has incomplete parameter metadata; regenerate it.`)
+  if (statement.columns.some((column) => !column.type))
+    throw new Error(`Typed SQL statement ${statement.name} has incomplete column metadata; regenerate it.`)
+}
+
+function encodeParameter(parameter: TypedSqlParameterMetadata | undefined, value: unknown) {
+  if (!parameter?.type) throw new Error('Missing parameter metadata.')
+  if (value === null && !parameter.nullable)
+    throw new TypeError(`Parameter ${parameter.propertyName} does not accept SQL NULL.`)
+  return encodePgValue(parameter.type, value)
+}
+
 export async function executeTypedSql<
   Params extends TypedSqlParams,
   Row,
@@ -393,33 +453,29 @@ export async function executeTypedSql<
   statement: TypedSqlStatement<Params, Row, Access, Kind>,
   params: NoInfer<Params>
 ): Promise<TypedSqlExecutionResult<Row, Kind>> {
-  let parameterTypes: PostgresTypeFact[]
   try {
     if (!executor || !verifiedExecutors.has(executor) || executor.valueModel !== 'postgres-lossless-v1') {
       throw new Error('A verified postgres-lossless-v1 executor is required.')
     }
-    if (statement.valueModel !== 'postgres-lossless-v1') {
-      throw new Error(`Typed SQL statement ${statement.name} has a stale value model; regenerate it.`)
-    }
-    validateTypedSqlResultMetadata(statement)
-    if (
-      statement.parameterNames.length !== statement.parameters.length ||
-      statement.resultRowMapping !== 'positional'
-    ) {
-      throw new Error(`Typed SQL statement ${statement.name} has incomplete metadata; regenerate it.`)
-    }
-    parameterTypes = statement.parameters.map((parameter, index) => {
-      if (!parameter.type || parameter.propertyName !== statement.parameterNames[index]) {
-        throw new Error(`Typed SQL statement ${statement.name} has incomplete parameter metadata; regenerate it.`)
-      }
-      return parameter.type
-    })
-    if (statement.columns.some((column) => !column.type))
-      throw new Error(`Typed SQL statement ${statement.name} has incomplete column metadata; regenerate it.`)
+    validateStatement(statement)
   } catch (error) {
     throw executionError(error, 'contract', 'notExecuted', 'Typed SQL metadata or executor contract failed.')
   }
 
+  const request = encodeRequest(statement, params)
+  let result: PostgresExecutionResponse
+  try {
+    result = await executor.execute(request)
+  } catch (error) {
+    throw executionError(error, 'transport', 'mayHaveExecuted', `Execution of ${statement.name} failed.`)
+  }
+  return decodeResponse(statement, result)
+}
+
+function encodeRequest<Params extends TypedSqlParams, Row>(
+  statement: TypedSqlStatement<Params, Row>,
+  params: Params
+): PostgresExecutionRequest {
   let values: (string | null)[]
   let queryName: string | undefined
   try {
@@ -428,30 +484,23 @@ export async function executeTypedSql<
       throw new TypeError('A statement query must preserve its SQL text and parameter count.')
     }
     queryName = query.name
-    values = query.values.map((value, index) => {
-      const parameter = statement.parameters[index]
-      const type = parameterTypes[index]
-      if (!parameter || !type) throw new Error('Missing parameter metadata.')
-      if (value === null && !parameter.nullable)
-        throw new TypeError(`Parameter ${parameter.propertyName} does not accept SQL NULL.`)
-      return encodePgValue(type, value)
-    })
+    values = query.values.map((value, index) => encodeParameter(statement.parameters[index], value))
   } catch (error) {
     throw executionError(error, 'encode', 'notExecuted', `Could not encode parameters for ${statement.name}.`)
   }
 
-  let result: PostgresExecutionResponse
-  try {
-    result = await executor.execute({
-      ...(queryName === undefined ? {} : { name: queryName }),
-      text: statement.text,
-      values,
-      columnNames: statement.columns.map((column) => column.name),
-    })
-  } catch (error) {
-    throw executionError(error, 'transport', 'mayHaveExecuted', `Execution of ${statement.name} failed.`)
+  return {
+    ...(queryName === undefined ? {} : { name: queryName }),
+    text: statement.text,
+    values,
+    columnNames: statement.columns.map((column) => column.name),
   }
+}
 
+function decodeResponse<Params extends TypedSqlParams, Row, Kind extends TypedSqlResultKind>(
+  statement: TypedSqlStatement<Params, Row, TypedSqlAccessKind, Kind>,
+  result: PostgresExecutionResponse
+): TypedSqlExecutionResult<Row, Kind> {
   try {
     const { min, max } = statement.rowBounds
     if (statement.resultKind === 'command' || statement.resultKind === 'void') {
@@ -511,4 +560,162 @@ export function createTypedSqlExecutor<
   statement: TypedSqlStatement<Params, Row, Access, Kind>
 ): (executor: PostgresExecutor, ...args: TypedSqlParameterArgs<Params>) => Promise<TypedSqlExecutionResult<Row, Kind>> {
   return (executor, ...args) => executeTypedSql(executor, statement, (args[0] ?? {}) as Params)
+}
+
+type OperationDefinition<
+  Params extends TypedSqlParams,
+  Row,
+  Access extends TypedSqlAccessKind,
+  Kind extends TypedSqlResultKind,
+  Validate extends boolean,
+> = TypedSqlDefinition<Params, Row, Access, Kind> & {
+  readonly access: Access
+  readonly command: Exclude<TypedSqlCommandKind, 'unknown'>
+  readonly operation: OperationPlan<Validate>
+}
+
+// Different installed copies can have identical declarations but different private brands.
+// Read just enough to report an error of the right shape. Never dispatch the object.
+function unrecognizedOperation(value: unknown) {
+  let access: TypedSqlAccessKind = 'write'
+  try {
+    if (typeof value === 'object' && value && 'access' in value && value.access === 'read') access = 'read'
+  } catch (cause) {
+    return operationFailure(access, { phase: 'contract', cause })
+  }
+  return operationFailure(access, {
+    phase: 'contract',
+    cause: new TypeError('Expected a SQL operation generated with this runtime instance.'),
+  })
+}
+
+declare const operationSignature: unique symbol
+
+// Private fields reject structural lookalikes. The signature keeps parameter and result
+// types distinct in emitted declarations, where the private fields lose their types.
+class TypedSqlOperation<
+  Params extends TypedSqlParams,
+  Row,
+  Access extends TypedSqlAccessKind = TypedSqlAccessKind,
+  Kind extends TypedSqlResultKind = TypedSqlResultKind,
+  Validate extends boolean = boolean,
+> {
+  declare readonly [operationSignature]: (params: Params) => { row: Row; kind: Kind }
+  readonly #statement: TypedSqlStatement<Params, Row, Access, Kind>
+  readonly #columnNames: readonly string[]
+  readonly #parameterNames: ReadonlySet<string>
+  readonly name: string
+  readonly access: Access
+  readonly operation: OperationPlan<Validate>
+  readonly jsonCodecs: TypedSqlJsonCodecs<Row>
+
+  constructor(definition: OperationDefinition<Params, Row, Access, Kind, Validate>) {
+    const statement = createTypedSqlStatement(definition)
+    const { isolation, validateBeforeCommit } = definition.operation
+    if (
+      !['select', 'insert', 'update', 'delete', 'merge'].includes(statement.command) ||
+      (isolation !== 'default' && !isTransactionIsolation(isolation)) ||
+      typeof validateBeforeCommit !== 'boolean' ||
+      (statement.access !== 'write' &&
+        (statement.access !== 'read' || statement.command !== 'select' || validateBeforeCommit))
+    )
+      throw new Error(`Invalid execution plan for ${statement.name}.`)
+    validateStatement(statement)
+    this.#statement = statement
+    this.#columnNames = Object.freeze(statement.columns.map((column) => column.name))
+    this.#parameterNames = new Set(statement.parameterNames)
+    this.name = statement.name
+    this.access = statement.access
+    this.operation = Object.freeze({ isolation, validateBeforeCommit })
+    this.jsonCodecs = statement.jsonCodecs
+    Object.freeze(this)
+  }
+
+  static async execute<Params extends TypedSqlParams, Row, Kind extends TypedSqlResultKind>(
+    adapter: DatabaseAdapter,
+    operation: TypedSqlOperation<Params, Row, TypedSqlAccessKind, Kind>,
+    args: TypedSqlParameterArgs<Params>
+  ): Promise<ReadResult<TypedSqlExecutionResult<Row, Kind>> | WriteResult<TypedSqlExecutionResult<Row, Kind>>> {
+    if (!operation || typeof operation !== 'object' || !(#statement in operation))
+      return unrecognizedOperation(operation)
+    const statement = operation.#statement
+    if (args.length > 1)
+      return operationFailure(statement.access, {
+        phase: 'contract',
+        cause: new TypeError('An operation takes a single parameter object and no execution options.'),
+      })
+    let values: (string | null)[]
+    try {
+      const params = args[0]
+      if (params !== undefined) {
+        if (params === null || typeof params !== 'object' || Array.isArray(params))
+          throw new TypeError(`Expected a parameter object for ${statement.name}.`)
+        for (const key in params) {
+          if (Object.hasOwn(params, key) && !operation.#parameterNames.has(key))
+            throw new TypeError(`Unexpected parameter ${JSON.stringify(key)} for ${statement.name}.`)
+        }
+      }
+      values = statement.parameterNames.map((key, index) => {
+        if (params === undefined) throw new TypeError(`Missing parameters for ${statement.name}.`)
+        return encodeParameter(statement.parameters[index], parameterValue(statement.name, params, key))
+      })
+    } catch (cause) {
+      return operationFailure(statement.access, { phase: 'encode', cause })
+    }
+    return runOperation(
+      adapter,
+      operation.operation,
+      {
+        text: statement.text,
+        columnNames: operation.#columnNames,
+        values,
+        command: statement.command,
+        access: statement.access,
+      },
+      (result) => decodeResponse(statement, result)
+    )
+  }
+}
+export type { TypedSqlOperation }
+
+/** Compiler output only. Application code imports the generated operation. */
+export function createTypedSqlOperation<
+  Params extends TypedSqlParams,
+  Row,
+  Access extends TypedSqlAccessKind,
+  Kind extends TypedSqlResultKind,
+  Validate extends boolean,
+>(
+  definition: OperationDefinition<Params, Row, Access, Kind, Validate>
+): TypedSqlOperation<Params, Row, Access, Kind, Validate> {
+  return new TypedSqlOperation(definition)
+}
+
+export type Database = ReturnType<typeof createDatabase>
+
+export function createDatabase(adapter: DatabaseAdapter) {
+  if (!adapter || typeof adapter.acquire !== 'function') {
+    throw new TypeError('A database adapter that owns its connections is required.')
+  }
+  function execute<
+    Params extends TypedSqlParams,
+    Row,
+    Access extends TypedSqlAccessKind,
+    Kind extends TypedSqlResultKind,
+    Validate extends boolean,
+  >(
+    operation: TypedSqlOperation<Params, Row, Access, Kind, Validate>,
+    ...args: NoInfer<TypedSqlParameterArgs<Params>>
+  ): Promise<
+    Access extends 'read'
+      ? ReadResult<TypedSqlExecutionResult<Row, Kind>>
+      : WriteResult<TypedSqlExecutionResult<Row, Kind>, Validate>
+  >
+  function execute<Params extends TypedSqlParams, Row, Kind extends TypedSqlResultKind>(
+    operation: TypedSqlOperation<Params, Row, TypedSqlAccessKind, Kind>,
+    ...args: TypedSqlParameterArgs<Params>
+  ) {
+    return TypedSqlOperation.execute(adapter, operation, args)
+  }
+  return Object.freeze({ execute })
 }

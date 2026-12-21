@@ -31,6 +31,9 @@ export type TypedSqlPostgresIrAccessConcern =
   | {
       readonly kind: 'procedureCall'
     }
+  | {
+      readonly kind: 'opaqueRoutine'
+    }
 
 export type TypedSqlPostgresIrAccessEvidence =
   | {
@@ -212,6 +215,7 @@ export type TypedSqlPostgresIrColumnExpressionSource =
     }
 
 export interface TypedSqlPostgresIrCompiledConfig {
+  readonly operation?: boolean
   readonly name: string
   readonly parameterNames: readonly string[]
   readonly sourceFile: string

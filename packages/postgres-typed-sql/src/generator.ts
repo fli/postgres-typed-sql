@@ -21,7 +21,13 @@ import {
 } from './analyzer-ir-model.js'
 import { buildCatalogTypes } from './catalog-generator.js'
 import type { PostgresTypedSqlPropertyNaming, ResolvedPostgresTypedSqlConfig } from './config.js'
-import { jsonbContractProjectionPaths, resolveConfig, type PostgresTypedSqlConfig } from './config.js'
+import {
+  checkOperationPaths,
+  jsonbContractProjectionPaths,
+  resolveConfig,
+  withinDirectory,
+  type PostgresTypedSqlConfig,
+} from './config.js'
 import type { PostgresQueryable } from './database.js'
 import { createAnalysisDatabase, type AnalysisDatabase } from './engine.js'
 import {
@@ -58,7 +64,8 @@ import { inventoryAt, sourceHashes } from './project-files.js'
 import { cacheSlot, portablePath } from './artifact-io.js'
 import { openGenerationProject, type QueryProject } from './query-project.js'
 import type { QueryAnalysis, ProjectReuse } from './project-facts.js'
-import type { TypedSqlResultKind } from './runtime.js'
+import { isTransactionIsolation } from './database-execution.js'
+import type { OperationPlan, TransactionIsolation, TypedSqlResultKind } from './runtime.js'
 import {
   assertTypeScriptBindingIdentifier,
   assertUniqueTypeScriptBindings,
@@ -107,6 +114,7 @@ interface SqlColumn {
 
 interface TypedSqlConfig {
   readonly access?: TypedSqlAccess
+  readonly operation?: OperationPlan
   readonly columns: readonly SqlColumn[]
   readonly name: string
   readonly nullableParameters: readonly NullableParameterDeclaration[]
@@ -145,6 +153,7 @@ type TypedSqlAccess = 'read' | 'write'
 export interface ResolvedTypedSql {
   readonly projections: readonly string[]
   readonly access: TypedSqlAccess
+  readonly operation?: OperationPlan
   readonly accessEvidence: TypedSqlAccessEvidence
   readonly parameterAnalysis: readonly TypedSqlParameterAnalysis[]
   readonly resultKind: TypedSqlResultKind
@@ -188,6 +197,7 @@ function publicAccessEvidence(evidence: TypedSqlPostgresIrAccessEvidence): Typed
       case 'rowLock':
       case 'volatileExecution':
       case 'procedureCall':
+      case 'opaqueRoutine':
         return { kind: reason.kind }
       default:
         throw new Error('Cannot publish unsupported access concern.')
@@ -254,6 +264,8 @@ function accessConcernDescription(concern: TypedSqlPostgresIrAccessConcern): str
       return 'a row lock that is incompatible with read-only execution'
     case 'volatileExecution':
       return 'an execution-reachable volatile path that prevents a read-only proof'
+    case 'opaqueRoutine':
+      return 'an opaque routine whose body can contain writes'
     case 'procedureCall':
       return 'an opaque procedure call whose read-only behavior cannot be proved'
   }
@@ -320,6 +332,7 @@ async function readTypedSqlConfigs(generatorConfig: ResolvedPostgresTypedSqlConf
   const sourcePaths = (await findTypedSqlFiles(generatorConfig, [typedSqlSourceSuffix])).toSorted((left, right) =>
     relativePath(generatorConfig, left).localeCompare(relativePath(generatorConfig, right))
   )
+  checkOperationPaths(generatorConfig, sourcePaths)
   const configs: TypedSqlConfig[] = []
 
   for (const sourcePath of sourcePaths) {
@@ -361,6 +374,9 @@ function parseTypedSqlConfig(input: {
   let name = basename(sourceFile, typedSqlSourceSuffix).replace(/-([A-Za-z0-9])/gu, (_match, next: string) =>
     next.toUpperCase()
   )
+  const isOperation = generatorConfig.operations?.some((path) => withinDirectory(path, sourcePath))
+  let isolation: TransactionIsolation | undefined
+  let validateBeforeCommit = false
   let access: TypedSqlAccess | undefined
   const nullableParameters: NullableParameterDeclaration[] = []
   const columns: SqlColumn[] = []
@@ -385,6 +401,23 @@ function parseTypedSqlConfig(input: {
       assertTypeScriptBindingIdentifier(identifier, `${location}: @name`)
       firstNameLocation = location
       name = identifier
+      continue
+    }
+
+    if (kind === 'isolation' || kind === 'validateBeforeCommit') {
+      if (!isOperation)
+        throw new Error(`${location}: @${kind} requires a file selected by operations in the project config.`)
+      if (kind === 'isolation') {
+        const level = directive.body.toLowerCase().replace(/\s+/gu, ' ')
+        if (!isTransactionIsolation(level))
+          throw new Error(`${location}: @isolation requires read committed, repeatable read or serializable.`)
+        if (isolation) throw new Error(`${location}: duplicate @isolation.`)
+        isolation = level
+      } else {
+        if (directive.body) throw new Error(`${location}: @validateBeforeCommit takes no arguments.`)
+        if (validateBeforeCommit) throw new Error(`${location}: duplicate @validateBeforeCommit.`)
+        validateBeforeCommit = true
+      }
       continue
     }
 
@@ -440,6 +473,7 @@ function parseTypedSqlConfig(input: {
 
   return {
     access,
+    operation: isOperation ? { isolation: isolation ?? 'default', validateBeforeCommit } : undefined,
     columns,
     name,
     nullableParameters,
@@ -453,7 +487,7 @@ function parseTypedSqlConfig(input: {
 
 function compileTypedSql(config: TypedSqlConfig, parameterNaming: PostgresTypedSqlPropertyNaming): CompiledTypedSql {
   const nullableByName = new Map(config.nullableParameters.map((parameter) => [parameter.name, parameter]))
-  const compiled = compileNamedParameters(config.sql, config.sourceFile)
+  const compiled = compileNamedParameters(config.sql, config.sourceFile, undefined, config.operation !== undefined)
   const parameters = compiled.parameterNames.map((name): SqlParameter => {
     const nullable = nullableByName.get(name)
     return {
@@ -480,6 +514,7 @@ function compileTypedSql(config: TypedSqlConfig, parameterNaming: PostgresTypedS
 
   return {
     access: config.access,
+    operation: config.operation,
     columns: config.columns,
     name: config.name,
     outputPath: config.outputPath,
@@ -907,6 +942,7 @@ async function resolveTypedSqlWithAnalyzer(
     client,
     configs.map((config) => ({
       name: config.name,
+      operation: config.operation !== undefined,
       parameterNames: config.parameters.map((parameter) => parameter.name),
       sourceFile: config.sourceFile,
       sql: config.sql,
@@ -1091,8 +1127,9 @@ async function resolveTypedSqlWithAnalyzer(
     }
     assertUniqueTypeScriptBindings(
       [
-        { name: 'createTypedSqlStatement', source: 'generated runtime import' },
-        { name: 'createTypedSqlExecutor', source: 'generated runtime import' },
+        ...(config.operation ? ['createTypedSqlOperation'] : ['createTypedSqlStatement', 'createTypedSqlExecutor']).map(
+          (name) => ({ name, source: 'generated runtime import' })
+        ),
         { name: config.name, source: 'exported statement constant' },
         ...[...usedGeneratedTypeNames].map(([name, source]) => ({ name, source })),
         ...[...ambientBindings].map((name) => ({ name, source: 'ambient TypeScript type' })),
@@ -1115,6 +1152,26 @@ async function resolveTypedSqlWithAnalyzer(
       )
     }
 
+    const access = config.access ?? inferredAccess
+    const command = typedSqlCommandFromPostgres(ir.command)
+    const accessEvidence = publicAccessEvidence(ir.accessEvidence)
+    if (config.operation) {
+      const { concerns } = accessEvidence
+      if (command === 'unknown' || concerns.some((concern) => concern.kind === 'procedureCall'))
+        throw new Error(
+          `${config.sourceFile}: CALL cannot be an atomic operation. Use a function or a single DML statement.`
+        )
+      if (
+        concerns.some((concern) => concern.kind === 'rowLock') &&
+        !concerns.some((concern) => concern.kind === 'definiteDml' || concern.kind === 'dataModifyingCte')
+      )
+        throw new Error(
+          `${config.sourceFile}: This operation releases its row lock before the caller can act. Move the protected work into the statement or a PostgreSQL function.`
+        )
+      if (access === 'read' && config.operation.validateBeforeCommit)
+        throw new Error(`${config.sourceFile}: @validateBeforeCommit requires a write operation.`)
+    }
+
     resolvedQueries.push({
       projections: [
         ...new Set(
@@ -1124,11 +1181,12 @@ async function resolveTypedSqlWithAnalyzer(
         ),
       ],
       columns,
-      access: config.access ?? inferredAccess,
-      accessEvidence: publicAccessEvidence(ir.accessEvidence),
+      access,
+      accessEvidence,
+      operation: config.operation,
       parameterAnalysis,
       resultKind: ir.resultKind,
-      command: typedSqlCommandFromPostgres(ir.command),
+      command,
       generatedTypeDeclarations: generatedDeclarations.map(({ name, fields }) => renderInterface(name, fields)),
       typeExports: [
         ...generatedDeclarations.map(({ name }) => name),
@@ -1541,6 +1599,7 @@ export async function generateTypedSql(
           sql: entry.sql,
           sqlSha256: sha256(entry.sql),
           access: entry.access,
+          ...(entry.operation ? { operation: entry.operation } : {}),
           accessEvidence: entry.accessEvidence,
           parameters: entry.parameterAnalysis,
         })),
@@ -1682,13 +1741,17 @@ export function queryAnalysis(
   const analysis: QueryAnalysis = {
     source: statement.sourcePath,
     sourceSha256,
-    exports: { statement: statement.name, executor: 'default', types: statement.typeExports },
+    exports: {
+      statement: statement.name,
+      executor: statement.operation ? null : 'default',
+      types: statement.typeExports,
+    },
     sqlSha256: sha256(statement.sql),
     descriptor,
     accessEvidence: statement.accessEvidence,
     parameters: statement.parameterAnalysis,
     moduleText: renderTypedSql(statement, config, descriptor, types),
-    ...(declarations ? { declarationText: renderDeclarations(statement, config, types) } : {}),
+    ...(declarations || statement.operation ? { declarationText: renderDeclarations(statement, config, types) } : {}),
   }
   if (declarations) resolvedStatements.set(analysis, statement)
   return analysis
@@ -1844,6 +1907,7 @@ async function generateCached(
             sql: s.descriptor.text,
             sqlSha256: s.sqlSha256,
             access: s.descriptor.access,
+            ...(s.descriptor.operation ? { operation: s.descriptor.operation } : {}),
             accessEvidence: s.accessEvidence,
             parameters: s.parameters,
           })),

@@ -232,7 +232,8 @@ export type SqlNameVisitor = (kind: 'word' | 'quoted' | 'parameter', name: strin
 export function compileNamedParameters(
   sql: string,
   sourceFile = 'typed SQL',
-  visit?: SqlNameVisitor
+  visit?: SqlNameVisitor,
+  operation = false
 ): CompiledNamedParameters {
   const chunks: string[] = []
   const parameterNames: string[] = []
@@ -268,6 +269,16 @@ export function compileNamedParameters(
     }
 
     if (protectedEnd !== null) {
+      // Valid operation headers were removed before lexing. Never silently downgrade a
+      // requirement written after SQL, or inside a leading block comment.
+      if (
+        operation &&
+        !protectedToken &&
+        /^(?:--|\/\*)\s*@(isolation|validateBeforeCommit)\b/iu.test(sql.slice(index, protectedEnd))
+      )
+        throw new Error(
+          `${sourceFile}: Operation directives must use -- @ in the header before SQL and block comments.`
+        )
       if (protectedToken) {
         lastCodeToken = 'other'
       }

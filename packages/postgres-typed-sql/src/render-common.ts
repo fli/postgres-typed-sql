@@ -44,6 +44,7 @@ export function queryDescriptor(config: ResolvedTypedSql): QueryDescriptor {
   })
   return {
     valueModel: postgresValueModel,
+    ...(config.operation ? { operation: config.operation } : {}),
     access: config.access,
     resultKind: config.resultKind,
     columns: config.columns.map((column) => ({

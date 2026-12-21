@@ -1612,7 +1612,7 @@ function walkQueryTree(
   expressionSubqueries.set(query, subqueries)
 }
 
-function accessEvidence(queries: readonly PgAnalyzerQuery[]): TypedSqlPostgresIrAccessEvidence {
+function accessEvidence(queries: readonly PgAnalyzerQuery[], opaqueRoutine: boolean): TypedSqlPostgresIrAccessEvidence {
   const reasons: TypedSqlPostgresIrAccessConcern[] = []
   const seen = new Set<string>()
   const add = (reason: TypedSqlPostgresIrAccessConcern): void => {
@@ -1654,6 +1654,7 @@ function accessEvidence(queries: readonly PgAnalyzerQuery[]): TypedSqlPostgresIr
     }
   }
 
+  if (opaqueRoutine) add({ kind: 'opaqueRoutine' })
   const [first, ...rest] = reasons
   return first ? { kind: 'notProvenReadOnly', reasons: [first, ...rest] } : { kind: 'provenReadOnly' }
 }
@@ -4388,8 +4389,41 @@ function exactJsonbFunctionOid(
   return undefined
 }
 
+// Check resolved pg_catalog identities, including calls behind views. A procedural body
+// remains a contract of the reviewed operation and its schema.
+function checkOperationFunctions(catalog: CatalogFacts, rewrittenQueries: readonly PgAnalyzerQuery[]): boolean {
+  let advisoryLock = false
+  let opaque = false
+  const inspect = (query: PgAnalyzerQuery) => {
+    walkDirectQueryExpressions(query, (expr) => {
+      const oid = expr.funcid ?? expr.opfuncid ?? expr.aggfnoid ?? expr.winfnoid
+      if (!oid) return
+      const proc = catalog.procs.get(oid)
+      if (!proc?.is_builtin) {
+        // Even a STABLE routine can call a nested VOLATILE writer.
+        opaque = true
+        return
+      }
+      const { proname } = proc
+      if (proname === 'set_config' || /^pg_(?:try_)?advisory_(?:lock|unlock)(?:_shared|_all)?$/u.test(proname)) {
+        throw new Error(
+          `${proname} can change session state beyond the operation. Use transaction-local state in a reviewed function.`
+        )
+      }
+      if (/^pg_(?:try_)?advisory_xact_lock(?:_shared)?$/u.test(proname)) advisoryLock = true
+    })
+  }
+  for (const query of rewrittenQueries) walkQueryTree(query, inspect)
+  if (advisoryLock && rewrittenQueries.every((query) => query.commandType === 'SELECT' && !query.hasModifyingCTE))
+    throw new Error(
+      'A transaction advisory lock ends with the operation. Move the protected work into a PostgreSQL function.'
+    )
+  return opaque
+}
+
 function normalizeCompiledIr(catalog: CatalogFacts, analyzed: AnalyzedCompiledConfig): TypedSqlPostgresIr {
   const { analysis, config, primaryQuery: query, rewrittenQueries } = analyzed
+  const opaqueRoutine = config.operation === true && checkOperationFunctions(catalog, rewrittenQueries)
   const rootScope = queryScope(query, null, {
     catalog,
     caseArms: new WeakMap(),
@@ -4442,7 +4476,7 @@ function normalizeCompiledIr(catalog: CatalogFacts, analyzed: AnalyzedCompiledCo
   if (base && rewrittenQueries.length === 1) rememberBase(query, config.sql, rowBounds, base)
 
   return {
-    accessEvidence: accessEvidence(rewrittenQueries),
+    accessEvidence: accessEvidence(rewrittenQueries, opaqueRoutine),
     analyzerSchemaVersion: analysis.schemaVersion,
     command: query.commandType,
     name: config.name,

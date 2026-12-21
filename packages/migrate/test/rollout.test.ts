@@ -3,6 +3,9 @@ import { createServer } from 'node:http'
 import { channel } from 'node:diagnostics_channel'
 import { once } from 'node:events'
 import test from 'node:test'
+import { join } from 'node:path'
+import { compileProject } from 'postgres-typed-sql/project'
+import { compatible, retainContracts, verifyContracts } from '../src/contracts.js'
 import { startCluster, withClient } from '../src/database.js'
 import { hash } from '../src/io.js'
 import { inspectTarget } from '../src/ledger.js'
@@ -161,6 +164,37 @@ test('an intermediate break or untyped writer failure holds a release even when 
   assert.equal(equivalent.sha256, release.sha256)
   const invalid = { ...reader, bytes: writer.bytes }
   await assert.rejects(qualify(root, { application, from: [reader, invalid] }), failure('ARTIFACT_DIGEST'))
+})
+
+test('retained operation plans survive relocation alongside private SQL helpers', async (t) => {
+  const { root, write } = await fixture(t)
+  const ddl = 'create table tags(id integer primary key, colour text not null);'
+  const schema = await write('schema.sql', ddl)
+  const file = 'public/change.typed.sql'
+  await write(
+    file,
+    `-- @isolation repeatable read
+-- @validateBeforeCommit
+update tags set colour = :colour where id = :id returning id`
+  )
+  await write('helpers/lock.typed.sql', 'select id from tags for update')
+  const compiled = await compileProject(
+    { rootDir: root, schema, operations: [join(root, 'public')], cache: { deterministic: true } },
+    { outputs: { analysis: true, provenance: true } }
+  )
+  const contracts = await retainContracts(compiled)
+  assert.ok(contracts)
+  assert.deepEqual(contracts.profile.operations, ['public'])
+  assert.equal(JSON.stringify(contracts).includes(root), false)
+  await verifyContracts(contracts, ddl)
+  const operation = compiled.analysis?.statements.find((q) => q.descriptor.operation)?.descriptor
+  assert.ok(operation)
+  const prior = contracts.statements.find((q) => q.file === file)
+  assert.ok(prior)
+  assert.throws(
+    () => compatible(file, prior.descriptor, { ...operation, operation: undefined }),
+    failure('CHANGED_RESULT')
+  )
 })
 
 test('recompile retired typed consumers and preserve non-null guarantees through an upgrade', async (t) => {

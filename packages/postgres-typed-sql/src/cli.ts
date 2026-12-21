@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 
 import { existsSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 
-import { pruneCache } from './artifact-io.js'
+import { requiresTransaction } from './database-execution.js'
+import { portablePath, pruneCache } from './artifact-io.js'
 import { resolveConfig, type PostgresTypedSqlConfig } from './config.js'
 import { publishProject, requestPreparation, serveProject } from './compiler-server.js'
 import { openQueryProject } from './query-project.js'
@@ -15,12 +17,13 @@ const usage = `Postgres Typed SQL
 
 Usage:
   postgres-typed-sql generate [--check] [options]
+  postgres-typed-sql operations [--check <snapshot>] [--config <file>] [--root <directory>]
   postgres-typed-sql prune --older-than-days <days> [--config <file>] [--root <directory>]
   postgres-typed-sql prepare --output <file> [--socket <path>] [--config <file>] [--root <directory>]
   postgres-typed-sql serve --output <file> --socket <path> [--watch] [--prewarm] [--config <file>] [--root <directory>]
 
 Options:
-  --check                Fail if generated files would change
+  --check                Fail if generated files or the specified operation snapshot would change
   --config <file>       JavaScript configuration module
   --root <directory>    Project root
   --schema <file>       Schema SQL file; repeat for ordered files
@@ -60,7 +63,13 @@ async function main(): Promise<void> {
     process.stdout.write(usage)
     return
   }
-  if (command !== 'generate' && command !== 'prepare' && command !== 'serve' && command !== 'prune') {
+  if (
+    command !== 'operations' &&
+    command !== 'generate' &&
+    command !== 'prepare' &&
+    command !== 'serve' &&
+    command !== 'prune'
+  ) {
     throw new Error(`Unknown command ${JSON.stringify(command)}.\n\n${usage}`)
   }
 
@@ -70,6 +79,7 @@ async function main(): Promise<void> {
     options: {
       config: { type: 'string' },
       ...(command === 'generate' ? { check: { type: 'boolean' as const } } : {}),
+      ...(command === 'operations' ? { check: { type: 'string' as const } } : {}),
       ...(command === 'serve' ? { watch: { type: 'boolean' as const }, prewarm: { type: 'boolean' as const } } : {}),
       ...(command === 'prune' ? { 'older-than-days': { type: 'string' as const } } : {}),
       ...(command === 'serve' || command === 'prepare'
@@ -94,6 +104,60 @@ async function main(): Promise<void> {
   const configPath = parsed.values.config ? resolve(rootDir, parsed.values.config) : defaultConfigPath(rootDir)
   if (!configPath) {
     throw new Error('No configuration file was found. Create postgres-typed-sql.config.mjs or pass --config.')
+  }
+  if (command === 'operations') {
+    if (Object.keys(parsed.values).some((key) => !['root', 'config', 'check'].includes(key)))
+      throw new Error('operations accepts only --root, --config and --check <snapshot>.')
+    const project = await openQueryProject(configPath)
+    try {
+      const snapshot = await project.analyzeProject()
+      const operations = snapshot.statements
+        .flatMap((entry) => {
+          const { operation, name, access, command, columns, parameters, resultKind, rowBounds } = entry.descriptor
+          if (!operation) return []
+          if (!entry.declarationText) throw new Error(`Missing operation declarations for ${name}.`)
+          return [
+            {
+              source: portablePath(snapshot.rootDir, entry.source),
+              name,
+              access,
+              command,
+              concerns: entry.accessEvidence.concerns,
+              ...operation,
+              requiresTransaction: requiresTransaction(operation),
+              parameters: parameters.map(({ propertyName, type }, index) => ({
+                propertyName,
+                type,
+                nullBinding: entry.parameters[index]?.nullBinding,
+                nullAdmission: entry.parameters[index]?.nullAdmission,
+              })),
+              resultKind,
+              rowBounds: { min: rowBounds.min, max: rowBounds.max },
+              columns: columns.map(({ propertyName, type, nullable, jsonPlan }) => ({
+                propertyName,
+                type,
+                nullable,
+                jsonPlan,
+              })),
+              declarations: entry.declarationText.trimEnd().split('\n'),
+              sqlSha256: entry.sqlSha256,
+            },
+          ]
+        })
+        .sort((a, b) => (a.source < b.source ? -1 : a.source > b.source ? 1 : 0))
+      await project.verify(snapshot)
+      const report = JSON.stringify({ version: 1, operations }, null, 2) + '\n'
+      if (typeof parsed.values.check === 'string') {
+        const path = resolve(rootDir, parsed.values.check)
+        if ((await readFile(path, 'utf8')) !== report)
+          throw new Error(
+            `Operation contracts changed. Review the output of postgres-typed-sql operations against ${path}.`
+          )
+      } else process.stdout.write(report)
+    } finally {
+      await project.close()
+    }
+    return
   }
   if (command === 'prune') {
     const config = await loadConfig(configPath)

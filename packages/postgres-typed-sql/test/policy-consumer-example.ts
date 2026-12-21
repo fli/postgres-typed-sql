@@ -33,7 +33,7 @@ export async function validatePolicyManifest(
   const report = manifest.generation
   if (
     manifest.schemaVersion !== 1 ||
-    report.version !== 2 ||
+    report.version !== 3 ||
     report.producer.name !== 'postgres-typed-sql' ||
     !supportedProducers.includes(report.producer.version) ||
     Math.floor(report.postgresVersionNum / 10000) !== 18
@@ -106,7 +106,9 @@ export async function validatePolicyManifest(
       concerns.some((reason) =>
         reason.kind === 'definiteDml'
           ? !['DELETE', 'INSERT', 'MERGE', 'UPDATE'].includes(reason.command)
-          : !['dataModifyingCte', 'rowLock', 'volatileExecution', 'procedureCall'].includes(reason.kind)
+          : !['dataModifyingCte', 'rowLock', 'volatileExecution', 'procedureCall', 'opaqueRoutine'].includes(
+              reason.kind
+            )
       )
     ) {
       throw new Error('Invalid access evidence')

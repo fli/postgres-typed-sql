@@ -231,7 +231,13 @@ async function compareQueries(prior: Revision, after: Revision, db: Scratch) {
   for (const q of queries(prior)) {
     const file = key(prior, q.source)
     const match = installed.get(file)
-    if (!match || match.sourceSha256 !== q.sourceSha256) {
+    // Selecting a file as a standalone operation can change its execution guarantees
+    // without changing the SQL. Recompile the earlier consumer under its own profile.
+    if (
+      !match ||
+      match.sourceSha256 !== q.sourceSha256 ||
+      Boolean(match.descriptor.operation) !== Boolean(q.descriptor.operation)
+    ) {
       const retained = await retainContracts(prior.compilation)
       if (retained) await verifyContracts(retained, await db.dump())
       return

@@ -38,6 +38,7 @@ function shape(d: QueryDescriptor) {
     valueModel: d.valueModel,
     command: d.command,
     access: d.access,
+    operation: d.operation,
     resultKind: d.resultKind,
     resultRowMapping: d.resultRowMapping,
     parameterNames: d.parameterNames,
@@ -116,13 +117,14 @@ export async function verifyContracts(contracts: Contracts, snapshot: string) {
       await mkdir(dirname(path), { recursive: true })
       await writeFile(path, sql, { flag: 'wx' })
     }
-    const { extensions, naming, jsonbFunctionContracts } = contracts.profile
+    const { extensions, naming, jsonbFunctionContracts, operations } = contracts.profile
     const { analysis } = await compileProject({
       rootDir: dir,
       schema,
       extensions,
       naming,
       jsonbFunctionContracts,
+      operations,
       cache: { deterministic: true },
     })
     requireThat(

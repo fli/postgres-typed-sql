@@ -1,5 +1,6 @@
 import type { TypedSqlAccessEvidence, TypedSqlParameterAnalysis } from './generation-analysis.js'
 import type {
+  OperationPlan,
   PgValueModel,
   TypedSqlAccessKind,
   TypedSqlColumnMetadata,
@@ -11,10 +12,11 @@ import type {
 import type { SupportedExtension } from './engine.js'
 
 /** Version of the project analysis shape and its semantic guarantees. */
-export const projectAnalysisVersion = 3 as const
+export const projectAnalysisVersion = 4 as const
 
 export interface QueryDescriptor {
   readonly valueModel: PgValueModel
+  readonly operation?: OperationPlan
   readonly name: string
   readonly text: string
   readonly access: TypedSqlAccessKind
@@ -31,14 +33,18 @@ export interface QueryAnalysis {
   readonly source: string
   /** SHA-256 of the UTF-8 source buffer supplied to analysis. */
   readonly sourceSha256: string
-  readonly exports: { readonly statement: string; readonly executor: 'default'; readonly types: readonly string[] }
+  readonly exports: {
+    readonly statement: string
+    readonly executor: 'default' | null
+    readonly types: readonly string[]
+  }
   readonly sqlSha256: string
   readonly descriptor: QueryDescriptor
   readonly accessEvidence: TypedSqlAccessEvidence
   readonly parameters: readonly TypedSqlParameterAnalysis[]
   /** TypeScript module text for the source, never written by the session. */
   readonly moduleText: string
-  /** Available in prepared analyses. For type checking only. */
+  /** Available for operations and in prepared analyses. For type checking only. */
   readonly declarationText?: string
 }
 

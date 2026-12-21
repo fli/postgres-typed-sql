@@ -45,7 +45,7 @@ await writeFile(
 await writeFile(
   resolve(consumer, 'postgres-typed-sql.config.mjs'),
   `import naming from './config-helper.mjs'
-export default { schema: ['schema.sql'], naming,
+export default { schema: ['schema.sql'], naming, operations: ['renameWidget.typed.sql'],
 imports: {runtime:'./runtime-facade.mjs',scalars:'postgres-typed-sql/values'}}
 `
 )

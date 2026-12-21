@@ -8,7 +8,8 @@ import runFindWidget, {
   type FindWidgetJ12_details_jsonJson,
 } from './findWidget.typed-sql.js'
 import runInsertWidget, { insertWidget, type InsertWidgetRow } from './insertWidget.typed-sql.js'
-import type { PostgresExecutor } from 'postgres-typed-sql/runtime'
+import { renameWidget, type RenameWidgetRow } from './renameWidget.typed-sql.js'
+import type { Database, PostgresExecutor, TypedSqlOperation, WriteResult } from 'postgres-typed-sql/runtime'
 import type { TypedSqlColumnMetadata } from 'postgres-typed-sql/runtime'
 import type { PgDecimal as ScalarPgDecimal } from 'postgres-typed-sql/scalars'
 import type { PgArray, PgArrayInput, PgDecimal, PgDecimalInput, PgJson, PgRawValue } from 'postgres-typed-sql/values'
@@ -25,7 +26,7 @@ import {
 declare const generatorConfig: PostgresTypedSqlConfig
 const analysisResult: GenerateTypedSqlAnalysisResult = await generateTypedSql(generatorConfig, { analysis: true })
 const analysis: TypedSqlGenerationAnalysis = analysisResult.analysis
-const analysisVersion: 2 = generationAnalysisVersion
+const analysisVersion: 3 = generationAnalysisVersion
 for (const statement of analysis.statements) {
   for (const parameter of statement.parameters) {
     const publicParameter: TypedSqlParameterAnalysis = parameter
@@ -161,3 +162,21 @@ void inferredVoid
 void oneType
 void commandType
 void voidType
+
+declare const database: Database
+const renamed = await database.execute(renameWidget, { code: 'blue', newLabel: 'Blue' })
+const exactWrite: AssertTrue<IsExactly<typeof renamed, WriteResult<RenameWidgetRow | null, true>>> = true
+void exactWrite
+void renamed
+// @ts-expect-error A checked operation has no legacy default executor.
+import runRenameWidget from './renameWidget.typed-sql.js'
+void runRenameWidget
+// @ts-expect-error Generated writes require every input.
+await database.execute(renameWidget, { code: 'blue' })
+// @ts-expect-error Standalone legacy helpers cannot be passed to the operation runner.
+await database.execute(findWidget, { code: 'blue', metrics: [] })
+// @ts-expect-error An operation cannot be turned into a raw statement.
+renameWidget.query({ code: 'blue', newLabel: 'Blue' })
+// @ts-expect-error Generated declaration files must retain the input and output types.
+const retyped: TypedSqlOperation<Record<string, never>, RenameWidgetRow, 'write', 'one', true> = renameWidget
+void retyped

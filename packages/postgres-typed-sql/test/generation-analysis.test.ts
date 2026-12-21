@@ -346,7 +346,7 @@ test('binding NULL permission is explicit and independent of proved or unresolve
   )
   await writeFile(join(root, 'queries/defaultInput.typed.sql'), 'select :input_value::integer as value')
   const result = await generateTypedSql(configFor(root), { analysis: true })
-  assert.equal(result.analysis.version, 2)
+  assert.equal(result.analysis.version, 3)
   const parameter = (name: string) => result.analysis.statements.find((entry) => entry.export === name)?.parameters[0]
   assert.equal(parameter('query')?.nullBinding, 'callerNullable')
   assert.equal(parameter('query')?.nullAdmission, 'rejects')

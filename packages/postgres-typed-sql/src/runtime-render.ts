@@ -14,9 +14,8 @@ function renderImports(config: ResolvedTypedSql, generatorConfig: ResolvedPostgr
       `import type { ${config.scalarTypeImports.join(', ')} } from ${quoteString(generatorConfig.imports.scalars)}`
     )
   }
-  lines.push(
-    `import { createTypedSqlStatement, createTypedSqlExecutor } from ${quoteString(generatorConfig.imports.runtime)}`
-  )
+  const factories = config.operation ? 'createTypedSqlOperation' : 'createTypedSqlStatement, createTypedSqlExecutor'
+  lines.push(`import { ${factories} } from ${quoteString(generatorConfig.imports.runtime)}`)
 
   return lines.join('\n')
 }
@@ -53,15 +52,18 @@ function renderStatement(config: ResolvedTypedSql, descriptor: QueryDescriptor, 
   const paramsName = `${pascalCaseIdentifier(config.name)}Params`
   const rowName = `${pascalCaseIdentifier(config.name)}Row`
   const parameterNames = descriptor.parameterNames.map(quoteString).join(', ')
+  const { operation } = descriptor
+  const factory = operation ? 'createTypedSqlOperation' : 'createTypedSqlStatement'
+  const executor = operation ? '' : `\n\nexport default createTypedSqlExecutor(${config.name})`
   return `${types}
 
-export const ${config.name} = createTypedSqlStatement<
+export const ${config.name} = ${factory}<
   ${paramsName},
   ${rowName},
   ${quoteString(descriptor.access)},
-  ${quoteString(descriptor.resultKind)}
+  ${quoteString(descriptor.resultKind)}${operation ? `,\n  ${operation.validateBeforeCommit}` : ''}
 >({
-  valueModel: ${quoteString(descriptor.valueModel)},
+  valueModel: ${quoteString(descriptor.valueModel)},${operation ? `\n  operation: { isolation: ${quoteString(operation.isolation)}, validateBeforeCommit: ${operation.validateBeforeCommit} },` : ''}
   access: ${quoteString(descriptor.access)},
   columns: ${renderMetadata(descriptor.columns)},
   command: ${quoteString(descriptor.command)},
@@ -71,9 +73,7 @@ export const ${config.name} = createTypedSqlStatement<
   parameters: ${renderMetadata(descriptor.parameters)},
   rowBounds: { min: ${descriptor.rowBounds.min}, max: ${descriptor.rowBounds.max ?? 'null'}, proof: ${quoteString(descriptor.rowBounds.proof)} },
   text: ${quoteString(descriptor.text)},
-})
-
-export default createTypedSqlExecutor(${config.name})`
+})${executor}`
 }
 
 export function renderTypedSql(

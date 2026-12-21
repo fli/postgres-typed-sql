@@ -1,3 +1,4 @@
+import { portablePath } from './artifact-io.js'
 import { resolveConfig, type PostgresTypedSqlConfig } from './config.js'
 import {
   openGenerationProject,
@@ -41,7 +42,7 @@ export interface Compilation {
     'producer' | 'version' | 'postgresVersionNum' | 'extensions' | 'inputs'
   > & {
     /** Portable compiler inputs for reanalysis without loading another project's JavaScript. */
-    readonly profile: Pick<PostgresTypedSqlConfig, 'naming' | 'extensions' | 'jsonbFunctionContracts'>
+    readonly profile: Pick<PostgresTypedSqlConfig, 'naming' | 'extensions' | 'jsonbFunctionContracts' | 'operations'>
   }
   readonly writtenFiles?: readonly string[]
   readonly reuse?: ProjectReuse
@@ -110,6 +111,13 @@ export async function compileProject(
             extensions,
             inputs,
             profile: Object.freeze({
+              ...(api.config.operations
+                ? {
+                    operations: Object.freeze(
+                      api.config.operations.map((path) => portablePath(project.rootDir, path) || '.')
+                    ),
+                  }
+                : {}),
               naming: api.config.naming,
               extensions: api.config.extensions,
               jsonbFunctionContracts: api.config.jsonbFunctionContracts,

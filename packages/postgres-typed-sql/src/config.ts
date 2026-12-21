@@ -1,4 +1,4 @@
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
 
 import type { SupportedExtension } from './engine.js'
 
@@ -14,7 +14,7 @@ export interface PostgresTypedSqlNamingConfig {
 }
 
 export interface PostgresTypedSqlImportsConfig {
-  /** Exact module specifier for the generated-code runtime exporting createTypedSqlStatement and createTypedSqlExecutor. */
+  /** Exact module specifier for the generated statement and operation factories. */
   readonly runtime: string
   /** Exact module specifier for PostgreSQL scalar type declarations used by generated code. */
   readonly scalars: string
@@ -76,6 +76,8 @@ export interface PostgresTypedSqlConfig {
   readonly assumeRepeatableStatementAnalysis?: boolean
   /** Directories recursively searched for *.typed.sql files. Defaults to rootDir. */
   readonly include?: readonly string[]
+  /** Reviewed directories or individual .typed.sql files within include that export standalone operations. */
+  readonly operations?: readonly string[]
   /** Exact module specifiers written into generated TypeScript. */
   readonly imports?: Partial<PostgresTypedSqlImportsConfig>
   /** Naming conventions for generated TypeScript properties. */
@@ -110,6 +112,7 @@ export interface ResolvedPostgresTypedSqlConfig {
   readonly extensions: readonly SupportedExtension[]
   readonly imports: PostgresTypedSqlImportsConfig
   readonly include: readonly string[]
+  readonly operations?: readonly string[]
   readonly naming: ResolvedPostgresTypedSqlNamingConfig
   readonly rootDir: string
   readonly schemaFiles: readonly string[]
@@ -122,6 +125,19 @@ export function defineConfig(config: PostgresTypedSqlConfig): PostgresTypedSqlCo
 
 function fromRoot(rootDir: string, value: string): string {
   return isAbsolute(value) ? value : resolve(rootDir, value)
+}
+
+export function withinDirectory(directory: string, path: string): boolean {
+  const child = relative(directory, path)
+  return child !== '..' && !child.startsWith('..' + sep) && !isAbsolute(child)
+}
+
+export function checkOperationPaths(config: ResolvedPostgresTypedSqlConfig, sources: readonly string[]): void {
+  for (const path of config.operations ?? []) {
+    if (!sources.some((source) => withinDirectory(path, source))) {
+      throw new Error(`Operation path ${JSON.stringify(path)} did not match any included .typed.sql file.`)
+    }
+  }
 }
 
 function requireModuleSpecifier(value: unknown, option: string): string {
@@ -173,6 +189,21 @@ export function resolveConfig(config: PostgresTypedSqlConfig): ResolvedPostgresT
     throw new Error('The imports option must configure runtime and scalars module specifiers.')
   }
   const rootDir = resolve(config.rootDir ?? process.cwd())
+  const include = (config.include ?? ['.']).map((entry) => fromRoot(rootDir, entry))
+  const operations = config.operations
+  if (
+    operations !== undefined &&
+    (!Array.isArray(operations) ||
+      operations.length === 0 ||
+      operations.some((path) => typeof path !== 'string' || !path.trim() || path.includes('\0')))
+  ) {
+    throw new Error('operations must list one or more directories or .typed.sql files within include.')
+  }
+  const entries = operations?.map((entry) => resolve(rootDir, entry))
+  for (const path of entries ?? []) {
+    if (!include.some((directory) => withinDirectory(directory, path)))
+      throw new Error(`Operation path ${JSON.stringify(path)} must be within include.`)
+  }
   const schema = typeof config.schema === 'string' ? [config.schema] : config.schema
   if (!schema || schema.length === 0) {
     throw new Error('The schema option must name at least one SQL file.')
@@ -224,7 +255,8 @@ export function resolveConfig(config: PostgresTypedSqlConfig): ResolvedPostgresT
       runtime: requireModuleSpecifier(config.imports?.runtime ?? 'postgres-typed-sql/runtime', 'imports.runtime'),
       scalars: requireModuleSpecifier(config.imports?.scalars ?? 'postgres-typed-sql/values', 'imports.scalars'),
     },
-    include: (config.include ?? ['.']).map((entry) => fromRoot(rootDir, entry)),
+    include,
+    ...(entries ? { operations: entries } : {}),
     naming: {
       parameterProperties,
       resultColumns,

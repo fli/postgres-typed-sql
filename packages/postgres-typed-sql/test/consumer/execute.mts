@@ -3,7 +3,8 @@ import runInsertWidget from './insertWidget.typed-sql.js'
 import runOneWidget from './oneWidget.typed-sql.js'
 import runDeleteWidget from './deleteWidget.typed-sql.js'
 import runCallWidget from './callWidget.typed-sql.js'
-import { createPostgresExecutor, PgExecutionError } from 'postgres-typed-sql/runtime'
+import { renameWidget } from './renameWidget.typed-sql.js'
+import { createDatabase, createPostgresExecutor, PgExecutionError } from 'postgres-typed-sql/runtime'
 
 function equal(actual: unknown, expected: unknown): void {
   const serialize = (value: unknown) =>
@@ -105,3 +106,36 @@ try {
   }
 }
 equal(calls, 6)
+
+const steps: string[] = []
+const database = createDatabase({
+  async acquire() {
+    return {
+      transaction: {
+        async begin(isolation) {
+          steps.push(isolation)
+        },
+        async commit() {
+          steps.push('commit')
+          return { kind: 'committed' }
+        },
+        async rollback() {
+          steps.push('rollback')
+        },
+      },
+      async execute(request) {
+        steps.push('execute')
+        equal(request.values, ['Blue', 'blue'])
+        return { kind: 'executed', result: { rows: [['8']], rowCount: 1 } }
+      },
+      release(discard) {
+        steps.push(discard ? 'discard' : 'release')
+      },
+    }
+  },
+})
+equal(await database.execute(renameWidget, { code: 'blue', newLabel: 'Blue' }), {
+  kind: 'completed',
+  value: { id: 8n },
+})
+equal(steps, ['default', 'execute', 'commit', 'release'])
