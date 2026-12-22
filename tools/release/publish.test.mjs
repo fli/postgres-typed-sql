@@ -9,7 +9,14 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { Buffer } from 'node:buffer'
 import { fileURLToPath, URL } from 'node:url'
-import { compilerPeer, publishChannel, publishSelected, selectedPackage, selectRelease } from './publish.mjs'
+import {
+  compilerPeer,
+  publishChannel,
+  publishRelease,
+  publishSelected,
+  selectedPackage,
+  selectRelease,
+} from './publish.mjs'
 
 test('publication reconciles a lost response from the recorded archive and refuses different registry bytes', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pts-registry-'))
@@ -105,7 +112,7 @@ test('a latest release verifies the archive first, reconciles both tags and make
     writes.push(args)
     if (args[0] === 'publish') {
       published = true
-      tags.latest = version
+      tags[args[6]] = version
     } else {
       tags.beta = version
       throw new Error('Lost acknowledgement')
@@ -143,6 +150,82 @@ test('a latest release verifies the archive first, reconciles both tags and make
   assert.deepEqual(await publishChannel(selection, 'beta', submit, base, timer), { result: 'confirmed' })
   assert.equal(writes.length, 3)
   assert.equal(writes[2][6], 'beta')
+})
+
+test('primary tags must resolve to the selected bytes, including beta-only and stable releases', async (t) => {
+  const timer = { wait: () => {} }
+  const name = 'example'
+  const integrity = 'sha512-release'
+  const unexpected = () => assert.fail('an existing archive must not be resubmitted or retagged')
+  let version, tags, bytes, reads
+  const base = await serveRegistry(t, (req, res) => {
+    if (req.url === '/' + name + '/' + version) return res.end(JSON.stringify({ name, version, dist: { integrity } }))
+    reads++
+    res.end(JSON.stringify({ 'dist-tags': tags, versions: { [version]: { dist: { integrity: bytes } } } }))
+  })
+  for (const channel of ['beta', 'latest']) {
+    version = channel === 'beta' ? '1.0.0-beta.1' : '1.0.0'
+    const publish = () => publishChannel({ name, version, integrity }, channel, unexpected, base, timer)
+    tags = {}
+    reads = 0
+    bytes = integrity
+    await assert.rejects(publish(), /Cannot verify/u)
+    assert.ok(reads > 1)
+    tags[channel] = '2.0.0'
+    await assert.rejects(publish(), /Cannot verify/u)
+    tags[channel] = version
+    bytes = 'sha512-other'
+    await assert.rejects(publish(), /Cannot verify/u)
+    bytes = integrity
+    assert.deepEqual(await publish(), { result: 'already present' })
+  }
+})
+
+test('a partial paired release fails and retries only the missing tag on the original archive', async (t) => {
+  const packages = ['compiler', 'migrate'].map((name, i) => ({
+    name,
+    version: '1.0.0-beta.' + (i + 1),
+    integrity: 'sha512-' + name,
+  }))
+  const timer = { wait: () => {} }
+  const tags = { compiler: {}, migrate: {} }
+  for (const entry of packages) tags[entry.name].latest = entry.version
+  const base = await serveRegistry(t, (req, res) => {
+    const [, name, query] = req.url.split('/')
+    const { version, integrity } = packages.find((entry) => entry.name === name)
+    if (query === version) return res.end(JSON.stringify({ name, version, dist: { integrity } }))
+    res.end(JSON.stringify({ 'dist-tags': tags[name], versions: { [version]: { dist: { integrity } } } }))
+  })
+  const attempts = []
+  const lines = []
+  const release = () =>
+    publishRelease(
+      packages,
+      'latest',
+      (args) => {
+        attempts.push(args.slice(0, 4))
+        if (attempts.length === 1) throw new Error('dist-tag denied')
+        const [name, version] = args[2].split('@')
+        tags[name].beta = version
+      },
+      (line) => lines.push(line),
+      base,
+      timer
+    )
+  await assert.rejects(release(), /Partial publication: beta not confirmed for compiler@1.0.0-beta.1\./u)
+  assert.equal(lines.length, 2)
+  assert.match(lines[1], /migrate.*verified under latest and beta/u)
+  await release()
+  await release()
+  assert.deepEqual(
+    attempts,
+    [packages[0], packages[1], packages[0]].map(({ name, version }) => [
+      'dist-tag',
+      'add',
+      name + '@' + version,
+      'beta',
+    ])
+  )
 })
 
 test('npm processing can outlast three minutes after an acknowledgment or a lost response', async (t) => {

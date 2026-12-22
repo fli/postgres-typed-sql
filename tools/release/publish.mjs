@@ -165,7 +165,6 @@ export async function publishChannel(selection, channel, run, base = registry, t
     base,
     timer
   )
-  if (channel !== 'latest' || !/-beta\.\d+$/u.test(version)) return { result }
 
   const read = async () => {
     const response = await globalThis.fetch(new URL(encodeURIComponent(name), base), {
@@ -174,7 +173,7 @@ export async function publishChannel(selection, channel, run, base = registry, t
     })
     if (!response.ok) throw new Error('Cannot read npm tags, HTTP ' + response.status)
     const { 'dist-tags': tags, time, versions } = await response.json()
-    if (tags?.latest !== version || versions?.[version]?.dist?.integrity !== selection.integrity) return
+    if (tags?.[channel] !== version || versions?.[version]?.dist?.integrity !== selection.integrity) return
     return { beta: tags.beta, time }
   }
   // The version endpoint and package metadata can become visible at different times.
@@ -186,7 +185,11 @@ export async function publishChannel(selection, channel, run, base = registry, t
     }
   }
   const current = await observe(() => true)
-  if (!current) throw new Error('Cannot verify latest for ' + name + '@' + version + '. No tag change attempted.')
+  if (!current)
+    throw new Error(
+      `Cannot verify ${channel} for ${name}@${version} after archive confirmation. No tag change attempted.`
+    )
+  if (channel !== 'latest' || !/-beta\.\d+$/u.test(version)) return { result }
   if (current.beta === version) return { result, beta: true }
   if (current.beta && !(Date.parse(current.time?.[current.beta]) < Date.parse(current.time?.[version])))
     throw new Error('Refusing to replace a newer or unknown beta for ' + name)
@@ -200,6 +203,23 @@ export async function publishChannel(selection, channel, run, base = registry, t
   return { result, beta: !!confirmed }
 }
 
+// Both archives may already have shipped when only a secondary tag is
+// missing. Finish checking each selected package and fail the release as a
+// whole. A rerun reconciles the same receipts without another publish.
+export async function publishRelease(packages, channel, run, report, base = registry, timer = clock) {
+  const missing = []
+  for (const selected of packages) {
+    const { result, beta } = await publishChannel(selected, channel, run, base, timer)
+    const id = selected.name + '@' + selected.version
+    report(`${id} ${result}, verified under ${channel}${beta ? ' and beta' : ''}`)
+    if (beta === false) missing.push(id)
+  }
+  if (missing.length)
+    throw new Error(
+      `Partial publication: beta not confirmed for ${missing.join(', ')}. Check trusted publisher dist-tag permission and rerun with the same archives.`
+    )
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [, , products, commit, channel = 'beta'] = process.argv
   // Verify every selected archive before the first possible write.
@@ -207,16 +227,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     compiler: process.env.TESTED_COMPILER,
     migration: process.env.TESTED_MIGRATION,
   })
-  for (const selected of packages) {
-    const { result, beta } = await publishChannel(selected, channel, (args) =>
-      execFileSync('npm', args, { stdio: 'inherit' })
-    )
-    const id = selected.name + '@' + selected.version
-    process.stdout.write(`${id} ${result} (requested ${channel})\n`)
-    if (beta === true) process.stdout.write(`${id} verified under latest and beta\n`)
-    if (beta === false)
-      process.stdout.write(
-        `::warning::${id} verified under latest only. Could not confirm beta. Check npm dist-tag permission for this trusted publisher.\n`
-      )
-  }
+  await publishRelease(
+    packages,
+    channel,
+    (args) => execFileSync('npm', args, { stdio: 'inherit' }),
+    (line) => process.stdout.write(line + '\n')
+  )
 }
