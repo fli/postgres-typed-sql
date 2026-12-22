@@ -158,6 +158,32 @@ test('generated operations own the decision and the lease on PostgreSQL', { skip
     }
   )
 
+  await t.test('pooled generated operations keep the validation veto and deferred commit evidence', async () => {
+    const adapter = nodePostgres({ pool, affinity: 'transaction' })
+    const scoped = () => createDatabase(adapter, { deadlineAt: performance.now() + 5000 })
+    assert.deepEqual(await scoped().execute(snapshot), {
+      kind: 'completed',
+      value: { level: 'repeatable read', read_only: 'on' },
+    })
+    const durable = await scoped().execute(save, { id: -4 })
+    assert.equal(durable.kind, 'committedWithoutResult')
+    assert.equal(await persisted(-4), true)
+    const vetoed = await scoped().execute(checked, { id: -5 })
+    assert.equal(vetoed.kind, 'notCommitted')
+    assert.equal(vetoed.error.phase, 'decode')
+    assert.equal(await persisted(-5), false)
+    for (const [operation, id, phase] of [
+      [save, 5, 'execute'],
+      [checked, 6, 'commit'],
+    ] as const) {
+      const failure = await scoped().execute(operation, { id })
+      assert.equal(failure.kind, 'notCommitted')
+      assert.equal(failure.error.phase, phase)
+      assert.equal(failure.error.sqlState, '23503')
+      assert.equal(await persisted(id), false)
+    }
+  })
+
   await t.test('a STABLE wrapper can call a writer and must preserve write outcomes', async () => {
     const wrapped = (await load('wrapped')) as TypedSqlOperation<{ id: number }, unknown, 'write', 'one'>
     assert.equal(wrapped.access, 'write')

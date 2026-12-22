@@ -1,5 +1,7 @@
-import { isolationLevels } from '../database-execution.js'
+import { isolationLevels, requiresTransaction, type OperationPlan } from '../database-execution.js'
 import { interruption, watchScope } from '../database-scope.js'
+import { groupExecutor, rollbackReply, serverRejection, type GroupClient } from './node-postgres-group.js'
+import { pinTransaction } from './node-postgres-pin.js'
 import {
   localTimeouts,
   needsSetup,
@@ -15,7 +17,6 @@ import {
   type DatabaseConnection,
   type DatabaseScope,
   type ScopedDatabaseAdapter,
-  type PostgresRejection,
   type PostgresExecutionRequest,
   type PostgresExecutionResponse,
   type PostgresExecutor,
@@ -128,35 +129,13 @@ async function executeOnClient(
 
 type PooledClient = Awaited<ReturnType<NodePostgresTypedSqlPool['connect']>>
 
-// pg reports backend ErrorResponse packets as DatabaseError. Network and local
-// errors also carry codes. Only a definitive backend ERROR establishes rejection.
-function serverRejection(cause: unknown): PostgresRejection {
-  if (
-    cause instanceof Error &&
-    cause.name === 'error' &&
-    'severity' in cause &&
-    cause.severity === 'ERROR' &&
-    'length' in cause &&
-    typeof cause.length === 'number' &&
-    'code' in cause &&
-    typeof cause.code === 'string' &&
-    /^[0-9A-Z]{5}$/u.test(cause.code) &&
-    !cause.code.startsWith('08') &&
-    cause.code !== '40003'
-  )
-    return { kind: 'rejected', sqlState: cause.code, cause }
-  throw cause
-}
-
-async function sessionTimeouts(client: PooledClient, scope: DatabaseScope) {
-  // Bound this first-use query even if the caller stops waiting for checkout.
+async function duringCheckout<T>(scope: DatabaseScope, task: () => Promise<T>) {
+  // The caller may stop waiting for a lease before the server answers.
   const watch = watchScope(scope)
   try {
     const stopped = watch.interruption()
     if (stopped !== undefined) throw stopped
-    const result = await watch.wait(client.query(queryConfig(profileQuery, [])))
-    if (result.command !== 'SELECT') throw new Error('PostgreSQL did not confirm the timeout settings.')
-    return readTimeouts(rawRows(result))
+    return await watch.wait(task())
   } finally {
     watch.close()
   }
@@ -164,13 +143,16 @@ async function sessionTimeouts(client: PooledClient, scope: DatabaseScope) {
 
 async function acquire(
   pool: NodePostgresTypedSqlPool,
-  profiles: WeakMap<PooledClient, Timeouts>,
-  scope?: DatabaseScope
+  profiles: WeakMap<PooledClient, Timeouts> | undefined,
+  scope?: DatabaseScope,
+  plan?: OperationPlan
 ): Promise<DatabaseConnection & { readonly requiresSetup: boolean }> {
   const client = await pool.connect()
   if (activeClients.has(client)) throw new Error('The node-postgres client is already in use by this adapter.')
   activeClients.add(client)
   let connectionError: Error | undefined
+  let group: ReturnType<typeof groupExecutor> | undefined
+  let pin: Awaited<ReturnType<typeof pinTransaction>> | undefined
   const onError = (error: Error) => {
     connectionError ??= error
   }
@@ -180,6 +162,8 @@ async function acquire(
     if (status !== expected) throw new Error(`Expected node-postgres getTransactionStatus() to report ${expected}.`)
   }
   function release(discard: boolean) {
+    // A late checkout may already have pinned a backend without sending work.
+    if (pin) discard = true
     try {
       if (!discard) requireStatus('I')
     } catch (cause) {
@@ -210,23 +194,41 @@ async function acquire(
     failAcquisition(cause, true)
   }
 
+  async function control(sql: string) {
+    const stopped = scope && interruption(scope)
+    if (stopped !== undefined) throw stopped
+    const replies = await client.query(queryConfig(sql, []))
+    requireStatus('T')
+    return replies
+  }
+
   let profile: Timeouts | undefined
   if (scope) {
     const stopped = interruption(scope)
     if (stopped !== undefined) failAcquisition(stopped, false)
-    profile = profiles.get(client)
-    if (!profile) {
-      // A dedicated pool pins a physical PostgreSQL session per client.
-      try {
-        profile = await sessionTimeouts(client, scope)
-        requireStatus('I')
-        profiles.set(client, profile)
-      } catch (cause) {
-        failAcquisition(cause, true)
+    try {
+      if (!profiles) {
+        if (!plan) throw new TypeError('Transaction affinity requires an operation plan.')
+        group = groupExecutor(client, queryConfig('', []))
+        // A timeout in a pooler's queue precedes dispatch. Keep it in checkout
+        // for plans that send the operation and COMMIT together.
+        if (!requiresTransaction(plan))
+          pin = await duringCheckout(scope, () => pinTransaction(scope, 'BEGIN', plan.isolation, control))
+      } else {
+        profile = profiles.get(client)
+        if (!profile) {
+          const result = await duringCheckout(scope, () => client.query(queryConfig(profileQuery, [])))
+          requireStatus('I')
+          if (result.command !== 'SELECT') throw new Error('PostgreSQL did not confirm the timeout settings.')
+          profile = readTimeouts(rawRows(result))
+          profiles.set(client, profile)
+        }
       }
+    } catch (cause) {
+      failAcquisition(cause, true)
     }
   } else {
-    profiles.delete(client)
+    profiles?.delete(client)
   }
 
   let expected: 'I' | 'T' = 'I'
@@ -236,14 +238,27 @@ async function acquire(
     },
     async execute(request) {
       let result: NodePostgresTypedSqlQueryResult
-      try {
-        result = await client.query({ ...queryConfig(request.text, request.values), queryMode: 'extended' })
-      } catch (cause) {
-        return serverRejection(cause)
+      const pinned = pin
+      if (group) {
+        if (!pinned) throw new Error('Expected a pinned PostgreSQL transaction.')
+        requireStatus('T')
+        pin = undefined
       }
-      // A fulfilled pg query with the expected tag and ReadyForQuery(I) confirms
-      // implicit commit. Any subsequent connection error belongs to cleanup.
-      requireStatus(expected, expected === 'I')
+      const groupedCommit = group !== undefined && expected === 'I'
+      if (group && pinned && (groupedCommit || pinned.budget !== undefined)) {
+        const reply = await group(request, pinned.budget, groupedCommit)
+        if ('kind' in reply) return reply
+        result = reply
+      } else {
+        try {
+          result = await client.query({ ...queryConfig(request.text, request.values), queryMode: 'extended' })
+        } catch (cause) {
+          return serverRejection(cause)
+        }
+      }
+      // Implicit commit requires ReadyForQuery(I). An explicit COMMIT tag
+      // already proves the decision. Check idle health on release in both cases.
+      if (!groupedCommit) requireStatus(expected, expected === 'I')
       if (result.command !== request.command.toUpperCase())
         throw new Error('PostgreSQL did not confirm the expected command.')
       try {
@@ -256,11 +271,15 @@ async function acquire(
       async begin(isolation, access) {
         const level = isolation === 'default' ? '' : ` ISOLATION LEVEL ${isolationLevels[isolation]}`
         const mode = access === 'read' ? ' READ ONLY' : ''
-        const settings = scope && profile && needsSetup(scope, profile) ? localTimeouts(scope, profile) : ''
-        const result = await client.query(queryConfig(`BEGIN${level}${mode}${settings}`, []))
-        if (settings ? !setupConfirmed(result) : result.command !== 'BEGIN')
-          throw new Error('PostgreSQL did not confirm transaction setup.')
-        requireStatus('T')
+        const begin = `BEGIN${level}${mode}`
+        if (scope && group) {
+          pin = await pinTransaction(scope, begin, isolation, control)
+        } else {
+          const settings = scope && profile && needsSetup(scope, profile) ? localTimeouts(scope, profile) : undefined
+          const result = await control(settings ? `${begin}; ${settings.sql}` : begin)
+          if (settings ? !setupConfirmed(result) : result.command !== 'BEGIN')
+            throw new Error('PostgreSQL did not confirm transaction setup.')
+        }
         expected = 'T'
       },
       async commit() {
@@ -270,8 +289,7 @@ async function acquire(
         } catch (cause) {
           return serverRejection(cause)
         }
-        if (result.command === 'ROLLBACK')
-          return { kind: 'rejected', cause: new Error('PostgreSQL answered COMMIT with ROLLBACK.') }
+        if (result.command === 'ROLLBACK') return rollbackReply()
         if (result.command !== 'COMMIT') throw new Error('PostgreSQL did not confirm COMMIT.')
         // A later failure to return to idle is a cleanup failure. The commit already succeeded.
         return { kind: 'committed' }
@@ -286,25 +304,40 @@ async function acquire(
   }
 }
 
-type Connection =
-  | { readonly client: NodePostgresTypedSqlClient; readonly pool?: never }
-  | { readonly pool: NodePostgresTypedSqlPool; readonly client?: never }
+type ClientConnection = {
+  readonly client: NodePostgresTypedSqlClient
+  readonly pool?: never
+  readonly affinity?: never
+}
+type PoolConnection = {
+  readonly pool: NodePostgresTypedSqlPool
+  readonly client?: never
+  readonly affinity?: 'session'
+}
 
 interface CheckedPool {
   connect(): Promise<PooledClient & { getTransactionStatus(): string | null }>
 }
 
-/** A pool grants exclusive ownership of a checked operation's lease. */
-export function nodePostgres(connection: {
-  readonly pool: CheckedPool
-  readonly client?: never
-}): PostgresExecutor & DatabaseAdapter & ScopedDatabaseAdapter
+interface TransactionPool {
+  connect(): Promise<Awaited<ReturnType<CheckedPool['connect']>> & GroupClient>
+}
+
+type CheckedConnection =
+  | (PoolConnection & { readonly pool: CheckedPool })
+  | { readonly pool: TransactionPool; readonly client?: never; readonly affinity: 'session' | 'transaction' }
+
+/** Scoped execution defaults to stable sessions. Use transaction affinity for a transaction pooler. */
+export function nodePostgres(connection: CheckedConnection): PostgresExecutor & DatabaseAdapter & ScopedDatabaseAdapter
 /** The caller owns transactions, deadlines, connection lifetime, and exclusive access to a supplied client. */
-export function nodePostgres(connection: Connection): PostgresExecutor
-export function nodePostgres(connection: Connection): PostgresExecutor {
+export function nodePostgres(connection: ClientConnection | PoolConnection): PostgresExecutor
+export function nodePostgres(connection: ClientConnection | PoolConnection | CheckedConnection): PostgresExecutor {
+  const { affinity } = connection
+  if (affinity !== undefined && (connection.client || (affinity !== 'session' && affinity !== 'transaction')))
+    throw new TypeError('Expected session or transaction affinity on a pool.')
   if (connection.client && connection.pool) throw new TypeError('Supply either a client or a pool.')
   if (connection.client) return createPostgresExecutor((request) => executeOnClient(connection.client, request))
-  const profiles = new WeakMap<PooledClient, Timeouts>()
+  const profiles = affinity === 'transaction' ? undefined : new WeakMap<PooledClient, Timeouts>()
   return createPostgresExecutor(
     async (request) => {
       let client: PooledClient
@@ -315,7 +348,7 @@ export function nodePostgres(connection: Connection): PostgresExecutor {
       }
       let discard = true
       try {
-        profiles.delete(client)
+        profiles?.delete(client)
         const value = await executeOnClient(client, request)
         discard = Boolean(client.getTransactionStatus && client.getTransactionStatus() !== 'I')
         return value
@@ -325,7 +358,7 @@ export function nodePostgres(connection: Connection): PostgresExecutor {
     },
     {
       acquire: () => acquire(connection.pool, profiles),
-      acquireFor: (scope) => acquire(connection.pool, profiles, scope),
+      acquireFor: (scope, plan) => acquire(connection.pool, profiles, scope, plan),
     }
   )
 }

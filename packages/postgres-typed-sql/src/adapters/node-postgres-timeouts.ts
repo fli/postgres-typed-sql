@@ -3,7 +3,7 @@ import type { DatabaseScope } from '../runtime.js'
 export const profileQuery = `SELECT name, setting FROM pg_catalog.pg_settings
 WHERE name IN ('transaction_timeout', 'statement_timeout', 'lock_timeout') AND unit = 'ms'`
 
-const maxMs = 2_147_483_647
+export const maxMs = 2_147_483_647
 export interface Timeouts {
   readonly transaction: number
   readonly statement: number
@@ -41,17 +41,22 @@ export function localTimeouts(scope: DatabaseScope, profile: Timeouts) {
   if (statement < 1) throw new DOMException('Insufficient PostgreSQL execution time.', 'TimeoutError')
   // A positive-to-positive change does not rearm PostgreSQL's running transaction timer.
   // Only validated integer millisecond counts are interpolated into this simple query.
-  return `; SET LOCAL transaction_timeout = 0; SET LOCAL transaction_timeout = ${transaction}; SET LOCAL statement_timeout = ${statement}; SET LOCAL lock_timeout = ${lock}`
+  const sql = `SET LOCAL transaction_timeout = 0; SET LOCAL transaction_timeout = ${transaction}; SET LOCAL statement_timeout = ${statement}; SET LOCAL lock_timeout = ${lock}`
+  return { sql, transaction }
 }
 
-export function setupConfirmed(replies: unknown): boolean {
-  const tags = ['BEGIN', 'SET', 'SET', 'SET', 'SET']
+export function confirmedTags(replies: unknown, tags: readonly string[]): boolean {
   return (
     Array.isArray(replies) &&
     replies.length === tags.length &&
-    replies.every(
-      (reply: unknown, i) =>
-        typeof reply === 'object' && reply !== null && 'command' in reply && reply.command === tags[i]
-    )
+    tags.every((tag, i) => {
+      const reply: unknown = replies[i]
+      return typeof reply === 'object' && reply !== null && 'command' in reply && reply.command === tag
+    })
   )
+}
+
+export function setupConfirmed(replies: unknown, begin = true): boolean {
+  const settings = ['SET', 'SET', 'SET', 'SET']
+  return confirmedTags(replies, begin ? ['BEGIN', ...settings] : settings)
 }

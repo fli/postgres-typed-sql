@@ -3,7 +3,7 @@
 Generate TypeScript queries using embedded PostgreSQL analysis, then execute them through a lossless, driver-independent runtime.
 
 ```sh
-npm install --save-exact postgres-typed-sql@0.1.0-beta.41
+npm install --save-exact postgres-typed-sql@0.1.0-beta.42
 ```
 
 Create `postgres-typed-sql.config.mjs`:
@@ -22,9 +22,9 @@ npx postgres-typed-sql generate
 
 ## Checked operations
 
-Beta.41 adds request deadlines, cancellation and an optional [CI check for discarded results](#check-result-handling).
-The operation call and its result types remain compatible with beta.40. Rebuild prepared artifacts.
-Projects using `postgres-typed-sql-migrate` should upgrade it to beta.9 at the same time.
+Beta.42 supports [transaction poolers](#transaction-poolers) in the scoped Node adapter.
+The operation call, [result checks](#check-result-handling) and result types stay the same.
+Rebuild prepared artifacts. Upgrade `postgres-typed-sql-migrate` to beta.10 if you use it.
 If upgrading from beta.39, update analysis consumers for project analysis version 4 and generation analysis version 3.
 
 Choose the files that are safe to run on their own. Add an `operations` list to the project configuration.
@@ -57,7 +57,7 @@ helpers and generated-code factories in infrastructure.
 import { createDatabase, nodePostgres } from 'postgres-typed-sql/adapters/node-postgres'
 import { renameAccount } from './operations/rename-account.typed-sql.js'
 
-// One dedicated pg.Pool on PostgreSQL 17+.
+// One shared pg.Pool with stable sessions on PostgreSQL 17+.
 const adapter = nodePostgres({ pool })
 
 // At request entry, in the local performance.now() clock.
@@ -118,12 +118,16 @@ gives a write `notCommitted`. Interruption during an implicit write or after dis
 gives `commitUnknown`. A terminal reply already observed survives subsequent timeout and cleanup
 errors. A deadline normally has a `TimeoutError` cause. Cancellation carries the signal's reason.
 
-The scoped `nodePostgres({ pool })` path needs PostgreSQL 17 or newer and a dedicated session
-pool. The adapter reads `transaction_timeout`, `statement_timeout` and `lock_timeout` from
-`pg_catalog.pg_settings` on first use of each physical client. Keep that client pinned to the
-same backend with stable settings. Avoid transaction-pooling proxies, out-of-band session changes
-and routines that override these limits. Recycle clients after changing the profile. Missing or
-invalid settings fail before the operation runs.
+Scoped execution with `pg` needs PostgreSQL 17 or newer. Choose the backend affinity at the pool
+boundary. A connection string or a successful settings query cannot prove that a proxy will keep
+assigning the same backend. Keep the default only when every connection has a stable session.
+
+#### Stable sessions
+
+`nodePostgres({ pool })` defaults to `affinity: 'session'`. The adapter reads `transaction_timeout`,
+`statement_timeout` and `lock_timeout` from `pg_catalog.pg_settings` on first use of each physical
+client. Keep that client pinned to the same backend with stable settings. Recycle clients after
+changing the profile. Missing or invalid settings fail before the operation runs.
 
 - A positive transaction limit within 90% of the remaining budget permits the usual execution plan.
   For a default operation on a warm connection that takes one statement exchange.
@@ -134,6 +138,56 @@ invalid settings fail before the operation runs.
   remaining time, the statement at 80% of that and lock waits at 80% of the statement limit,
   preserving tighter positive settings and rounding to whole milliseconds. The work and decision
   take one exchange each. An existing isolation or validation requirement shares this transaction.
+
+#### Transaction poolers
+
+For PgBouncer in transaction mode, change the shared adapter once. Use the same request scope
+and generated operations.
+
+```ts
+const adapter = nodePostgres({ pool, affinity: 'transaction' })
+```
+
+Use the JavaScript `pg.Pool` with `pg` 8.21 or newer in the 8.x series. Wrappers must preserve
+the client, its `Query` constructor and the [Submittable](https://node-postgres.com/apis/client)
+overload. The proxy must keep a transaction on one primary backend and support extended protocol.
+Statement pooling is unsupported. The option governs scoped operations. Existing statements and
+unscoped databases still have no runner deadline.
+
+1. The adapter sends `BEGIN` and `SHOW` together. It verifies the actual isolation, three limits
+   and transaction status on each checkout. Time waiting for backend assignment counts against the
+   request. A cancellation here leaves the application statement unsent.
+2. At `READ COMMITTED`, the adapter sends any required local limits and the bound operation in one
+   extended-protocol group. For a default plan the group also includes `COMMIT`. One terminal
+   `Sync` makes a setup error skip the remaining commands. Once the group has been sent, loss of
+   the decision can mean `commitUnknown`.
+3. With `@validateBeforeCommit` or an explicit isolation level, the runner sends the decision
+   separately. Failed validation still rolls back. When stronger isolation needs tighter limits,
+   an additional verified `SET LOCAL` exchange keeps setup from taking the operation's snapshot.
+
+| Scoped plan after application checkout                                    |                                                      Exchanges |
+| ------------------------------------------------------------------------- | -------------------------------------------------------------: |
+| Warm stable session, default plan and fitting transaction limit           |                                                              1 |
+| Transaction pooler, default `READ COMMITTED` plan                         |                                                              2 |
+| Transaction pooler, explicit `READ COMMITTED` or validation at that level |                                                              3 |
+| Transaction pooler, stronger isolation                                    | Add 1 to the corresponding pooled plan if tightening is needed |
+
+When tightening at `READ COMMITTED`, a fixed anonymous PL/pgSQL block subtracts the age of the
+pinned transaction from the remaining budget measured at the first reply. This conservatively
+counts some transit twice and needs a functioning database clock. The block preserves tighter
+limits and resets and rearms the transaction timer together. An exhausted budget raises `PZ001`
+and an incompatible profile raises `PZ002`. Application code can raise the same SQLSTATEs.
+Allow PL/pgSQL and reserve the local setting `postgres_typed_sql.budget_ms`. Its empty placeholder
+can remain after the transaction. No schema installation is needed.
+
+#### Deployment
+
+Keep finite role-level transaction and idle-in-transaction limits in case the host stops after
+`BEGIN`. Avoid routines that override deadlines. Attach an error listener to the pool even when
+the adapter discards unhealthy clients. On Vercel, share the pool per warm instance, call
+[`attachDatabasePool`](https://vercel.com/docs/functions/functions-api-reference/vercel-functions-package)
+in application setup and keep each deadline and signal local to its request. Reserve response
+time inside the invocation budget.
 
 Statement timeout alone leaves deferred commit work uncovered. The margins allow time for an
 ordinary rejection and cleanup. They cannot guarantee a hard wall-clock cutoff. Network delays,
@@ -176,8 +230,8 @@ recover types erased before a call.
 
 ### When a transaction is needed
 
-An unannotated operation inherits the session's default isolation. When the server limits fit,
-it uses one statement exchange after checkout.
+An unannotated operation inherits the backend's default isolation. On a stable session with
+fitting limits it uses one statement exchange after checkout.
 PostgreSQL makes the commit decision. The adapter waits for completion before the runtime checks
 the value. Two independent requirements can change the execution plan.
 
@@ -219,7 +273,7 @@ In project analysis, an operation has a `descriptor.operation` plan and `exports
 `null`. A write classification includes
 conservative routing for volatile queries. It does not establish that a mutation happened.
 
-Use a dedicated `pg.Pool` with `getTransactionStatus()` support (tested with `pg` 8.23.1), the
+Use a dedicated `pg.Pool` with `getTransactionStatus()` support, the
 [session settings below](#existing-statements) and a known default isolation level, usually
 `READ COMMITTED`. Supply a primary with no ambient transaction. The pool must grant exclusive access through release. The adapter
 checks transaction status and completion tags. It cannot verify every session setting or the
