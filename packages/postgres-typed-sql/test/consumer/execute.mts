@@ -139,3 +139,15 @@ equal(await database.execute(renameWidget, { code: 'blue', newLabel: 'Blue' }), 
   value: { id: 8n },
 })
 equal(steps, ['default', 'execute', 'commit', 'release'])
+
+// The runtime declaration also works without DOM or Node ambient types.
+const expired = createDatabase(
+  {
+    async acquireFor(): Promise<never> {
+      throw new Error('unexpected checkout')
+    },
+  },
+  { deadlineAt: 0 }
+)
+const cancelled = await expired.execute(renameWidget, { code: 'blue', newLabel: 'Blue' })
+if (cancelled.kind !== 'notCommitted' || cancelled.error.phase !== 'acquire') throw new Error('Expected deadline')

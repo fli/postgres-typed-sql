@@ -3,10 +3,14 @@ import {
   operationFailure,
   runOperation,
   type DatabaseAdapter,
+  type DatabaseSource,
   type OperationPlan,
   type ReadResult,
+  type ScopedDatabaseAdapter,
   type WriteResult,
 } from './database-execution.js'
+import { interruption, snapshotScope, type DatabaseScope } from './database-scope.js'
+export type { DatabaseScope } from './database-scope.js'
 export type {
   CleanupError,
   DatabaseAdapter,
@@ -17,6 +21,7 @@ export type {
   OperationResponse,
   PostgresRejection,
   ReadResult,
+  ScopedDatabaseAdapter,
   TransactionIsolation,
   WriteResult,
 } from './database-execution.js'
@@ -394,16 +399,21 @@ const verifiedExecutors = new WeakSet<object>()
 export function createPostgresExecutor(execute: PostgresExecutor['execute']): PostgresExecutor
 export function createPostgresExecutor(
   execute: PostgresExecutor['execute'],
+  adapter: DatabaseAdapter & ScopedDatabaseAdapter
+): PostgresExecutor & DatabaseAdapter & ScopedDatabaseAdapter
+export function createPostgresExecutor(
+  execute: PostgresExecutor['execute'],
   adapter: DatabaseAdapter
 ): PostgresExecutor & DatabaseAdapter
 export function createPostgresExecutor(
   execute: PostgresExecutor['execute'],
-  adapter?: DatabaseAdapter
+  adapter?: DatabaseAdapter & Partial<ScopedDatabaseAdapter>
 ): PostgresExecutor {
   const executor = Object.freeze({
     valueModel: 'postgres-lossless-v1' as const,
     execute,
     ...(adapter ? { acquire: () => adapter.acquire() } : {}),
+    ...(adapter?.acquireFor ? { acquireFor: adapter.acquireFor.bind(adapter) } : {}),
   })
   verifiedExecutors.add(executor)
   return executor as PostgresExecutor
@@ -632,13 +642,15 @@ class TypedSqlOperation<
   }
 
   static async execute<Params extends TypedSqlParams, Row, Kind extends TypedSqlResultKind>(
-    adapter: DatabaseAdapter,
+    source: DatabaseSource,
     operation: TypedSqlOperation<Params, Row, TypedSqlAccessKind, Kind>,
     args: TypedSqlParameterArgs<Params>
   ): Promise<ReadResult<TypedSqlExecutionResult<Row, Kind>> | WriteResult<TypedSqlExecutionResult<Row, Kind>>> {
     if (!operation || typeof operation !== 'object' || !(#statement in operation))
       return unrecognizedOperation(operation)
     const statement = operation.#statement
+    const stopped = source.scope && interruption(source.scope)
+    if (stopped !== undefined) return operationFailure(statement.access, { phase: 'acquire', cause: stopped })
     if (args.length > 1)
       return operationFailure(statement.access, {
         phase: 'contract',
@@ -663,7 +675,7 @@ class TypedSqlOperation<
       return operationFailure(statement.access, { phase: 'encode', cause })
     }
     return runOperation(
-      adapter,
+      source,
       operation.operation,
       {
         text: statement.text,
@@ -693,8 +705,20 @@ export function createTypedSqlOperation<
 
 export type Database = ReturnType<typeof createDatabase>
 
-export function createDatabase(adapter: DatabaseAdapter) {
-  if (!adapter || typeof adapter.acquire !== 'function') {
+export function createDatabase(
+  ...args: [adapter: DatabaseAdapter] | [adapter: ScopedDatabaseAdapter, scope: DatabaseScope]
+) {
+  let source: DatabaseSource
+  if (args.length === 2) {
+    const [adapter, options] = args
+    if (typeof adapter?.acquireFor !== 'function')
+      throw new TypeError('A scoped database requires an adapter with acquireFor.')
+    const scope = snapshotScope(options)
+    source = { scope, acquire: (plan) => adapter.acquireFor(scope, plan) }
+  } else if (args.length === 1 && typeof args[0]?.acquire === 'function') {
+    const [adapter] = args
+    source = { acquire: () => adapter.acquire() }
+  } else {
     throw new TypeError('A database adapter that owns its connections is required.')
   }
   function execute<
@@ -715,7 +739,7 @@ export function createDatabase(adapter: DatabaseAdapter) {
     operation: TypedSqlOperation<Params, Row, TypedSqlAccessKind, Kind>,
     ...args: TypedSqlParameterArgs<Params>
   ) {
-    return TypedSqlOperation.execute(adapter, operation, args)
+    return TypedSqlOperation.execute(source, operation, args)
   }
   return Object.freeze({ execute })
 }

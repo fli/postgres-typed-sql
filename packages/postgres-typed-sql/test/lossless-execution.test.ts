@@ -107,6 +107,33 @@ test('uses query-local raw text parsing and releases a pool lease after exact de
   assert.deepEqual(calls[0]?.values, ['9223372036854775807'])
 })
 
+test('the pooled statement executor also discards a lost request or a non-idle session', async () => {
+  for (const status of ['T', 'E', 'lost']) {
+    const { client } = clientWith(() => {
+      if (status === 'lost') throw new Error('local query timeout')
+      return result([['8']], [field])
+    })
+    const releases: unknown[] = []
+    const executor = nodePostgres({
+      pool: {
+        async connect() {
+          return {
+            ...client,
+            getTransactionStatus: () => status,
+            release(discard?: boolean | Error) {
+              releases.push(discard)
+            },
+          }
+        },
+      },
+    })
+    const reply = executeTypedSql(executor, statement, { id: 8n })
+    if (status === 'lost') await assert.rejects(reply, errorAt('transport', 'mayHaveExecuted'))
+    else assert.deepEqual(await reply, { value: 8n })
+    assert.deepEqual(releases, [true])
+  }
+})
+
 test('rejects stale models and unsafe parameters before database I/O', async () => {
   const { client, calls } = clientWith(() => {
     throw new Error('unexpected query')

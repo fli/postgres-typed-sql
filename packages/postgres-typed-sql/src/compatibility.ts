@@ -4,6 +4,7 @@ import { digest } from './artifact-io.js'
 // contribute to SQL inference, generation or the PostgreSQL image.
 const clients = new Set([
   'cli.js',
+  'check-results.js',
   'build-project.js',
   'esbuild.js',
   'vite.js',

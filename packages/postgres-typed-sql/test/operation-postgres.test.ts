@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { Client, Pool } from 'pg'
 import ts from 'typescript'
@@ -32,11 +33,21 @@ test('generated operations own the decision and the lease on PostgreSQL', { skip
     create function ${schema}.save(k integer) returns jsonb language plpgsql as $$
     begin
       insert into ${schema}.attempt values (k, case when k in (5, 6) then k end);
+      if k = 41 then perform pg_sleep(2); end if;
       if k < 0 then return '{"accepted":"bad"}'; end if;
       if k = 0 then raise exception 'stale input' using errcode = '40001'; end if;
       return jsonb_build_object('accepted', k <> 1);
     end
     $$;
+    create function ${schema}.delay_decision() returns trigger language plpgsql as $$
+    begin
+      perform pg_sleep(3);
+      return new;
+    end
+    $$;
+    create constraint trigger delayed after insert on ${schema}.attempt
+      deferrable initially deferred for each row when (new.id = 42)
+      execute function ${schema}.delay_decision();
     create function ${schema}.wrapped_save(k integer) returns jsonb language sql stable
       as $$ select ${schema}.save(k) $$;`
   const sql = `select ${schema}.save(:id::int) as reply`
@@ -85,12 +96,139 @@ test('generated operations own the decision and the lease on PostgreSQL', { skip
     return (await observer.query(`select from ${schema}.attempt where id=$1`, [id])).rowCount === 1
   }
 
+  await t.test(
+    'the adapter reads session limits once and tightens them locally without weakening the operation',
+    async () => {
+      const queries: string[] = []
+      const bounded = new Pool({ connectionString, max: 1 })
+      const client = await bounded.connect()
+      const transport = {
+        getTransactionStatus: () => client.getTransactionStatus(),
+        async query(config: NodePostgresTypedSqlQueryConfig) {
+          queries.push(config.text)
+          return client.query(config)
+        },
+        release(discard?: boolean | Error) {
+          assert.equal(discard, false)
+        },
+      }
+      try {
+        await client.query("set transaction_timeout='15s'; set statement_timeout='8s'; set lock_timeout='1s'")
+        const adapter = nodePostgres({
+          pool: {
+            async connect() {
+              return transport
+            },
+          },
+        })
+        const scoped = (ms: number) => createDatabase(adapter, { deadlineAt: performance.now() + ms })
+        assert.equal((await scoped(30_000).execute(save, { id: 31 })).kind, 'completed')
+        assert.match(queries[0] ?? '', /pg_catalog.pg_settings/u)
+        assert.equal(queries.length, 2)
+        queries.length = 0
+        assert.equal((await scoped(30_000).execute(save, { id: 32 })).kind, 'completed')
+        assert.equal(queries.length, 1)
+        queries.length = 0
+        assert.equal((await scoped(5_000).execute(save, { id: 33 })).kind, 'completed')
+        assert.equal(queries.length, 3)
+        assert.match(
+          queries[0] ?? '',
+          /^BEGIN; SET LOCAL transaction_timeout = 0; SET LOCAL transaction_timeout = \d+; .*lock_timeout = 1000$/u
+        )
+        assert.equal(queries[2], 'COMMIT')
+        assert.equal(await persisted(33), true)
+        assert.deepEqual((await client.query('show transaction_timeout')).rows, [{ transaction_timeout: '15s' }])
+        queries.length = 0
+        const bad = await scoped(5_000).execute(checked, { id: -3 })
+        assert.equal(bad.kind, 'notCommitted')
+        assert.equal(bad.error.phase, 'decode')
+        assert.equal(await persisted(-3), false)
+        assert.equal(queries.length, 3)
+        assert.equal(queries[2], 'ROLLBACK')
+        queries.length = 0
+        assert.deepEqual(await scoped(5_000).execute(snapshot), {
+          kind: 'completed',
+          value: { level: 'repeatable read', read_only: 'on' },
+        })
+        assert.match(queries[0] ?? '', /^BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL/u)
+      } finally {
+        client.release(true)
+        await bounded.end()
+      }
+    }
+  )
+
   await t.test('a STABLE wrapper can call a writer and must preserve write outcomes', async () => {
     const wrapped = (await load('wrapped')) as TypedSqlOperation<{ id: number }, unknown, 'write', 'one'>
     assert.equal(wrapped.access, 'write')
     assert.equal((await db.execute(wrapped, { id: 30 })).kind, 'completed')
     assert.equal(await persisted(30), true)
     assert.equal((await db.execute(wrapped, { id: 30 })).kind, 'notCommitted')
+  })
+
+  await t.test('an ordinary server timeout rejects the write, a lost deferred decision stays unknown', async () => {
+    const limited = new Pool({ connectionString, max: 1 })
+    try {
+      await limited.query("set transaction_timeout='20s'; set statement_timeout='150ms'")
+      const adapter = nodePostgres({ pool: limited })
+      const attempt = (id: number) =>
+        createDatabase(adapter, { deadlineAt: performance.now() + 1200 }).execute(save, { id })
+      const ordinary = await attempt(41)
+      assert.equal(ordinary.kind, 'notCommitted')
+      assert.equal(ordinary.error.sqlState, '57014')
+      assert.equal(await persisted(41), false)
+      assert.equal(limited.idleCount, 1)
+      const deferred = await attempt(42)
+      assert.equal(deferred.kind, 'commitUnknown')
+      assert.equal(deferred.error.phase, 'commit')
+      assert.equal(limited.idleCount, 0)
+      // A fresh writer to the same unique key waits for any surviving transaction.
+      // Visibility alone could race a later commit after the client has stopped waiting.
+      await observer.query('begin')
+      try {
+        const probe = await observer.query(`insert into ${schema}.attempt values (42, null) on conflict do nothing`)
+        assert.equal(probe.rowCount, 1)
+      } finally {
+        await observer.query('rollback')
+      }
+    } finally {
+      await limited.end()
+    }
+  })
+
+  await t.test('an aborted lock wait retires the active backend before the next checkout', async () => {
+    const dedicated = new Pool({ connectionString, max: 1 })
+    const pid = async () => (await dedicated.query('select pg_backend_pid() as pid')).rows[0].pid as number
+    const controller = new AbortController()
+    await observer.query('begin')
+    try {
+      await observer.query(`insert into ${schema}.attempt values (43, null)`)
+      const blocked = await pid()
+      const database = createDatabase(nodePostgres({ pool: dedicated }), {
+        deadlineAt: performance.now() + 10_000,
+        signal: controller.signal,
+      })
+      const attempt = database.execute(checked, { id: 43 })
+      for (let i = 0; ; i++) {
+        const waiting = await observer.query('select pg_backend_pid() = any(pg_blocking_pids($1)) as waiting', [
+          blocked,
+        ])
+        if (waiting.rows[0].waiting) break
+        assert.ok(i < 200, 'The operation should block on the uncommitted key.')
+        await delay(10)
+      }
+      controller.abort()
+      const result = await attempt
+      assert.equal(result.kind, 'notCommitted')
+      assert.equal(result.error.phase, 'execute')
+      assert.equal(dedicated.idleCount, 0)
+      assert.notEqual(await pid(), blocked)
+    } finally {
+      controller.abort()
+      await observer.query('rollback')
+      await dedicated.end()
+    }
+    assert.equal(await persisted(43), false)
   })
 
   await t.test('a rejection can be a decoded, committed business outcome', async () => {

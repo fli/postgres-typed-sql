@@ -8,7 +8,6 @@ import {
 } from '../src/adapters/node-postgres.js'
 import {
   createDatabase,
-  createTypedSqlOperation,
   type DatabaseAdapter,
   type DatabaseConnection,
   type OperationResponse,
@@ -18,52 +17,17 @@ import {
   type WriteResult,
 } from '../src/runtime.js'
 
-const type = {
-  pgType: 'integer',
-  pgTypeName: 'int4',
-  pgTypeSchema: 'pg_catalog',
-  pgTypeKind: 'base',
-  pgTypeOid: 0,
-} as const
-const field = { ...type, name: 'id', propertyName: 'id', type, nullable: false } as const
-const definition = {
-  valueModel: 'postgres-lossless-v1',
-  name: 'saveItem',
-  text: 'insert into item values ($1) returning id',
-  access: 'write',
-  command: 'insert',
-  resultKind: 'one',
-  parameters: [field],
-  parameterNames: ['id'],
-  columns: [{ ...field, expressionSource: { kind: 'expression', tag: 'Var' } }],
-  rowBounds: { min: 1, max: 1, proof: 'single row' },
-} as const
-
-interface Row {
-  readonly id: number
-}
-const insert = createTypedSqlOperation<Row, Row, 'write', 'one', false>({
-  ...definition,
-  operation: { isolation: 'default', validateBeforeCommit: false },
-})
-const checked = createTypedSqlOperation<Row, Row, 'write', 'one', true>({
-  ...definition,
-  operation: { isolation: 'read committed', validateBeforeCommit: true },
-})
-const isolated = createTypedSqlOperation<Row, Row, 'write', 'one', false>({
-  ...definition,
-  operation: { isolation: 'serializable', validateBeforeCommit: false },
-})
-const read = createTypedSqlOperation<Record<string, never>, Row, 'read', 'one', false>({
-  ...definition,
-  access: 'read',
-  command: 'select',
-  text: 'select 3 as id',
-  name: 'getItem',
-  parameters: [],
-  parameterNames: [],
-  operation: { isolation: 'default', validateBeforeCommit: false },
-})
+import {
+  insert,
+  checked,
+  isolated,
+  read,
+  input,
+  success,
+  invalid,
+  rejection,
+  type Row,
+} from './operation-test-support.js'
 
 function typeContracts(
   adapter: DatabaseAdapter,
@@ -117,11 +81,6 @@ function typeContracts(
   return { get, save, valid, unsafe }
 }
 void typeContracts
-
-const input = { id: 3 }
-const success = { kind: 'executed', result: { rows: [['3']], rowCount: 1 } } as const
-const invalid = { kind: 'executed', result: { rows: [['bad']], rowCount: 1 } } as const
-const rejection = { kind: 'rejected', cause: new Error('conflict'), sqlState: '40001' } as const
 
 function fixture(
   options: {

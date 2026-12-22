@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 
 import { verifyMapperLanguageServer, verifyMapperWatch } from './content-mapper-typescript-check.mjs'
+import { verifyResultChecks } from './check-results-pack-check.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const { devDependencies } = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'))
@@ -91,6 +92,7 @@ findWidget.query({code: 'x'})
 `
 )
 const config = JSON.parse(await readFile(resolve(consumer, 'tsconfig.json'), 'utf8'))
+await verifyResultChecks(consumer, config)
 const projectFile = resolve(consumer, 'postgres-typed-sql.config.mjs')
 const originalConfig = await readFile(projectFile, 'utf8')
 await writeFile(projectFile, originalConfig.replace('export default {', 'export default {cache:{deterministic:true},'))

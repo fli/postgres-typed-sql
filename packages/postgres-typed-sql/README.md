@@ -3,7 +3,7 @@
 Generate TypeScript queries using embedded PostgreSQL analysis, then execute them through a lossless, driver-independent runtime.
 
 ```sh
-npm install --save-exact postgres-typed-sql@0.1.0-beta.40
+npm install --save-exact postgres-typed-sql@0.1.0-beta.41
 ```
 
 Create `postgres-typed-sql.config.mjs`:
@@ -22,9 +22,10 @@ npx postgres-typed-sql generate
 
 ## Checked operations
 
-Beta.40 adds opt-in checked operations. When upgrading from beta.39, regenerate prepared artifacts
-and update analysis consumers for project analysis version 4 and generation analysis version 3.
-Projects using `postgres-typed-sql-migrate` should upgrade it to beta.8 at the same time.
+Beta.41 adds request deadlines, cancellation and an optional [CI check for discarded results](#check-result-handling).
+The operation call and its result types remain compatible with beta.40. Rebuild prepared artifacts.
+Projects using `postgres-typed-sql-migrate` should upgrade it to beta.9 at the same time.
+If upgrading from beta.39, update analysis consumers for project analysis version 4 and generation analysis version 3.
 
 Choose the files that are safe to run on their own. Add an `operations` list to the project configuration.
 Each path names a directory or a single `.typed.sql` file within `include`. Existing projects opt in
@@ -48,18 +49,22 @@ where id = :account_id and revision = :expected_revision
 returning id, display_name
 ```
 
-Create a database once in your infrastructure module. Give application code the database and the
-named operation imports. Only the database owns the lease during an invocation. Keep raw driver
-imports, legacy helpers and generated-code factories outside the product module's exports.
+Share an adapter in infrastructure. Bind a database once at the start of each request or job.
+Pass that database and the named operations to application code. Keep driver imports, legacy
+helpers and generated-code factories in infrastructure.
 
 ```ts
 import { createDatabase, nodePostgres } from 'postgres-typed-sql/adapters/node-postgres'
 import { renameAccount } from './operations/rename-account.typed-sql.js'
 
-const db = createDatabase(nodePostgres({ pool }))
+// One dedicated pg.Pool on PostgreSQL 17+.
+const adapter = nodePostgres({ pool })
+
+// At request entry, in the local performance.now() clock.
+const db = createDatabase(adapter, { deadlineAt: performance.now() + 2500, signal: request.signal })
 const result = await db.execute(renameAccount, { accountId, expectedRevision, displayName })
 
-if (result.cleanupErrors) reportCleanup(result.cleanupErrors)
+if (result.cleanupErrors) reportCleanupSafely(result.cleanupErrors)
 
 switch (result.kind) {
   case 'completed':
@@ -77,9 +82,13 @@ Supply the operation's named inputs in one object. A missing input, extra enumer
 additional options argument fails before the adapter acquires a lease. Parameterless operations
 can be called as `db.execute(operation)`.
 
-The handlers above belong to the application. For operations that need reconciliation, write a receipt
-under a unique request ID in the same statement or function, and pass that ID as a parameter.
+The handlers above belong to the application. Keep reporting failures separate from the decision.
+For operations that need reconciliation, pass a stable command ID as a parameter and store a receipt
+under a unique key in the same statement or function. Bind the ID to the principal and payload.
 The runner never retries. A stale business precondition can share a SQLSTATE with a transient failure.
+An empty lookup can race a late commit. Reconcile or re-enter a proven same-key protocol before
+replaying. Commit required delivery intents with the changes. External charges and messages also
+need provider deduplication or an explicit reconciliation step.
 
 | Result                   | What the caller knows about this attempt                                                                                                                           |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -92,13 +101,83 @@ The runner never retries. A stale business precondition can share a SQLSTATE wit
 Invalid adapter configuration or stale generated metadata can throw during setup. Once configured,
 `db.execute` reports failures through the result. Failures carry `error.phase`, `error.cause` and
 `error.sqlState` for identified server rejections. Cleanup failures stay in `cleanupErrors` alongside the original result. A failed release
-can accompany a completed write. Keep raw error diagnostics private. TypeScript can narrow each
-case, but it allows callers to ignore a returned promise or value. Enforce result handling in the
-application's lint rules and review.
+can accompany a completed write. Keep raw error diagnostics private.
+
+### Deadlines and cancellation
+
+`createDatabase(adapter, { deadlineAt, signal })` captures a finite absolute deadline in milliseconds
+and an optional `AbortSignal`. Binding takes no connection. Each execution shares the remaining
+budget, including pool wait, with the other work in that request. Pass the same `Database` to
+helpers. Reserve time to respond and translate budgets to the receiving clock at process boundaries.
+Use a fresh scope for a durable background job. The one-argument `createDatabase(adapter)`
+continues to work without a runner deadline or cancellation.
+
+The runner checks before encoding, checkout, beginning work and committing. It stops waiting on
+abort or expiry and returns an unused late checkout once. Interruption before a commit is possible
+gives a write `notCommitted`. Interruption during an implicit write or after dispatching `COMMIT`
+gives `commitUnknown`. A terminal reply already observed survives subsequent timeout and cleanup
+errors. A deadline normally has a `TimeoutError` cause. Cancellation carries the signal's reason.
+
+The scoped `nodePostgres({ pool })` path needs PostgreSQL 17 or newer and a dedicated session
+pool. The adapter reads `transaction_timeout`, `statement_timeout` and `lock_timeout` from
+`pg_catalog.pg_settings` on first use of each physical client. Keep that client pinned to the
+same backend with stable settings. Avoid transaction-pooling proxies, out-of-band session changes
+and routines that override these limits. Recycle clients after changing the profile. Missing or
+invalid settings fail before the operation runs.
+
+- A positive transaction limit within 90% of the remaining budget permits the usual execution plan.
+  For a default operation on a warm connection that takes one statement exchange.
+- A disabled or longer limit needs an explicit transaction. One setup exchange sends `BEGIN` and
+  transaction-local limits. The adapter verifies each command tag and the transaction status before
+  sending the operation. It disables and rearms the running transaction timer because just changing
+  one positive limit to another can leave the old timer active. It caps the transaction at 90% of
+  remaining time, the statement at 80% of that and lock waits at 80% of the statement limit,
+  preserving tighter positive settings and rounding to whole milliseconds. The work and decision
+  take one exchange each. An existing isolation or validation requirement shares this transaction.
+
+Statement timeout alone leaves deferred commit work uncovered. The margins allow time for an
+ordinary rejection and cleanup. They cannot guarantee a hard wall-clock cutoff. Network delays,
+event-loop stalls and non-interruptible commit work can outlast the caller. A disconnect cannot
+undo an already sent write. Also configure the pool's connection timeout to bound its queue.
+
+### Check result handling
+
+TypeScript permits ignoring promises and awaited values. Add the optional semantic check in CI
+alongside unused-variable, floating-promise and exhaustive-switch checks.
+
+```sh
+npm install --save-dev --save-exact tsrs@7.1.0
+npx postgres-typed-sql check-results --project tsconfig.json
+```
+
+The checker follows a type-only result marker through aliases, casts and typed forwarding helpers.
+It reports discarded expressions, including bare `await`, `void` and omitted tuple results from
+`Promise.all`. It leaves ordinary local handling to the application. For direct SQL imports, add
+`--runExternalCode` only in a trusted project to enable [content mapping](#typescript-content-mapper).
+The checker uses the selected TypeScript program. Fix type errors before relying on its results.
+The runtime and ordinary generation do not require tsrs.
+
+For a stricter convention in feature modules, nominate one or more reviewed handlers.
+
+```sh
+npx postgres-typed-sql check-results --project tsconfig.json \
+  --include src/features --handler 'src/database/results.ts#decide'
+```
+
+With `--handler`, return a typed result directly, pass it as the first argument to a named handler
+or use `.then(decide)`. For example, `return decide(await db.execute(renameAccount, input))`
+works with an imported alias of the selected export. A different function with the same name,
+logging alone, a local assignment and a callback that ignores the result all fail this rule.
+Repeat `--include` for more files or directories and `--handler` for more exports. Paths are relative
+to `--root`, which defaults to the working directory. Omit `--include` to scan the project's source files.
+Keep the handler outside the restricted files. Review its switch over the possible outcomes.
+This local check cannot establish the correctness of a handler, trace arbitrary data flow or
+recover types erased before a call.
 
 ### When a transaction is needed
 
-An unannotated operation uses one statement exchange on an acquired connection and inherits its default isolation.
+An unannotated operation inherits the session's default isolation. When the server limits fit,
+it uses one statement exchange after checkout.
 PostgreSQL makes the commit decision. The adapter waits for completion before the runtime checks
 the value. Two independent requirements can change the execution plan.
 
@@ -149,14 +228,21 @@ and session changes. Keep session state local to the transaction. The write outc
 transactional data in this database. Sequences, external effects and replication durability have
 their own semantics.
 
-Other runtimes can import `createDatabase` and the `DatabaseAdapter` type from
-`postgres-typed-sql/runtime`. A lease executes one statement using positional raw text and validates
+Other runtimes can import `createDatabase`, `DatabaseScope` and `ScopedDatabaseAdapter` from
+`postgres-typed-sql/runtime`. A scoped adapter supplies `acquireFor(scope, plan)` and must provide
+an exclusive lease with a server-enforced bound that fits the remaining budget. Return a lease with
+`requiresSetup: true` when `transaction.begin` must install it. Refuse unsupported plans before work.
+An adapter with only `DatabaseAdapter.acquire()` is rejected at scoped construction.
+
+A lease executes one statement using positional raw text and validates
 field names, order and format. Return `executed` or `invalidResult` only after confirmed completion,
 including implicit commit. Return `rejected` only on a definitive rejection. Throw if the outcome
 is uncertain. A stateless adapter can omit `transaction`. A transactional adapter also supplies
 `begin`, `commit` and `rollback` on that same lease and checks the final command tag. Honor
-`release(true)` by preventing reuse. A caller-owned client and a bare `PostgresExecutor` lack these
-guarantees. Use the same runtime instance for generated operations and the database.
+`release(true)` by preventing reuse immediately, even with an outstanding request or asynchronous
+shutdown. On `release(false)`, verify idle health before reuse. Observe late cleanup errors in the
+adapter when the caller has already left. A caller-owned client and a bare `PostgresExecutor` lack
+these guarantees. Use the same runtime instance for generated operations and the database.
 
 ## Existing statements
 

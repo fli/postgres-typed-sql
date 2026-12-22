@@ -1,9 +1,20 @@
 import { isolationLevels } from '../database-execution.js'
+import { interruption, watchScope } from '../database-scope.js'
+import {
+  localTimeouts,
+  needsSetup,
+  profileQuery,
+  readTimeouts,
+  setupConfirmed,
+  type Timeouts,
+} from './node-postgres-timeouts.js'
 import {
   createPostgresExecutor,
   PgExecutionError,
   type DatabaseAdapter,
   type DatabaseConnection,
+  type DatabaseScope,
+  type ScopedDatabaseAdapter,
   type PostgresRejection,
   type PostgresExecutionRequest,
   type PostgresExecutionResponse,
@@ -137,7 +148,25 @@ function serverRejection(cause: unknown): PostgresRejection {
   throw cause
 }
 
-async function acquire(pool: NodePostgresTypedSqlPool): Promise<DatabaseConnection> {
+async function sessionTimeouts(client: PooledClient, scope: DatabaseScope) {
+  // Bound this first-use query even if the caller stops waiting for checkout.
+  const watch = watchScope(scope)
+  try {
+    const stopped = watch.interruption()
+    if (stopped !== undefined) throw stopped
+    const result = await watch.wait(client.query(queryConfig(profileQuery, [])))
+    if (result.command !== 'SELECT') throw new Error('PostgreSQL did not confirm the timeout settings.')
+    return readTimeouts(rawRows(result))
+  } finally {
+    watch.close()
+  }
+}
+
+async function acquire(
+  pool: NodePostgresTypedSqlPool,
+  profiles: WeakMap<PooledClient, Timeouts>,
+  scope?: DatabaseScope
+): Promise<DatabaseConnection & { readonly requiresSetup: boolean }> {
   const client = await pool.connect()
   if (activeClients.has(client)) throw new Error('The node-postgres client is already in use by this adapter.')
   activeClients.add(client)
@@ -166,20 +195,45 @@ async function acquire(pool: NodePostgresTypedSqlPool): Promise<DatabaseConnecti
     }
     client.release(discard)
   }
+  function failAcquisition(cause: unknown, discard: boolean): never {
+    try {
+      release(discard)
+    } catch (cleanup) {
+      throw new AggregateError([cause, cleanup], 'Failed to release a PostgreSQL client during acquisition.', { cause })
+    }
+    throw cause
+  }
   try {
     client.on?.('error', onError)
     requireStatus('I')
   } catch (cause) {
-    try {
-      release(true)
-    } catch (cleanup) {
-      throw new AggregateError([cause, cleanup], 'Failed to acquire and discard a PostgreSQL client.', { cause })
+    failAcquisition(cause, true)
+  }
+
+  let profile: Timeouts | undefined
+  if (scope) {
+    const stopped = interruption(scope)
+    if (stopped !== undefined) failAcquisition(stopped, false)
+    profile = profiles.get(client)
+    if (!profile) {
+      // A dedicated pool pins a physical PostgreSQL session per client.
+      try {
+        profile = await sessionTimeouts(client, scope)
+        requireStatus('I')
+        profiles.set(client, profile)
+      } catch (cause) {
+        failAcquisition(cause, true)
+      }
     }
-    throw cause
+  } else {
+    profiles.delete(client)
   }
 
   let expected: 'I' | 'T' = 'I'
   return {
+    get requiresSetup() {
+      return Boolean(scope && profile && needsSetup(scope, profile))
+    },
     async execute(request) {
       let result: NodePostgresTypedSqlQueryResult
       try {
@@ -202,8 +256,10 @@ async function acquire(pool: NodePostgresTypedSqlPool): Promise<DatabaseConnecti
       async begin(isolation, access) {
         const level = isolation === 'default' ? '' : ` ISOLATION LEVEL ${isolationLevels[isolation]}`
         const mode = access === 'read' ? ' READ ONLY' : ''
-        const result = await client.query(queryConfig(`BEGIN${level}${mode}`, []))
-        if (result.command !== 'BEGIN') throw new Error('PostgreSQL did not confirm BEGIN.')
+        const settings = scope && profile && needsSetup(scope, profile) ? localTimeouts(scope, profile) : ''
+        const result = await client.query(queryConfig(`BEGIN${level}${mode}${settings}`, []))
+        if (settings ? !setupConfirmed(result) : result.command !== 'BEGIN')
+          throw new Error('PostgreSQL did not confirm transaction setup.')
         requireStatus('T')
         expected = 'T'
       },
@@ -242,12 +298,13 @@ interface CheckedPool {
 export function nodePostgres(connection: {
   readonly pool: CheckedPool
   readonly client?: never
-}): PostgresExecutor & DatabaseAdapter
+}): PostgresExecutor & DatabaseAdapter & ScopedDatabaseAdapter
 /** The caller owns transactions, deadlines, connection lifetime, and exclusive access to a supplied client. */
 export function nodePostgres(connection: Connection): PostgresExecutor
 export function nodePostgres(connection: Connection): PostgresExecutor {
   if (connection.client && connection.pool) throw new TypeError('Supply either a client or a pool.')
   if (connection.client) return createPostgresExecutor((request) => executeOnClient(connection.client, request))
+  const profiles = new WeakMap<PooledClient, Timeouts>()
   return createPostgresExecutor(
     async (request) => {
       let client: PooledClient
@@ -256,12 +313,19 @@ export function nodePostgres(connection: Connection): PostgresExecutor {
       } catch (error) {
         throw new PgExecutionError('Could not acquire a PostgreSQL pool client.', 'transport', 'notExecuted', error)
       }
+      let discard = true
       try {
-        return await executeOnClient(client, request)
+        profiles.delete(client)
+        const value = await executeOnClient(client, request)
+        discard = Boolean(client.getTransactionStatus && client.getTransactionStatus() !== 'I')
+        return value
       } finally {
-        client.release()
+        client.release(discard)
       }
     },
-    { acquire: () => acquire(connection.pool) }
+    {
+      acquire: () => acquire(connection.pool, profiles),
+      acquireFor: (scope) => acquire(connection.pool, profiles, scope),
+    }
   )
 }

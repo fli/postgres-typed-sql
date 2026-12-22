@@ -16,20 +16,25 @@ For a new project, start with [local development](#try-it-locally). For an exist
 Install the matching pair in your project with pnpm or npm. Keep the compiler in dependencies if your application imports its runtime. Check in the lockfile so other contributors and CI use the same versions.
 
 ```sh
-pnpm add --save-exact postgres-typed-sql@0.1.0-beta.40
-pnpm add --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.8
+pnpm add --save-exact postgres-typed-sql@0.1.0-beta.41
+pnpm add --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.9
 pnpm exec pts-migrate --help
 ```
 
 With npm, run
 
 ```sh
-npm install --save-exact postgres-typed-sql@0.1.0-beta.40
-npm install --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.8
+npm install --save-exact postgres-typed-sql@0.1.0-beta.41
+npm install --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.9
 npx pts-migrate --help
 ```
 
 The migration tool requires the exact compiler version above. A package manager's release age policy can select an older compiler and only warn about the mismatch. Keep both pins and review the lockfile and any workspace policy changes. The CLI checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. Applications using only the public compiler have no dependency on this package.
+
+### Moving from beta.8 to beta.9
+
+Beta.9 pairs with compiler beta.41 for scoped execution and result checks. Migration behavior is unchanged.
+Complete in-progress deployments with the pinned runner and qualify new releases with the updated pair.
 
 ### Moving from beta.7 to beta.8
 

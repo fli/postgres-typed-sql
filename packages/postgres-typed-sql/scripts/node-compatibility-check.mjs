@@ -4,6 +4,7 @@ import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import * as nodeModule from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { performance } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 
 const archive = resolve(process.argv[2] ?? '')
@@ -51,7 +52,7 @@ try {
     await writeFile(operationPath, (await transform(compiled, { loader: 'ts', format: 'esm' })).code)
     const operation = await import(pathToFileURL(operationPath).href)
     assert.deepEqual(Object.keys(operation), ['checked'])
-    const db = createDatabase({
+    const adapter = {
       async acquire() {
         return {
           async execute(request) {
@@ -60,8 +61,19 @@ try {
           release() {},
         }
       },
-    })
-    assert.deepEqual(await db.execute(operation.checked), { kind: 'completed', value: { value: 7 } })
+    }
+    const expected = { kind: 'completed', value: { value: 7 } }
+    assert.deepEqual(await createDatabase(adapter).execute(operation.checked), expected)
+    const controller = new globalThis.AbortController()
+    const db = createDatabase(
+      { acquireFor: adapter.acquire },
+      { deadlineAt: performance.now() + 5000, signal: controller.signal }
+    )
+    assert.deepEqual(await db.execute(operation.checked), expected)
+    controller.abort()
+    const cancelled = await db.execute(operation.checked)
+    assert.equal(cancelled.kind, 'failed')
+    assert.equal(cancelled.error.cause, controller.signal.reason)
     if (typeof nodeModule.registerHooks === 'function') {
       assert.deepEqual(await project.sources(), [checked, query])
       const snapshot = await project.analyzeProject()

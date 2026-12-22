@@ -1,6 +1,6 @@
 {
   "name": "postgres-typed-sql",
-  "version": "0.1.0-beta.40",
+  "version": "0.1.0-beta.41",
   "description": "PostgreSQL-native typed SQL generation for TypeScript",
   "type": "module",
   "license": "MIT",
@@ -106,7 +106,7 @@
     "@types/pg": "8.23.1",
     "esbuild": "0.25.12",
     "pg": "8.23.1",
-    "tsrs": "7.1.0-rc.4",
+    "tsrs": "7.1.0",
     "typescript": "5.8.3",
     "@postgres-typed-sql/engine-build": "workspace:*"
   },
@@ -127,13 +127,17 @@
   },
   "peerDependencies": {
     "esbuild": ">=0.25.0",
-    "pg": ">=8.16.0 <9"
+    "pg": ">=8.16.0 <9",
+    "tsrs": ">=7.1.0 <8"
   },
   "peerDependenciesMeta": {
     "esbuild": {
       "optional": true
     },
     "pg": {
+      "optional": true
+    },
+    "tsrs": {
       "optional": true
     }
   }

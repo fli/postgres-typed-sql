@@ -1,3 +1,4 @@
+import { watchScope, type DatabaseScope } from './database-scope.js'
 import type {
   PostgresExecutionRequest,
   PostgresExecutionResponse,
@@ -34,7 +35,12 @@ export interface CleanupError {
   readonly cause: unknown
 }
 
-type Cleanup = { readonly cleanupErrors?: readonly CleanupError[] }
+declare const checkedResult: unique symbol
+type Cleanup = {
+  /** Type-only identity for check-results. */
+  readonly [checkedResult]?: never
+  readonly cleanupErrors?: readonly CleanupError[]
+}
 type Completed<T> = { readonly kind: 'completed'; readonly value: T }
 type Phase = DatabaseError['phase']
 type Failure<Kind extends string, At extends Phase = Phase> = {
@@ -76,13 +82,25 @@ export interface DatabaseConnection {
     commit(): Promise<{ readonly kind: 'committed' } | PostgresRejection>
     rollback(): Promise<void>
   }
-  /** Discard must prevent future reuse even if a request is still outstanding. */
+  /** Immediately prevent reuse on discard, even if shutdown is asynchronous. */
   release(discard: boolean): void | Promise<void>
 }
 
 /** Supply a clean primary session with the application’s default isolation. */
 export interface DatabaseAdapter {
   acquire(): Promise<DatabaseConnection>
+}
+
+type ScopedConnection = DatabaseConnection & { readonly requiresSetup?: boolean }
+
+/** Enforce a server deadline. Set requiresSetup if begin() must install tighter limits. */
+export interface ScopedDatabaseAdapter {
+  acquireFor(scope: DatabaseScope, plan: OperationPlan): Promise<ScopedConnection>
+}
+
+export interface DatabaseSource {
+  readonly scope?: DatabaseScope
+  acquire(plan: OperationPlan): Promise<ScopedConnection>
 }
 
 export function requiresTransaction(plan: OperationPlan): boolean {
@@ -115,21 +133,61 @@ function decodeResult<T>(
   }
 }
 
+type Watch = ReturnType<typeof watchScope> | undefined
+
+function finish<T>(watch: Watch, result: Result<T>): Result<T> {
+  try {
+    watch?.close()
+    return result
+  } catch (cause) {
+    return { ...result, cleanupErrors: [...(result.cleanupErrors ?? []), { phase: 'release', cause }] }
+  }
+}
+
 export async function runOperation<T>(
-  adapter: DatabaseAdapter,
+  source: DatabaseSource,
   plan: OperationPlan,
   request: OperationRequest,
   decode: (result: PostgresExecutionResponse) => T
 ): Promise<Result<T>> {
-  const { access } = request
-  let connection: DatabaseConnection
+  const { scope } = source
+  let watch: Watch
+  let checkout: Promise<ScopedConnection> | undefined
+  let connection: ScopedConnection
   try {
-    connection = await adapter.acquire()
-    if (!connection || typeof connection.release !== 'function') {
-      return operationFailure(access, { phase: 'contract', cause: new TypeError('A database lease requires release.') })
-    }
+    watch = scope && watchScope(scope)
+    const stopped = watch?.interruption()
+    if (stopped !== undefined) throw stopped
+    checkout = Promise.resolve(source.acquire(plan))
+    connection = await (watch ? watch.wait(checkout) : checkout)
   } catch (cause) {
-    return operationFailure(access, { phase: 'acquire', cause })
+    // A pool may still grant an unused lease after the caller has left.
+    // Nothing can dispatch work on it. Observe late cleanup failures too.
+    if (watch && checkout) void checkout.then((late) => late.release(false)).catch(() => {})
+    return finish(watch, operationFailure(request.access, { phase: 'acquire', cause }))
+  }
+  if (!connection || typeof connection.release !== 'function') {
+    return finish(
+      watch,
+      operationFailure(request.access, {
+        phase: 'contract',
+        cause: new TypeError('A database lease requires release.'),
+      })
+    )
+  }
+  return finish(watch, await runOnLease(connection, plan, request, decode, watch))
+}
+
+async function runOnLease<T>(
+  connection: ScopedConnection,
+  plan: OperationPlan,
+  request: OperationRequest,
+  decode: (result: PostgresExecutionResponse) => T,
+  watch: Watch
+): Promise<Result<T>> {
+  const { access } = request
+  function wait<U>(pending: Promise<U>) {
+    return watch ? watch.wait(pending) : pending
   }
 
   // A lease is unsafe until a terminal reply or successful rollback establishes otherwise.
@@ -137,7 +195,9 @@ export async function runOperation<T>(
   const cleanupErrors: CleanupError[] = []
   async function rollback(transaction: NonNullable<DatabaseConnection['transaction']>) {
     try {
-      await transaction.rollback()
+      const stopped = watch?.interruption()
+      if (stopped !== undefined) throw stopped
+      await wait(transaction.rollback())
       discard = false
     } catch (cause) {
       cleanupErrors.push({ phase: 'rollback', cause })
@@ -151,7 +211,7 @@ export async function runOperation<T>(
         cause: new TypeError('A database lease requires execute.'),
       })
     }
-    const managed = requiresTransaction(plan)
+    const managed = requiresTransaction(plan) || (watch && connection.requiresSetup === true)
     const transaction = managed ? connection.transaction : undefined
     if (
       managed &&
@@ -167,16 +227,26 @@ export async function runOperation<T>(
       })
     }
     if (transaction) {
+      const stopped = watch?.interruption()
+      if (stopped !== undefined) {
+        discard = false
+        return operationFailure(access, { phase: 'begin', cause: stopped })
+      }
       try {
-        await transaction.begin(plan.isolation, access)
+        await wait(transaction.begin(plan.isolation, access))
       } catch (cause) {
         return operationFailure(access, { phase: 'begin', cause })
       }
     }
 
     let response: OperationResponse
+    const stopped = watch?.interruption()
+    if (stopped !== undefined) {
+      discard = Boolean(transaction)
+      return operationFailure(access, { phase: 'execute', cause: stopped })
+    }
     try {
-      response = await connection.execute(request)
+      response = await wait(connection.execute(request))
       if (response.kind === 'rejected') {
         if (transaction) await rollback(transaction)
         return operationFailure(access, rejection('execute', response))
@@ -201,8 +271,10 @@ export async function runOperation<T>(
         }
         checked = decoded
       }
+      const stopped = watch?.interruption()
+      if (stopped !== undefined) return operationFailure(access, { phase: 'commit', cause: stopped })
       try {
-        const decision = await transaction.commit()
+        const decision = await wait(transaction.commit())
         if (decision.kind === 'rejected') return operationFailure(access, rejection('commit', decision))
         if (decision.kind !== 'committed') throw new Error('The adapter did not confirm commit.')
       } catch (cause) {
@@ -221,10 +293,13 @@ export async function runOperation<T>(
   try {
     result = await execute()
   } catch (cause) {
-    result = failure(access, { kind: 'commitUnknown', error: { phase: 'contract', cause } })
+    // Both possible commit points classify uncertain dispatches in their own
+    // try blocks. A failing capability check has not authorized a write.
+    result = operationFailure(access, { phase: 'contract', cause })
   } finally {
     try {
-      await connection.release(discard)
+      const cleanup = connection.release(discard)
+      if (cleanup) await wait(cleanup)
     } catch (cause) {
       cleanupErrors.push({ phase: 'release', cause })
     }

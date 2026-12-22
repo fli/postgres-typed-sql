@@ -18,6 +18,7 @@ const usage = `Postgres Typed SQL
 Usage:
   postgres-typed-sql generate [--check] [options]
   postgres-typed-sql operations [--check <snapshot>] [--config <file>] [--root <directory>]
+  postgres-typed-sql check-results [--project <tsconfig>] [--include <path>] [--handler <file#export>] [--runExternalCode]
   postgres-typed-sql prune --older-than-days <days> [--config <file>] [--root <directory>]
   postgres-typed-sql prepare --output <file> [--socket <path>] [--config <file>] [--root <directory>]
   postgres-typed-sql serve --output <file> --socket <path> [--watch] [--prewarm] [--config <file>] [--root <directory>]
@@ -28,6 +29,9 @@ Options:
   --root <directory>    Project root
   --schema <file>       Schema SQL file; repeat for ordered files
   --include <directory> Directory to scan; repeat as needed
+  --project <tsconfig>  TypeScript project for check-results (default tsconfig.json)
+  --handler <file#export> Require forwarding or one of these handlers; repeat as needed
+  --runExternalCode     Allow tsrs to run trusted content mappers for check-results
   --extension <name>    Supported PostgreSQL extension; repeat as needed
   --types-output <file> Generated catalog types path
   --output <file>        Prepared artifact path
@@ -61,6 +65,41 @@ async function main(): Promise<void> {
   const [command = 'generate', ...args] = process.argv.slice(2)
   if (command === '--help' || command === '-h') {
     process.stdout.write(usage)
+    return
+  }
+  if (command === 'check-results') {
+    const { values } = parseArgs({
+      args,
+      options: {
+        root: { type: 'string' },
+        project: { type: 'string', short: 'p', default: 'tsconfig.json' },
+        include: { type: 'string', multiple: true },
+        handler: { type: 'string', multiple: true },
+        runExternalCode: { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    })
+    if (values.help) {
+      process.stdout.write(usage)
+      return
+    }
+    try {
+      import.meta.resolve('tsrs/sync')
+    } catch {
+      throw new Error('check-results requires tsrs 7.1. Install it as a development dependency.')
+    }
+    const { checkResults } = await import('./check-results.js')
+    const { files, errors } = checkResults({
+      root: resolve(values.root ?? process.cwd()),
+      project: values.project,
+      include: values.include ?? [],
+      handlers: values.handler ?? [],
+      runExternalCode: values.runExternalCode ?? false,
+    })
+    if (errors.length) {
+      process.stderr.write(errors.join('\n') + '\n')
+      process.exitCode = 1
+    } else process.stdout.write(`Checked SQL results in ${files} source files.\n`)
     return
   }
   if (
