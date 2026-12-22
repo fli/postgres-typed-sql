@@ -5,7 +5,8 @@ name = "postgres-typed-sql"
 script = '''
 set -e
 mise trust -y "$PWD/mise.toml"
-mise run install
+mise install
+mise run workspace
 '''
 
 [[actions]]

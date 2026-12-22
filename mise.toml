@@ -3,7 +3,8 @@ idiomatic_version_file_enable_tools = ["node", "pnpm"]
 
 [tasks.install]
 description = "Install locked dependencies without preparing the engine"
-run = "pnpm setup:dependencies"
+alias = "workspace"
+run = "node tools/workspace/prepare.mjs"
 
 [tasks.bootstrap]
 run = "pnpm run setup:worktree"
