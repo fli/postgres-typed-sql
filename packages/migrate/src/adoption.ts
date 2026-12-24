@@ -1,6 +1,5 @@
 import type { Node } from 'libpg-query'
-import type { Client } from 'pg'
-import { catalog, catalogDigest } from './catalog.js'
+import { catalog } from './catalog.js'
 import { dumpBody, withClient } from './database.js'
 import { flow } from './flow.js'
 import { classify, draft, parsed, statements, through } from './history.js'
@@ -17,7 +16,7 @@ import {
   verifyTarget,
 } from './ledger.js'
 import { verifyProbes } from './probes.js'
-import { checkReadOnly, checksAt, verifyConsumers, type VerifiedPlan } from './runner.js'
+import { checkReadOnly, checksAt, matchCatalog, verifyConsumers, type VerifiedPlan } from './runner.js'
 
 // A direct data change can affect an existing installation even if it
 // affected zero rows during clean replay.
@@ -79,31 +78,6 @@ export async function baseline(root: string, dump: string) {
   return draft(root, 'baseline', body)
 }
 
-// A function, a deferred trigger or CREATE TABLE AS can leave data even
-// without an INSERT in the migration text. Observe the first clean commit
-// before a later migration can add or remove it. Never scan the live rows.
-export async function emptyBaseline(client: Client) {
-  const { rows } = await client.query<{ test: string }>(`
-    SELECT CASE c.relkind
-      WHEN 'S' THEN format('(SELECT is_called OR last_value <> %L::bigint FROM %I.%I)',
-                          s.seqstart,n.nspname,c.relname)
-      WHEN 'm' THEN 'true'
-      ELSE format('EXISTS (SELECT FROM ONLY %I.%I)',n.nspname,c.relname)
-    END AS test
-    FROM pg_catalog.pg_class c
-    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-    LEFT JOIN pg_catalog.pg_sequence s ON s.seqrelid=c.oid
-    WHERE (c.relkind IN ('r','S') OR (c.relkind='m' AND c.relispopulated))
-      AND n.nspname !~ '^pg_' AND n.nspname NOT IN ('_pts_migrate','information_schema')
-    UNION ALL SELECT 'EXISTS (SELECT FROM pg_catalog.pg_largeobject_metadata)'`)
-  for (let i = 0; i < rows.length; i += 64) {
-    const tests = rows.slice(i, i + 64).map(({ test }) => test)
-    const result = await client.query('SELECT ' + tests.join(' OR ') + ' AS populated')
-    if (result.rows[0].populated) return false
-  }
-  return true
-}
-
 // Only step one may be recorded without running its SQL. Never run the
 // final application's queries against an earlier schema or certify the suffix.
 export async function adoptBaseline(url: string, target: string, plan: VerifiedPlan) {
@@ -151,13 +125,9 @@ export async function adoptBaseline(url: string, target: string, plan: VerifiedP
           'ADOPTION_CONFLICT',
           'Adoption requires an uninitialized target or an exact retry at the original boundary.'
         )
-        await verifyConsumers(plan, before.count)
-        const observed = catalogDigest(
-          await catalog(client, undefined, plan.externalSchemas),
-          1,
-          plan.catalogChanges,
-          boundary.catalog
-        )
+        // The installed schema is at position one even before we create the ledger.
+        await verifyConsumers(plan, 1)
+        const observed = matchCatalog(plan)(await catalog(client, undefined, plan), 1)
         if (!remaining.length) await verifyProbes(client, plan.queries)
         if (!before.initialized) {
           state.go('match')

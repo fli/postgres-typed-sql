@@ -21,7 +21,7 @@ import {
   type Files,
   type Snapshot,
 } from './git.js'
-import { filename, migrations, readHistory, schema, suffix, type History, type Step } from './history.js'
+import { filename, migrations, readHistory, sameInputs, schema, suffix, type History, type Step } from './history.js'
 import { identity, requireThat, utf8 } from './io.js'
 import {
   evaluate,
@@ -390,14 +390,14 @@ async function combine<T>(
       async (get) => {
         guard(options.signal)
         const start = await get(before)
-        const head = landed.length ? await get(current) : start
-        const after = mine.length ? await get(integrated) : head
+        const head = sameInputs(before, current) ? start : await get(current)
+        const after = sameInputs(current, integrated) ? head : await get(integrated)
         life.go('verify')
         let intended: Revision | undefined
-        if (landed.length) {
-          const draft = mine.length ? await get(proposed) : start
+        if (!sameInputs(before, current)) {
+          const draft = sameInputs(before, proposed) ? start : await get(proposed)
           const facts = (db: Scratch) => withClient(db.url, (c) => catalog(c))
-          if (mine.length)
+          if (!sameInputs(before, proposed))
             compareEffects(await facts(start.db), await facts(draft.db), await facts(head.db), await facts(after.db))
           intended = await evaluate(sourceDir, draft.db, proposed, 'refresh', options)
           await retain(after.db, intended)
@@ -409,7 +409,7 @@ async function combine<T>(
           programs: options.programs,
         })
         if (intended) await compareQueries(intended, selected, after.db)
-        if (mine.length) {
+        if (!sameInputs(current, integrated)) {
           const retained = await evaluate(currentDir, head.db, current, 'refresh', {
             ...options,
             programs: options.retainedPrograms,

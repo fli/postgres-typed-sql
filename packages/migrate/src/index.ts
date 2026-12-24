@@ -54,4 +54,5 @@ export {
   type DatabaseStart,
 } from './archive.js'
 export { lookup, submitLocal, type Landing, type LocalHost } from './submit.js'
+export { rehearseUpgrade, type EnvironmentUpgrade } from './upgrade.js'
 export { rehearse, type FinalDatabase, type Rehearsal, type RehearsalDatabase } from './rehearsal.js'

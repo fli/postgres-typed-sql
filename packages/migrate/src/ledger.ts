@@ -35,6 +35,7 @@ export interface Installation {
   readonly origin?: 'sql' | 'baseline' | 'enrollment'
   readonly attempt?: {
     readonly position: number
+    readonly basePosition: number
     readonly release: string
     readonly kind: 'backfill-default' | 'concurrent-index'
     readonly processed: string
@@ -58,8 +59,9 @@ export async function inspectInstallation(connection: string | Client): Promise<
     (SELECT execution FROM _pts_migrate.applied WHERE position=1) AS origin,
     (SELECT release FROM _pts_migrate.applied ORDER BY position DESC LIMIT 1) AS writer,
     (SELECT json_build_object('position',position,'release',release,'step',step_key,
+      'basePosition', (SELECT coalesce(max(a.position),0) FROM _pts_migrate.applied a WHERE a.release <> pending.release),
       'kind',CASE WHEN definition='backfill-default' THEN definition ELSE 'concurrent-index' END,
-      'processed',processed::text) FROM _pts_migrate.attempt) AS attempt`)
+      'processed',processed::text) FROM _pts_migrate.attempt pending) AS attempt`)
   requireThat(!bound || /^[0-9a-f]{64}$/u.test(row.scope), 'PROJECT_SCOPE', 'Missing or invalid project binding.')
   return {
     initialized: true,

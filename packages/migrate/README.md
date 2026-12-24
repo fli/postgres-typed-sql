@@ -17,7 +17,7 @@ Install the matching pair in your project with pnpm or npm. Keep the compiler in
 
 ```sh
 pnpm add --save-exact postgres-typed-sql@0.1.0-beta.42
-pnpm add --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.10
+pnpm add --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.11
 pnpm exec pts-migrate --help
 ```
 
@@ -25,11 +25,17 @@ With npm, run
 
 ```sh
 npm install --save-exact postgres-typed-sql@0.1.0-beta.42
-npm install --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.10
+npm install --save-dev --save-exact postgres-typed-sql-migrate@0.1.0-beta.11
 npx pts-migrate --help
 ```
 
 The migration tool requires the exact compiler version above. A package manager's release age policy can select an older compiler and only warn about the mismatch. Keep both pins and review the lockfile and any workspace policy changes. The CLI checks the compiler and reader resolved by Node before starting PostgreSQL or opening a target connection. Applications using only the public compiler have no dependency on this package.
+
+### Moving from beta.10 to beta.11
+
+Keep compiler beta.42. Run `pts-migrate refresh` once and commit the result. PostgreSQL dump headers between statements are now omitted so that owner and tool comments cannot change the generated schema. Quoted routine bodies are preserved. Existing SQL keys and project bindings stay valid. Finish any interrupted work with its original runner before switching versions.
+
+Projects with independently installed tables or routines can [replay their environment](#independently-installed-database-objects). Projects using only migrations need no new files or options.
 
 ### Moving from beta.9 to beta.10
 
@@ -250,6 +256,50 @@ If your compiler configuration selects standalone `operations`, retained contrac
 
 Pass `programs: [{file, sql}]` for host-owned positional SQL outside typed queries. Give admission the accepted application's `retainedPrograms` separately. Host inputs should be pinned to their source versions.
 
+### Independently installed database objects
+
+An application may own an index or trigger on a table installed by another tool. Keep that table in the checked catalog. Put the SQL for a fresh installation in `db/environment.sql`. Use transactional SQL that reproduces the installed objects on an empty database. Environment and replay files must leave user tables empty, sequences unused and the migration ledger absent. Supply installer bookkeeping and representative rows separately in a disposable rehearsal. An ordinary project can omit this file.
+
+```text
+db/
+  environment.sql
+  replays/
+    upgraded.sql
+    upgraded/
+      tuned.sql
+  migrations/
+    000001_index-queue.sql
+```
+
+Local development uses the fresh installation. Qualification also runs the complete history on each alternative. Here it applies `upgraded.sql` after the environment, then checks another installation with both `upgraded.sql` and `tuned.sql` in that order. Each nested file needs a parent. Use lowercase names beginning with a letter, followed by letters, digits or hyphens. Keep only transactional SQL fixtures in this directory. Each path must support the application's queries, retained callers and the same concurrent index definitions.
+
+The archive includes these committed inputs. Select an alternative by its path from `release.replays` with `rehearse(release, { replay }, test)`. A target never receives setup or replay SQL. Its installer must already have run. The runner compares the full observed catalog at the exact ledger position. Within a reconciliation, each new observation narrows the matching paths. Missing setup, a changed trigger or an unrecognized combination stops deployment. There is no sampling of production catalog values to extend the allowed set.
+
+An environment change affects the revision and archive independently of the application SQL keys. A project that already sealed `db/prerequisites.sql` into the first key must keep its exact bytes. That file supplies the initial environment until `db/environment.sql` supersedes it. Never introduce prerequisites into an existing history. Use `db/environment.sql` for new projects.
+
+### Upgrading a separately installed component
+
+Choose one completed SQL boundary. Pin the previous release, the new installer with the application build, and every retained caller. Keep the PostgreSQL minor, application migrations and project scope fixed for this change. Update the fresh installation and supported replay files in Git and qualify them independently. The previous release must be executable by this runner. When changing runners, ship the new runner with unchanged catalogs first.
+
+```ts
+const input = { root, commit, application, starts: [{ commit }] }
+const draft = await qualify(input)
+const checked = await rehearseUpgrade(previous, draft, {
+  consumers: [previous, ...retained],
+  upgrade: async ({ url, replay }) => {
+    await populateInstallerMetadata(url, replay)
+    await runPinnedInstaller(url)
+  },
+})
+const build = await qualify({ ...input, consumers: checked.consumers })
+```
+
+The two functions inside the callback belong to the application. Use representative rows and the real installer. The callback receives only disposable databases. Each starts at the previous release's complete boundary, once per previous catalog. The ledger and database identity must survive unchanged. Every resulting catalog must match a separately replayed candidate. The runner checks retained programs, typed contracts and legacy exercises on upgraded and fresh paths. Add application-specific assertions for data, worker behavior and installer idempotence.
+
+Keep the returned paths and compact records with the release. A record preserves the original release and application IDs and binds its previous evidence to the new catalog proof. Its earliest supported position is now the completed upgrade boundary. Supply these records on subsequent qualifications while those applications can still run. Keep previous archives for audit and recovery.
+
+In production the host holds its deployment fence throughout. Verify the old release with `status` and finish any pending operation. Run the pinned external installer under its own lock. Reconcile the new release and require a complete receipt before switching traffic. After an interruption, verify the completed state or recover the external installer with its documented procedure. An unknown intermediate catalog remains blocked. A rollback to a retained application keeps the upgraded database.
+
 ### Testing a release with your application
 
 ```ts
@@ -465,5 +515,7 @@ For the first upgrade, open the full beta.3 archive that wrote the last applied 
 ### Application schema boundaries
 
 The default catalog covers all non-system schemas except the runner's own ledger. A builder can explicitly name independently managed schemas with `externalSchemas` or `--external-schemas jobs,platform`. Exclude those schemas when taking the baseline dump. The list is frozen in the artifact, retained releases must agree, and no application migration may leave any of those schemas in its clean replay. Changes inside those namespaces do not cause deployment drift. All other namespaces, including `public`, stay checked. This scopes catalog comparison. Use database grants to separate administrative authority and exercise cross-schema integrations independently. A database-wide cleanup inspection still reports observations from the whole database. Qualification inherits the scope from retained evidence if omitted. All supplied releases must agree. For a database-only base, supply the approved scope through the host. An existing binding refuses scope changes.
+
+For infrastructure in a shared schema, use the narrower options. `externalExtensions` (CLI `--external-extensions`) lists independent extensions by name. The runner identifies members through PostgreSQL extension dependencies. `externalRoutines` (CLI `--external-routines`) lists SHA-256 digests of UTF-8 `pg_get_functiondef` output for independent functions and procedures. An exact match must also be owned by a different role. Both options are target-only exclusions, so absence is permitted. Never use them for required dependencies. Qualification refuses to create the reserved objects. Lists are unique, order independent, and bound to the project and retained evidence.
 
 See [the installed package exercise](https://github.com/fli/postgres-typed-sql/blob/main/tools/workspace/installed-migrate.mjs) and [runtime evidence](https://github.com/fli/postgres-typed-sql/blob/main/docs/runtime-evidence.md) for working examples of the host and target APIs.

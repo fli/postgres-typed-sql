@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { migrations, readHistory } from './history.js'
+import { migrations, prerequisites, environment, readHistory } from './history.js'
 import { MigrationError, reason, requireThat, utf8 } from './io.js'
 
 export interface Blob {
@@ -128,7 +128,11 @@ export async function snapshot(root: string, ref: string): Promise<Snapshot> {
 
 /** Read only migration files at a committed base, including data-only steps. */
 export async function historyAt(root: string, source: Snapshot) {
-  const files = new Map([...source.files].filter(([path]) => path.startsWith(migrations + '/')))
+  const files = new Map(
+    [...source.files].filter(
+      ([path]) => path === prerequisites || path === environment || path.startsWith(migrations + '/')
+    )
+  )
   const copy = await materialize(root, files)
   try {
     return await readHistory(copy.dir)

@@ -1,10 +1,18 @@
 import { types, type Client } from 'pg'
-import { catalog, catalogDigest, indexState, requireIndex, type CatalogChanges, type Fact } from './catalog.js'
+import {
+  catalog,
+  catalogDigest,
+  indexState,
+  requireIndex,
+  type CatalogChanges,
+  type CatalogScope,
+  type Fact,
+} from './catalog.js'
 import { quote, withClient, type Scratch } from './database.js'
 import { verifyProbes, type Probe } from './probes.js'
 import { flow } from './flow.js'
 import type { History, Step, Source } from './history.js'
-import { MigrationError, reason, requireThat } from './io.js'
+import { hash, identity, MigrationError, reason, requireThat } from './io.js'
 import {
   bindProject,
   currentTarget,
@@ -25,12 +33,72 @@ export interface Boundary {
   readonly index?: string
 }
 
-export interface Proof {
+export interface CatalogPath {
   readonly initial: string
   readonly boundaries: readonly Boundary[]
 }
 
-export interface VerifiedPlan {
+export interface Proof extends CatalogPath {
+  readonly replays?: readonly (CatalogPath & { readonly source: string })[]
+}
+
+export function proofAt(proof: Proof, position: number): Proof {
+  const prefix = (path: CatalogPath) => ({ initial: path.initial, boundaries: path.boundaries.slice(0, position) })
+  return { ...prefix(proof), replays: proof.replays?.map((path) => ({ source: path.source, ...prefix(path) })) }
+}
+
+// New consumer records carry their ordered replay identities. Additional
+// qualified paths must not change the evidence of an earlier reader.
+export function reproduced(proof: Proof, item: { position: number; proof: string; paths?: readonly string[] }) {
+  const prefix = proofAt(proof, item.position)
+  if (item.paths === undefined) {
+    // Legacy single-path releases carry no list. The complete digest must
+    // still match the exact canonical prefix, or the entire prior set.
+    return (
+      identity(prefix) === item.proof ||
+      identity({ initial: prefix.initial, boundaries: prefix.boundaries }) === item.proof
+    )
+  }
+  const bySource = new Map(prefix.replays?.map((path) => [path.source, path]))
+  const paths = item.paths.map((source) => bySource.get(source))
+  return paths.every(Boolean) && identity({ ...prefix, replays: paths.length ? paths : undefined }) === item.proof
+}
+
+export function catalogAt(path: CatalogPath, position: number) {
+  const expected = position === 0 ? path.initial : path.boundaries[position - 1]?.catalog
+  requireThat(expected, 'ARTIFACT_PROOF', 'Missing catalog proof.')
+  return expected
+}
+
+// Match whole paths. An observation can eliminate paths, never add them.
+// A nearest difference helps explain a refusal and can never authorize SQL.
+export function matchCatalog(plan: VerifiedPlan) {
+  let paths = [plan.proof, ...(plan.proof.replays ?? [])].map((proof, i) => ({
+    proof,
+    changes: i ? plan.replayChanges?.[i - 1] : plan.catalogChanges,
+  }))
+  return (facts: Fact[], position: number, code = 'CATALOG_DRIFT') => {
+    const actual = identity(facts)
+    const matches = paths.filter(({ proof }) => catalogAt(proof, position) === actual)
+    if (matches.length) {
+      paths = matches
+      return actual
+    }
+    let closest: MigrationError | undefined
+    for (const { proof, changes } of paths) {
+      try {
+        catalogDigest(facts, position, changes, catalogAt(proof, position), code)
+      } catch (error) {
+        if (!(error instanceof MigrationError) || error.code !== code) throw error
+        if (!closest || Number(error.details?.total) < Number(closest.details?.total)) closest = error
+      }
+    }
+    throw closest ?? new MigrationError(code, 'No matching catalog.')
+  }
+}
+
+export interface VerifiedPlan extends CatalogScope {
+  readonly replayChanges?: readonly CatalogChanges[]
   readonly history: History
   readonly version: number
   readonly proof: Proof
@@ -43,7 +111,6 @@ export interface VerifiedPlan {
   readonly consumers?: () => Promise<readonly string[]>
   readonly bases: readonly number[]
   readonly writers: readonly { position: number; release: string }[]
-  readonly externalSchemas?: readonly string[]
   readonly queries: readonly Probe[]
   readonly starts: readonly {
     position: number
@@ -92,9 +159,12 @@ export async function verifyConsumers(plan: VerifiedPlan, position: number) {
 }
 
 type Checkpoint = (client: Client, step: Step) => Promise<void>
+interface Capture extends CatalogScope {
+  readonly capture?: (facts: Fact[]) => void
+}
 type Mode =
   | { kind: 'preview'; checkpoint?: Checkpoint }
-  | { kind: 'qualify'; checkpoint?: Checkpoint; externalSchemas?: readonly string[]; capture?: (facts: Fact[]) => void }
+  | ({ kind: 'qualify'; checkpoint?: Checkpoint } & Capture)
   | { kind: 'status' | 'apply' | 'rehearsal'; plan: VerifiedPlan; target: string }
 
 export async function checkReadOnly(client: Client, checks: readonly Source[]) {
@@ -310,13 +380,41 @@ async function run(client: Client, history: History, mode: Mode) {
       const found = await indexState(client, ignore)
       if (found) requireIndex(found, ignore, expected.index)
     }
+    const match = qualified && matchCatalog(qualified)
     const measure = async (position: number, code = 'CATALOG_DRIFT') => {
       if (!qualified && !inspecting) return ''
-      const facts = await catalog(client, position === before.count ? ignore : undefined, qualified?.externalSchemas)
-      if (inspecting) mode.capture?.(facts)
-      const expected = position === 0 ? qualified?.proof.initial : qualified?.proof.boundaries[position - 1]?.catalog
-      requireThat(!qualified || expected, 'ARTIFACT_PROOF', 'Missing catalog proof.')
-      return catalogDigest(facts, position, qualified?.catalogChanges, expected, code)
+      // Qualification inventories everything. Exclusions are target-only and
+      // cannot hide objects created by the release itself.
+      const facts = await catalog(client, position === before.count ? ignore : undefined, qualified)
+      if (inspecting) {
+        for (const { kind, path, definition } of facts) {
+          if (kind === 'schema' && path[0])
+            requireThat(
+              !mode.externalSchemas?.includes(path[0]),
+              'EXTERNAL_SCHEMA',
+              'A release creates a schema reserved for external infrastructure.'
+            )
+          if (kind === 'routine' && mode.externalRoutines?.length)
+            requireThat(
+              !mode.externalRoutines.includes(hash(definition)),
+              'EXTERNAL_ROUTINE',
+              'A release defines a routine reserved for external infrastructure.'
+            )
+        }
+        if (mode.externalExtensions?.length) {
+          const result = await client.query(
+            'SELECT extname FROM pg_catalog.pg_extension WHERE extname=ANY($1::text[])',
+            [mode.externalExtensions]
+          )
+          requireThat(
+            !result.rowCount,
+            'EXTERNAL_EXTENSION',
+            'A release installs an extension reserved for external infrastructure.'
+          )
+        }
+        mode.capture?.(facts)
+      }
+      return match ? match(facts, position, code) : identity(facts)
     }
     const initial = await measure(before.count)
     // An exact SQL prefix and catalog select the rehearsed upgrade. The
@@ -414,16 +512,6 @@ async function run(client: Client, history: History, mode: Mode) {
           : step.execution.kind === 'concurrent-index'
             ? await executeIndex(client, step, execution)
             : await executeBackfill(client, step, execution)
-      if (mode.kind === 'qualify' && mode.externalSchemas?.length) {
-        const result = await client.query('SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname=ANY($1::text[])', [
-          mode.externalSchemas,
-        ])
-        requireThat(
-          result.rowCount === 0,
-          'EXTERNAL_SCHEMA',
-          'A migration creates a schema reserved for external infrastructure.'
-        )
-      }
       state.go('committed')
       boundaries.push(boundary)
       if ('checkpoint' in mode) await mode.checkpoint?.(client, step)
@@ -485,15 +573,10 @@ export async function replay(
   history: History,
   mode: 'qualify' | 'preview' = 'preview',
   checkpoint?: Checkpoint,
-  externalSchemas?: readonly string[],
-  capture?: (facts: Fact[]) => void
+  options?: Capture
 ) {
   return withClient(database.url, (client) =>
-    run(
-      client,
-      history,
-      mode === 'qualify' ? { kind: mode, checkpoint, externalSchemas, capture } : { kind: mode, checkpoint }
-    )
+    run(client, history, mode === 'qualify' ? { kind: mode, checkpoint, ...options } : { kind: mode, checkpoint })
   )
 }
 

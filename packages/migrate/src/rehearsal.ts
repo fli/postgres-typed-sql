@@ -1,9 +1,10 @@
 import { open } from './artifact.js'
+import type { VerifiedPlan } from './runner.js'
 import { artifact, type Build, type Release, type Start } from './archive.js'
 import { exact } from './input.js'
 import { prepared } from './release.js'
 import type { SQL } from './revision.js'
-import { withCluster } from './database.js'
+import { provision, withCluster } from './database.js'
 import { flow } from './flow.js'
 import { history, through } from './history.js'
 import { requireThat } from './io.js'
@@ -22,6 +23,7 @@ export interface FinalDatabase extends RehearsalDatabase {
 }
 
 export type Rehearsal = {
+  readonly replay?: string
   readonly atBoundary?: (db: RehearsalDatabase) => Promise<void>
   readonly url?: never
   readonly target?: never
@@ -29,6 +31,16 @@ export type Rehearsal = {
   | { readonly from?: never; readonly populate?: never }
   | { readonly from: Start; readonly populate?: (db: RehearsalDatabase) => Promise<void> }
 )
+
+/** A callback cannot switch to a different qualified catalog on reconnect. */
+export function selectPath(plan: VerifiedPlan, index: number): VerifiedPlan {
+  const proof = plan.proof.replays?.[index] ?? plan.proof
+  return {
+    ...plan,
+    proof: { initial: proof.initial, boundaries: proof.boundaries },
+    catalogChanges: index >= 0 ? plan.replayChanges?.[index] : plan.catalogChanges,
+  }
+}
 
 /** A clean install has no from key. Upgrade starts are owned by one verified build. */
 export async function rehearse<T>(to: Build | Release, input: Rehearsal, final: (db: FinalDatabase) => Promise<T>) {
@@ -43,7 +55,7 @@ export async function rehearse<T>(to: Build | Release, input: Rehearsal, final: 
   })
   try {
     const raw = artifact(to, 'build', 'release')
-    exact(input, ['from', 'populate', 'atBoundary'], 'rehearsal')
+    exact(input, ['from', 'populate', 'atBoundary', 'replay'], 'rehearsal')
     const { from, populate, atBoundary } = input
     requireThat(
       !Object.hasOwn(input, 'from') || (from && to.starts.includes(from)),
@@ -60,11 +72,17 @@ export async function rehearse<T>(to: Build | Release, input: Rehearsal, final: 
       'ARGUMENT',
       'Expected a rehearsal callback.'
     )
-    const { plan } = await open(raw)
+    const selected = input.replay
+    const { plan: qualified, data } = await open(raw)
+    const index = data.replays?.findIndex((r) => r.file === selected) ?? -1
+    const replay = data.replays?.[index]
+    requireThat(selected === undefined || replay, 'INVALID_REPLAY', 'Select a replay from the qualified archive.')
+    const plan = selectPath(qualified, index)
     const start = from?.position ?? 0
     state.go('start')
     const result = await withCluster(async (cluster) => {
       const db = await cluster.database()
+      await provision(db, plan.history, replay?.sql)
       const end = plan.history.steps.length
       const source = async (position: number) => {
         const step = plan.history.steps[position - 1]

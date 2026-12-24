@@ -39,6 +39,8 @@ interface Evidence extends Artifact {
   readonly position: number
   readonly history: string
   readonly externalSchemas: readonly string[]
+  readonly externalExtensions: readonly string[]
+  readonly externalRoutines: readonly string[]
   readonly generatedFiles: boolean
   readonly queries: readonly Query[]
 }
@@ -50,6 +52,7 @@ interface Full extends Evidence {
   readonly schema: string
   readonly revision: string
   readonly compatibility: string
+  readonly replays: readonly string[]
   readonly starts: readonly Start[]
   readonly consumers: readonly Readonly<{
     release: string
@@ -75,6 +78,8 @@ export interface Qualification extends ProjectOptions {
   readonly commit: string
   readonly application: string
   readonly externalSchemas?: readonly string[]
+  readonly externalExtensions?: readonly string[]
+  readonly externalRoutines?: readonly string[]
   readonly starts?: readonly DatabaseStart[]
   readonly consumers?: readonly Archive[]
   readonly url?: never
@@ -148,6 +153,8 @@ function summary(record: RecordData) {
     position,
     generatedFiles: record.generatedFiles === true,
     externalSchemas: Object.freeze([...record.externalSchemas]),
+    externalExtensions: Object.freeze([...(record.externalExtensions ?? [])]),
+    externalRoutines: Object.freeze([...(record.externalRoutines ?? [])]),
     queries: Object.freeze(record.queries.map(({ file, sql, signature }) => Object.freeze({ file, sql, signature }))),
   }
 }
@@ -168,6 +175,7 @@ async function full<K extends 'build' | 'release' | 'historical'>(
     schema,
     revision,
     compatibility: identity([data.queries, data.checks, data.exercises ?? [], data.contracts]),
+    replays: Object.freeze((data.replays ?? []).map((r) => r.file)),
     starts: boundaries(data),
     consumers: Object.freeze(
       data.starts.map(({ release, position, application, evidence }) =>
@@ -223,7 +231,18 @@ export async function retain(release: Writer | Build) {
 export async function qualify(input: Qualification): Promise<Build> {
   exact(
     input,
-    ['root', 'commit', 'application', 'externalSchemas', 'starts', 'consumers', 'generatedFiles', 'programs'],
+    [
+      'root',
+      'commit',
+      'application',
+      'externalSchemas',
+      'externalExtensions',
+      'externalRoutines',
+      'starts',
+      'consumers',
+      'generatedFiles',
+      'programs',
+    ],
     'qualification'
   )
   const root = nonempty(input.root, 'project root')
@@ -237,6 +256,10 @@ export async function qualify(input: Qualification): Promise<Build> {
   const options = policy(input)
   const externalSchemas =
     input.externalSchemas === undefined ? undefined : list(input.externalSchemas, 'external schema names')
+  const externalExtensions =
+    input.externalExtensions === undefined ? undefined : list(input.externalExtensions, 'external extension names')
+  const externalRoutines =
+    input.externalRoutines === undefined ? undefined : list(input.externalRoutines, 'external routine digests')
   const writers: Artifact[] = []
   const base: string[] = []
   for (const start of list(input.starts, 'database starts')) {
@@ -257,7 +280,17 @@ export async function qualify(input: Qualification): Promise<Build> {
   )
   for (const commit of new Set([ref, ...base]))
     requireThat((await revision(root, commit)) === commit, 'INVALID_COMMIT', 'Use an immutable commit, not a tag.')
-  const raw = await buildRelease(root, { ref, application, base, writers, from, externalSchemas, ...options })
+  const raw = await buildRelease(root, {
+    ref,
+    application,
+    base,
+    writers,
+    from,
+    externalSchemas,
+    externalExtensions,
+    externalRoutines,
+    ...options,
+  })
   return full('build', raw)
 }
 
@@ -300,6 +333,8 @@ export async function requalify(input: Requalification): Promise<Build> {
     commit: data.source.commit,
     application: data.application,
     externalSchemas: data.externalSchemas,
+    externalExtensions: data.externalExtensions,
+    externalRoutines: data.externalRoutines,
     programs: data.programs,
     generatedFiles: data.generatedFiles,
     starts,

@@ -20,6 +20,50 @@ export function scope(names: readonly string[] = []) {
   return [...names].sort()
 }
 
+export interface CatalogScope {
+  readonly externalSchemas?: readonly string[]
+  readonly externalExtensions?: readonly string[]
+  readonly externalRoutines?: readonly string[]
+}
+
+export function catalogScope(input: CatalogScope, defaults?: CatalogScope) {
+  const extensions =
+    input.externalExtensions === undefined ? (defaults?.externalExtensions ?? []) : input.externalExtensions
+  const routines = input.externalRoutines === undefined ? (defaults?.externalRoutines ?? []) : input.externalRoutines
+  requireThat(
+    Array.isArray(extensions) &&
+      extensions.every((n) => typeof n === 'string' && /^[a-z_][a-z_0-9-]{0,62}$/u.test(n) && n !== 'plpgsql') &&
+      new Set(extensions).size === extensions.length,
+    'EXTERNAL_EXTENSION',
+    'Name each independently managed extension once.'
+  )
+  requireThat(
+    Array.isArray(routines) &&
+      routines.every((value) => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value)) &&
+      new Set(routines).size === routines.length,
+    'EXTERNAL_ROUTINE',
+    'Pin each independent routine by its pg_get_functiondef SHA-256 once.'
+  )
+  return {
+    externalSchemas: scope(input.externalSchemas === undefined ? defaults?.externalSchemas : input.externalSchemas),
+    externalExtensions: [...extensions].sort(),
+    externalRoutines: [...routines].sort(),
+  }
+}
+
+// Preserve deployed bindings when an optional category is empty.
+export function scopeIdentity(
+  project: string,
+  { externalSchemas, externalExtensions, externalRoutines }: ReturnType<typeof catalogScope>
+) {
+  return identity([
+    project,
+    externalSchemas,
+    ...(externalExtensions.length || externalRoutines.length ? [externalExtensions] : []),
+    ...(externalRoutines.length ? [externalRoutines] : []),
+  ])
+}
+
 export type IndexOperation = Extract<Execution, { kind: 'concurrent-index' }>
 export interface IndexState {
   definition: string
@@ -74,22 +118,28 @@ export function factKey(fact: Fact) {
 export async function catalog(
   client: Client,
   ignoreIndex?: IndexOperation,
-  externalSchemas: readonly string[] = []
+  { externalSchemas = [], externalExtensions = [], externalRoutines = [] }: CatalogScope = {}
 ): Promise<Fact[]> {
   const { rows } = await client.query<Fact>(
     `
     WITH ns AS (
       SELECT oid, nspname::text AS name FROM pg_catalog.pg_namespace
       WHERE nspname !~ '^pg_' AND nspname NOT IN ('information_schema','_pts_migrate') AND nspname <> ALL($1::text[])
+    ), external_members AS (
+      SELECT d.classid, d.objid FROM pg_catalog.pg_depend d
+      JOIN pg_catalog.pg_extension e ON e.oid=d.refobjid
+      WHERE d.refclassid='pg_catalog.pg_extension'::regclass AND d.deptype='e'
+        AND d.objsubid=0 AND e.extname=ANY($2::text[])
     ), rel AS (
       SELECT c.*, n.name AS schema_name, ARRAY[n.name,c.relname::text] AS path
       FROM pg_catalog.pg_class c JOIN ns n ON n.oid=c.relnamespace
       WHERE c.relkind IN ('r','p','v','m','f','S','c')
+        AND NOT EXISTS (SELECT 1 FROM external_members WHERE classid='pg_catalog.pg_class'::regclass AND objid=c.oid)
     )
     SELECT 'schema' AS kind, ARRAY[name] AS path, '' AS definition FROM ns
     UNION ALL
     SELECT 'extension',ARRAY[e.extname::text],jsonb_build_array(n.name,e.extversion)::text
-      FROM pg_catalog.pg_extension e JOIN ns n ON n.oid=e.extnamespace
+      FROM pg_catalog.pg_extension e JOIN ns n ON n.oid=e.extnamespace WHERE e.extname<>ALL($2::text[])
     UNION ALL
     SELECT 'relation',path,jsonb_build_array(relkind,relpersistence,relrowsecurity,relforcerowsecurity,
       relreplident,reloptions,pg_get_expr(relpartbound,oid),pg_get_partkeydef(oid))::text FROM rel
@@ -126,15 +176,21 @@ export async function catalog(
     UNION ALL
     SELECT 'routine',ARRAY[n.name,p.proname::text,oidvectortypes(p.proargtypes)],pg_get_functiondef(p.oid)
       FROM pg_catalog.pg_proc p JOIN ns n ON n.oid=p.pronamespace WHERE p.prokind IN ('f','p','w')
+        AND NOT EXISTS (SELECT 1 FROM external_members WHERE classid='pg_catalog.pg_proc'::regclass AND objid=p.oid)
+        AND CASE WHEN cardinality($3::text[])>0 AND p.prokind IN ('f','p','w') AND p.proowner<>current_user::regrole
+          THEN encode(sha256(convert_to(pg_get_functiondef(p.oid),'UTF8')),'hex')<>ALL($3::text[])
+          ELSE true END
     UNION ALL
     SELECT 'enum',ARRAY[n.name,t.typname::text],jsonb_agg(e.enumlabel ORDER BY e.enumsortorder)::text
       FROM pg_catalog.pg_type t JOIN ns n ON n.oid=t.typnamespace JOIN pg_catalog.pg_enum e ON e.enumtypid=t.oid
+      WHERE NOT EXISTS (SELECT 1 FROM external_members WHERE classid='pg_catalog.pg_type'::regclass AND objid=t.oid)
       GROUP BY n.name,t.typname
     UNION ALL
     SELECT 'domain',ARRAY[n.name,t.typname::text],jsonb_build_array(format_type(t.typbasetype,t.typtypmod),t.typnotnull,t.typdefault,
       (SELECT jsonb_agg(pg_get_constraintdef(c.oid) ORDER BY c.conname) FROM pg_catalog.pg_constraint c WHERE c.contypid=t.oid))::text
-      FROM pg_catalog.pg_type t JOIN ns n ON n.oid=t.typnamespace WHERE t.typtype='d'`,
-    [externalSchemas]
+      FROM pg_catalog.pg_type t JOIN ns n ON n.oid=t.typnamespace WHERE t.typtype='d'
+        AND NOT EXISTS (SELECT 1 FROM external_members WHERE classid='pg_catalog.pg_type'::regclass AND objid=t.oid)`,
+    [externalSchemas, externalExtensions, externalRoutines]
   )
   return rows
     .filter(
@@ -143,8 +199,8 @@ export async function catalog(
     .sort((a, b) => (factKey(a) < factKey(b) ? -1 : factKey(a) > factKey(b) ? 1 : 0))
 }
 
-export async function stamp(client: Client, ignoreIndex?: IndexOperation, externalSchemas?: readonly string[]) {
-  return identity(await catalog(client, ignoreIndex, externalSchemas))
+export async function stamp(client: Client, ignoreIndex?: IndexOperation, managed?: CatalogScope) {
+  return identity(await catalog(client, ignoreIndex, managed))
 }
 
 // Store names and definition hashes once per change. A long history of

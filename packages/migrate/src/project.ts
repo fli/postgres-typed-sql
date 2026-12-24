@@ -7,7 +7,7 @@ import { openImmutableProject } from 'postgres-typed-sql/reader'
 import { probe, verifyRoutines, type Probe } from './probes.js'
 import { stamp } from './catalog.js'
 import { withClient, type Scratch } from './database.js'
-import { readHistory, schema, type History, type Source } from './history.js'
+import { readHistory, sameInputs, schema, type History, type Source } from './history.js'
 import { atomicWrite, hash, identity, inBatches, MigrationError, missing, optionalFile, requireThat } from './io.js'
 
 export const configuration = 'postgres-typed-sql.config.mjs'
@@ -155,7 +155,7 @@ export interface Revision {
 
 export async function verifyFiles(root: string, revision: Revision) {
   requireThat(
-    (await readHistory(root)).digest === revision.history.digest,
+    sameInputs(await readHistory(root), revision.history),
     'STALE',
     'Migration history changed during preparation.'
   )
@@ -208,7 +208,7 @@ export async function evaluate(
       'STALE_SCHEMA',
       schema + ' differs from PostgreSQL replay. Run pts-migrate refresh and include the generated change.'
     )
-    requireThat((await readHistory(root)).digest === history.digest, 'STALE', 'Migration changed while rendering.')
+    requireThat(sameInputs(await readHistory(root), history), 'STALE', 'Migration changed while rendering.')
     guard()
     // Publish the schema independently. A broken query must not make it
     // impossible to see the new database shape and fix that query.
@@ -225,7 +225,15 @@ export async function evaluate(
   })
   guard()
   const outputs = expectedOutputs(root, compilation)
-  const revision = identity([history.digest, expected, catalog, outputs, compilation?.revision, probes])
+  const revision = identity([
+    history.digest,
+    ...(history.environment === undefined ? [] : [hash(history.environment)]),
+    expected,
+    catalog,
+    outputs,
+    compilation?.revision,
+    probes,
+  ])
   const result = {
     outputs,
     history,

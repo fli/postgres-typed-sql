@@ -228,6 +228,12 @@ test('freeze committed bytes, serialize concurrent index builds, reconcile kille
   const pending = await inspectInstallation(partial.url)
   assert.equal(pending.attempt?.release, artifact.sha256)
   assert.equal(pending.attempt?.kind, 'concurrent-index')
+  assert.equal(pending.attempt?.basePosition, 0)
+  const upgraded = await target()
+  await apply({ ...upgraded, artifact: first })
+  interrupt(upgraded, archive, 'ConcurrentIndex.observed.claim.claimed')
+  assert.equal((await inspectInstallation(upgraded.url)).attempt?.basePosition, 1)
+  assert.deepEqual((await apply(upgraded)).applied, ['000002_lookup.sql', '000003_update.sql'])
   const replacement = await qualify(root, { application: hash('replacement'), from: [first] })
   await assert.rejects(apply({ ...partial, artifact: replacement }), failure('ATTEMPT_CONFLICT'))
   assert.deepEqual(await sql(partial, "select indisvalid from pg_index where indexrelid='tags_id'::regclass"), [

@@ -1,12 +1,12 @@
 import { readdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { scope, type CatalogChanges } from './catalog.js'
+import { catalogScope, scopeIdentity, type CatalogScope, type CatalogChanges } from './catalog.js'
 import { requirements, type Contracts } from './contracts.js'
-import { history, statements, type Source } from './history.js'
+import { classify, history, statements, type Source } from './history.js'
 import { hash, identity, MigrationError, optionalFile, requireThat, utf8 } from './io.js'
 import type { Probe } from './probes.js'
-import type { Proof, VerifiedPlan } from './runner.js'
+import { reproduced, type Proof, type VerifiedPlan } from './runner.js'
 
 export interface Artifact {
   /** Expected digest supplied by the release builder, independently of bytes. */
@@ -22,13 +22,16 @@ interface Behavior {
   queries: Probe[]
 }
 
-export interface Payload extends Behavior {
+export interface Payload extends Behavior, CatalogScope {
+  prerequisites?: string
+  environment?: string
+  replays?: Source[]
+  replayChanges?: CatalogChanges[]
   format: 1 | 2 | 3
   baseCommits?: { commit: string; position: number }[]
-  writers?: { release: string; position: number; proof: string }[]
+  writers?: { release: string; position: number; proof: string; paths?: readonly string[] }[]
   programs?: Source[]
   recovery?: { version: number; release: string }[]
-  externalSchemas?: readonly string[]
   producer: string
   source: { commit: string; tree: string; project: string }
   application: string
@@ -45,7 +48,15 @@ export interface Payload extends Behavior {
 
 // Portable, independently pinned input for compatibility checks. No migration
 // bodies, previous releases or executable JavaScript belong in this value.
-export interface RecordData extends Behavior {
+export interface RecordData extends Behavior, CatalogScope {
+  /** Rechecked at a completed SQL boundary after a separately managed change. */
+  upgrade?: {
+    from: string
+    to: string
+    prior: string
+    paths: { before: string; after: string }[]
+  }
+  paths?: readonly string[]
   format: 'consumer/1'
   release: string
   application: string
@@ -193,7 +204,7 @@ async function verifyRelease({ data, digest }: ReturnType<typeof decode>, requir
   // comparison as a new build before deriving the compact record.
   if (data.format === 1)
     for (const contract of data.contracts?.statements ?? []) contract.descriptor = requirements(contract.descriptor)
-  const current = await history(data.files)
+  const current = await history(data.files, data.prerequisites, data.environment)
   const { proof } = data
   requireThat(
     digestPattern.test(proof.initial) &&
@@ -209,6 +220,45 @@ async function verifyRelease({ data, digest }: ReturnType<typeof decode>, requir
     'ARTIFACT_PROOF',
     'Missing or invalid migration proof.'
   )
+  if (proof.replays !== undefined || data.replayChanges !== undefined || data.replays !== undefined) {
+    requireThat(
+      Array.isArray(proof.replays) &&
+        proof.replays.length > 0 &&
+        Array.isArray(data.replayChanges) &&
+        proof.replays.length === data.replayChanges.length &&
+        new Set(proof.replays.map((entry) => entry?.source)).size === proof.replays.length &&
+        proof.replays.every(
+          (path) =>
+            path &&
+            digestPattern.test(path.source) &&
+            digestPattern.test(path.initial) &&
+            Array.isArray(path.boundaries) &&
+            path.boundaries.length === current.steps.length &&
+            proof.boundaries.every((b, i) => {
+              const entry = path.boundaries[i]
+              return entry?.key === b.key && digestPattern.test(entry.catalog) && entry.index === b.index
+            })
+        ),
+      'ARTIFACT_PROOF',
+      'Invalid catalog replay evidence.'
+    )
+    if (requireProducer || data.replays !== undefined) {
+      requireThat(
+        validSources(data.replays ?? []) &&
+          data.replays?.length === proof.replays.length &&
+          new Set(data.replays.map((r) => r.file)).size === data.replays.length,
+        'ARTIFACT_PROOF',
+        'Missing replay inputs.'
+      )
+      for (const [i, row] of data.replays.entries()) {
+        requireThat(
+          identity([row.file, row.sql]) === proof.replays[i]?.source && (await classify(row)).kind === 'transaction',
+          'ARTIFACT_PROOF',
+          'Replay source differs from the verified input.'
+        )
+      }
+    }
+  }
   const bases = data.bases ?? []
   requireThat(
     Array.isArray(bases) && bases.every((n) => Number.isSafeInteger(n) && n > 0 && n <= current.steps.length),
@@ -233,7 +283,8 @@ async function verifyRelease({ data, digest }: ReturnType<typeof decode>, requir
             Number.isSafeInteger(w.position) &&
             w.position >= 0 &&
             w.position <= current.steps.length &&
-            w.proof === identity({ initial: proof.initial, boundaries: proof.boundaries.slice(0, w.position) })
+            validPaths(w.paths) &&
+            reproduced(proof, w)
         ),
       'ARTIFACT_PROOF',
       'The writer prefix does not reproduce the qualified catalog.'
@@ -263,15 +314,16 @@ async function verifyRelease({ data, digest }: ReturnType<typeof decode>, requir
       'Invalid release assertion.'
     )
   }
-  const externalSchemas = scope(data.externalSchemas)
+  const managed = catalogScope(data)
   const plan: VerifiedPlan = {
     digest,
     earlierMinor: earlierMinor(data),
-    scope: identity([data.source.project, externalSchemas]),
+    scope: scopeIdentity(data.source.project, managed),
     emptyBaseline: data.emptyBaseline === true,
     bases,
     writers,
-    externalSchemas,
+    ...managed,
+    replayChanges: data.replayChanges,
     version: data.version,
     history: current,
     checks: data.checks,
@@ -290,9 +342,12 @@ export function evidence({ data, plan }: Awaited<ReturnType<typeof open>>): Reco
     application: data.application,
     project: data.source.project,
     externalSchemas: plan.externalSchemas ?? [],
+    externalExtensions: plan.externalExtensions?.length ? plan.externalExtensions : undefined,
+    externalRoutines: plan.externalRoutines?.length ? plan.externalRoutines : undefined,
     history: plan.history.digest,
     position: plan.history.steps.length,
     proof: identity(plan.proof),
+    paths: data.replays?.map((r) => identity([r.file, r.sql])),
     queries: data.queries,
     generatedFiles: data.generatedFiles,
     checks: data.checks,
@@ -318,6 +373,15 @@ export async function consumer(artifact: Artifact): Promise<Consumer> {
   return { ...data, digest }
 }
 
+function validPaths(paths?: readonly string[]) {
+  return (
+    paths === undefined ||
+    (Array.isArray(paths) &&
+      paths.every((s) => typeof s === 'string' && digestPattern.test(s)) &&
+      new Set(paths).size === paths.length)
+  )
+}
+
 function verifyRecord(data: RecordData) {
   verifyBehavior(data)
   requireThat(
@@ -325,7 +389,21 @@ function verifyRecord(data: RecordData) {
     'ARTIFACT_PROOF',
     'Missing consumer project or schema scope.'
   )
-  scope(data.externalSchemas)
+  catalogScope(data)
+  requireThat(validPaths(data.paths), 'ARTIFACT_PROOF', 'Invalid retained paths.')
+  if (data.upgrade !== undefined) {
+    const upgrade = data.upgrade
+    const pin = (value: string) => typeof value === 'string' && digestPattern.test(value)
+    requireThat(
+      upgrade &&
+        [upgrade.from, upgrade.to, upgrade.prior].every(pin) &&
+        Array.isArray(upgrade.paths) &&
+        upgrade.paths.length &&
+        upgrade.paths.every((path) => path && pin(path.before) && pin(path.after)),
+      'ARTIFACT_PROOF',
+      'Missing environment upgrade evidence.'
+    )
+  }
   requireThat(
     [data.release, data.application, data.history, data.proof].every((id) => digestPattern.test(id)) &&
       Number.isSafeInteger(data.position) &&

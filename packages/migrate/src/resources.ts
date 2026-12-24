@@ -1,7 +1,7 @@
 import { lstat, mkdir, mkdtemp, readdir, realpath, rmdir } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { stamp } from './catalog.js'
-import { startCluster, withClient, type Cluster, type Scratch } from './database.js'
+import { provision, startCluster, withClient, type Cluster, type Scratch } from './database.js'
 import { flow } from './flow.js'
 import type { History } from './history.js'
 import { guard } from './input.js'
@@ -161,7 +161,12 @@ function workspace() {
       held: {},
     })
     const best = templates
-      .filter((t) => t.history.steps.every((s) => s.key === history.steps[s.position - 1]?.key))
+      .filter(
+        (t) =>
+          t.history.environment === history.environment &&
+          t.history.prerequisites === history.prerequisites &&
+          t.history.steps.every((s) => s.key === history.steps[s.position - 1]?.key)
+      )
       .sort((a, b) => b.history.steps.length - a.history.steps.length)[0]
     if (best) {
       templates.splice(templates.indexOf(best), 1)
@@ -192,6 +197,7 @@ function workspace() {
     try {
       cluster ??= await startCluster()
       db = await cluster.database(best?.db)
+      if (!best) await provision(db, history)
       await replay(db, history)
       const item = { db, history, users: 0, catalog: await withClient(db.url, (c) => stamp(c)) }
       templates.unshift(item)

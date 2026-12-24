@@ -41,7 +41,8 @@ const help = `pts-migrate <command> [--root project] [--json]
   prepare --parent commit --base commit --source commit
   admit --parent commit --direct commit
   admit --parent commit --base commit --source commit (--merge commit | --squash commit)
-  qualify --commit id --app path --out path [--base commit] [--external-schemas names]
+  qualify --commit id --app path --out path [--base commit]
+          [--external-schemas names] [--external-extensions names] [--external-routines digests]
           [--writer path --writer-sha256 digest] [--consumer path --consumer-sha256 digest]
   requalify <archive> --sha256 digest --out path [--evidence-dir directory]
   retain <archive> --sha256 digest --out path
@@ -79,6 +80,8 @@ const flags: Record<string, string[]> = {
     'consumer',
     'consumer-sha256',
     'external-schemas',
+    'external-extensions',
+    'external-routines',
   ],
   requalify: ['sha256', 'out', 'evidence-dir'],
   retain: ['sha256', 'out'],
@@ -270,6 +273,8 @@ async function run() {
         starts,
         consumers,
         externalSchemas: option('external-schemas')?.split(','),
+        externalExtensions: option('external-extensions')?.split(','),
+        externalRoutines: option('external-routines')?.split(','),
       })
       const sha256 = await writeArtifact(output, build)
       return {

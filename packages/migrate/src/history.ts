@@ -1,9 +1,11 @@
 import { lstat, mkdir, readdir, readFile, rmdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { parse, type Node } from 'libpg-query'
-import { hash, identity, inBatches, MigrationError, missing, reason, requireThat, utf8 } from './io.js'
+import { hash, identity, inBatches, MigrationError, missing, optionalFile, reason, requireThat, utf8 } from './io.js'
 
 export const migrations = 'db/migrations'
+export const prerequisites = 'db/prerequisites.sql'
+export const environment = 'db/environment.sql'
 export const schema = 'db/schema.sql'
 
 export interface Source {
@@ -24,6 +26,10 @@ export interface Step extends Source {
 }
 
 export interface History {
+  /** Immutable legacy input sealed in the first step. */
+  readonly prerequisites?: string
+  /** Current scratch database definition. Independent of SQL step identity. */
+  readonly environment?: string
   readonly steps: readonly Step[]
   readonly digest: string
 }
@@ -147,7 +153,24 @@ export async function classify(source: Source): Promise<Execution> {
 // A long-lived preview still reads and hashes every file. A previously
 // classified byte string never needs PostgreSQL to parse it twice.
 const classified = new Map<string, Execution>()
-export async function history(sources: readonly Source[]): Promise<History> {
+export async function history(
+  sources: readonly Source[],
+  prerequisiteSql?: string,
+  environmentSql?: string
+): Promise<History> {
+  for (const [file, sql] of [
+    [prerequisites, prerequisiteSql],
+    [environment, environmentSql],
+  ] as const) {
+    if (sql === undefined) continue
+    requireThat(
+      typeof sql === 'string' &&
+        (file !== prerequisites || sources.length) &&
+        (await classify({ file, sql })).kind === 'transaction',
+      'INVALID_ENVIRONMENT',
+      'Use transactional SQL in ' + file + ' and seal prerequisites with the first migration.'
+    )
+  }
   const steps: Step[] = []
   for (const { file, sql } of sources) {
     const position = steps.length + 1
@@ -165,20 +188,32 @@ export async function history(sources: readonly Source[]): Promise<History> {
       if (classified.size >= 4096) classified.clear()
       classified.set(sha256, execution)
     }
-    const key = identity(['pts/1', file, sha256, execution])
+    const key =
+      position === 1 && prerequisiteSql !== undefined
+        ? identity(['pts/prerequisites/1', hash(prerequisiteSql), file, sha256, execution])
+        : identity(['pts/1', file, sha256, execution])
     steps.push(Object.freeze({ position, file, sql, sha256, execution, key }))
   }
-  return sealed(steps)
+  return sealed(steps, prerequisiteSql, environmentSql)
 }
 
-function sealed(steps: readonly Step[]): History {
-  return Object.freeze({ steps: Object.freeze(steps), digest: identity(steps.map((step) => step.key)) })
+function sealed(steps: readonly Step[], prerequisites?: string, environment?: string): History {
+  return Object.freeze({
+    ...(prerequisites === undefined ? {} : { prerequisites }),
+    ...(environment === undefined ? {} : { environment }),
+    steps: Object.freeze(steps),
+    digest: identity(steps.map((step) => step.key)),
+  })
 }
 
 /** A committed boundary to reproduce on an isolated database during qualification. */
 export function through(history: History, step: Step) {
   requireThat(history.steps[step.position - 1] === step, 'HISTORY_ORDER', 'Missing rehearsal boundary.')
-  return sealed(history.steps.slice(0, step.position))
+  return sealed(history.steps.slice(0, step.position), history.prerequisites, history.environment)
+}
+
+export function sameInputs(a: History, b: History) {
+  return a.digest === b.digest && a.environment === b.environment
 }
 
 export function suffix(base: History, current: History) {
@@ -200,7 +235,7 @@ export async function readHistory(root: string): Promise<History> {
       requireThat((await lstat(path)).isDirectory(), 'INVALID_DIRECTORY', 'Expected directory ' + path)
     files = (await readdir(dir)).sort()
   } catch (error) {
-    if (missing(error)) return history([])
+    if (missing(error)) return readInputs(root, [])
     throw error
   }
   const sources = await inBatches(files, async (file) => {
@@ -212,7 +247,15 @@ export async function readHistory(root: string): Promise<History> {
     )
     return { file, sql: utf8(await readFile(path), file) }
   })
-  return history(sources)
+  return readInputs(root, sources)
+}
+
+async function readInputs(root: string, sources: Source[]) {
+  const input = async (file: string) => {
+    const bytes = await optionalFile(join(root, file))
+    return bytes && utf8(bytes, file)
+  }
+  return history(sources, sources.length ? await input(prerequisites) : undefined, await input(environment))
 }
 
 export function newMigration(root: string, slug: string) {
